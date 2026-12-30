@@ -1998,8 +1998,8 @@ fn parse_col_pr(e: &quick_xml::events::BytesStart) -> ColumnDef {
             b"type" => {
                 cd.column_type = match attr_str(&attr).as_str() {
                     "NEWSPAPER" => ColumnType::Normal,
-                    "BalancedNewspaper" => ColumnType::Distribute,
-                    "Parallel" => ColumnType::Parallel,
+                    "BALANCED_NEWSPAPER" | "BalancedNewspaper" => ColumnType::Distribute,
+                    "PARALLEL" | "Parallel" => ColumnType::Parallel,
                     _ => ColumnType::Normal,
                 };
             }

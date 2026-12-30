@@ -3921,8 +3921,8 @@ where
     S::Error: std::fmt::Display,
 {
     let col_type = match cd.column_type {
-        ColumnType::Distribute => "BalancedNewspaper",
-        ColumnType::Parallel => "Parallel",
+        ColumnType::Distribute => "BALANCED_NEWSPAPER",
+        ColumnType::Parallel => "PARALLEL",
         ColumnType::Normal => "NEWSPAPER",
     };
     let layout = match cd.direction {
