@@ -214,8 +214,13 @@ impl LayoutEngine {
                     .map(|l| hwpunit_to_px(l.line_spacing, self.dpi))
                     .unwrap_or(0.0);
 
-                let col_start = chars.len();
+                let mut col_start = chars.len();
                 let mut col_height = 0.0;
+                // 저장 줄이 없는 열은 가로 글자폭으로 나뉘어 온다. 그리기는 세로 전진폭으로
+                // 칸 끝에서 멈추므로, 같은 전진폭으로 한 번 더 나눠야 끝 글자를 잃지 않는다.
+                let split_height = para
+                    .filter(|p| crate::renderer::para_has_no_stored_line_segs(p))
+                    .map(|_| inner_area.height + 0.5);
 
                 for run in &line.runs {
                     let text_style = run.text_style(styles);
@@ -237,6 +242,24 @@ impl LayoutEngine {
                         } else {
                             glyph_height
                         };
+                        if col_height > 0.0
+                            && split_height.is_some_and(|height| col_height + advance > height)
+                        {
+                            columns.push(ColumnInfo {
+                                start_idx: col_start,
+                                end_idx: chars.len(),
+                                col_width,
+                                col_spacing,
+                                total_height: col_height,
+                                alignment,
+                                absorbed_spacing,
+                                stored_vertical,
+                                top_inset,
+                                bottom_inset,
+                            });
+                            col_start = chars.len();
+                            col_height = 0.0;
+                        }
                         chars.push(CharInfo {
                             ch,
                             style: text_style.clone(),
