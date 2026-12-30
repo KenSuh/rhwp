@@ -2917,6 +2917,52 @@ impl DocumentCore {
         false
     }
 
+    /// 표 칸 문단을 칸 안의 표까지 내려가며 다시 줄 나눈다. 다시 나눈 문단 수를 돌려준다.
+    fn reflow_table_cells_on_demand(
+        table: &mut crate::model::table::Table,
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+    ) -> usize {
+        let mut reflowed = 0usize;
+        let owner_widths = table.paragraph_frame_owner_widths();
+        let table_padding = table.padding;
+        for (cell, owner_width) in table.cells.iter_mut().zip(owner_widths) {
+            let Some(cell_inner_width) =
+                cell_line_frame::inline_extent_px(cell, owner_width, &table_padding, dpi)
+            else {
+                continue;
+            };
+            for cell_para in &mut cell.paragraphs {
+                if Self::needs_reflow_broadly(cell_para) {
+                    // 셀 내용 상자 — 위와 같은 이유로 미스냅.
+                    reflow_line_segs(
+                        cell_para,
+                        // [#7407] 칸 내용 상자도 본문과 **같은** 문단 여백 계약을 쓴다. 여백을 빼지
+                        // 않으면 같은 문단이 본문일 때와 칸일 때 다른 상자를 받는다 — 칸 31 에서
+                        // 줄 폭이 한/글의 39208 대신 40808 이 되어 줄마다 한 글자를 더 먹었다.
+                        ParagraphBox::content_for_style(
+                            cell_inner_width,
+                            styles.para_styles.get(cell_para.para_shape_id as usize),
+                            dpi,
+                        )
+                        .with_line_wrap_squeeze(
+                            cell.line_wrap == crate::model::table::CELL_LINE_WRAP_SQUEEZE,
+                        ),
+                        styles,
+                        dpi,
+                    );
+                    reflowed += 1;
+                }
+                for ctrl in &mut cell_para.controls {
+                    if let Control::Table(ref mut nested) = ctrl {
+                        reflowed += Self::reflow_table_cells_on_demand(nested, styles, dpi);
+                    }
+                }
+            }
+        }
+        reflowed
+    }
+
     /// 사용자 명시 요청에 의한 전체 lineseg reflow (#177).
     ///
     /// `validate_linesegs` 에 기록된 경고 대상 문단들 중 명백히 reflow 가능한 것을 처리한다.
@@ -2927,10 +2973,8 @@ impl DocumentCore {
     ///
     /// 반환값: 실제로 reflow 된 문단 개수 (본문 + 셀 내부 합계).
     pub fn reflow_linesegs_on_demand(&mut self) -> usize {
-        if self.validation_report.is_empty() {
-            return 0;
-        }
-
+        // `validation_report` 는 연 시점의 것이라 문지기로 쓰지 않는다. 그 뒤 `set_document` 로
+        // 바뀐 줄을 놓친다. 고칠 문단은 아래에서 지금 모델로 가린다.
         // 스타일은 재해소해도 동일 결과이므로 재계산하여 borrow 충돌 회피.
         let styles = self.resolve_render_styles();
         let dpi = self.dpi;
@@ -3049,43 +3093,7 @@ impl DocumentCore {
                 // 표 셀 내부 문단도 동일 처리
                 for ctrl in &mut section.paragraphs[pi].controls {
                     if let Control::Table(ref mut table) = ctrl {
-                        let owner_widths = table.paragraph_frame_owner_widths();
-                        let table_padding = table.padding;
-                        for (cell, owner_width) in table.cells.iter_mut().zip(owner_widths) {
-                            let Some(cell_inner_width) = cell_line_frame::inline_extent_px(
-                                cell,
-                                owner_width,
-                                &table_padding,
-                                dpi,
-                            ) else {
-                                continue;
-                            };
-                            for cell_para in &mut cell.paragraphs {
-                                if Self::needs_reflow_broadly(cell_para) {
-                                    // 셀 내용 상자 — 위와 같은 이유로 미스냅.
-                                    reflow_line_segs(
-                                        cell_para,
-                                        // [#7407] 칸 내용 상자도 본문과 **같은** 문단 여백 계약을 쓴다. 여백을 빼지
-                                        // 않으면 같은 문단이 본문일 때와 칸일 때 다른 상자를 받는다 — 칸 31 에서
-                                        // 줄 폭이 한/글의 39208 대신 40808 이 되어 줄마다 한 글자를 더 먹었다.
-                                        ParagraphBox::content_for_style(
-                                            cell_inner_width,
-                                            styles
-                                                .para_styles
-                                                .get(cell_para.para_shape_id as usize),
-                                            dpi,
-                                        )
-                                        .with_line_wrap_squeeze(
-                                            cell.line_wrap
-                                                == crate::model::table::CELL_LINE_WRAP_SQUEEZE,
-                                        ),
-                                        &styles,
-                                        dpi,
-                                    );
-                                    reflowed += 1;
-                                }
-                            }
-                        }
+                        reflowed += Self::reflow_table_cells_on_demand(table, &styles, dpi);
                     }
                 }
                 pi += 1;

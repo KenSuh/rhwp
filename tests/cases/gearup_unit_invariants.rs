@@ -6,6 +6,7 @@
 
 use rhwp::document_core::DocumentCore;
 use rhwp::model::bin_data::BinDataBytes;
+use rhwp::model::control::Control;
 use rhwp::model::page::{PageAreas, PageDef};
 use rhwp::model::paragraph::Paragraph;
 use std::io::{Cursor, Read, Write};
@@ -125,6 +126,68 @@ fn table_and_cell_attributes_survive_two_saves() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// 표 칸 깊이가 `depth` 인 문단 가운데 글이 있는 첫 문단.
+fn first_cell_text(paragraphs: &mut [Paragraph], depth: usize) -> Option<&mut Paragraph> {
+    paragraphs.iter_mut().find_map(|paragraph| {
+        if depth == 0 {
+            return (!paragraph.text.is_empty()).then_some(paragraph);
+        }
+        paragraph
+            .controls
+            .iter_mut()
+            .filter_map(|control| match control {
+                Control::Table(table) => Some(table),
+                _ => None,
+            })
+            .flat_map(|table| table.cells.iter_mut())
+            .find_map(|cell| first_cell_text(&mut cell.paragraphs, depth - 1))
+    })
+}
+
+#[test]
+fn reflow_on_demand_restores_lines_dropped_after_open_at_every_cell_depth() {
+    // Given: 줄 정보가 온전한 한컴 저장본에서 호스트가 고른 칸의 줄만 비워 다시 넣는다
+    let source = include_bytes!("../fixtures/table-fidelity/T7_nested_row_first_line_height.hwpx");
+    for depth in [1, 2] {
+        let mut core = DocumentCore::from_bytes(source).unwrap();
+        assert_eq!(core.reflow_linesegs_on_demand(), 0, "원본은 고칠 줄이 없다");
+        let mut model = core.document().clone();
+        first_cell_text(&mut model.sections[0].paragraphs, depth)
+            .expect("글이 있는 칸")
+            .line_segs
+            .clear();
+        core.set_document(model);
+        // When: 명시적으로 줄을 다시 나눈다
+        let reflowed = core.reflow_linesegs_on_demand();
+        // Then: 비운 문단 하나만 높이 있는 줄을 되찾는다
+        assert_eq!(reflowed, 1, "깊이 {depth}: 다시 나눈 문단 수");
+        let mut model = core.document().clone();
+        let paragraph = first_cell_text(&mut model.sections[0].paragraphs, depth).unwrap();
+        assert!(
+            paragraph
+                .line_segs
+                .first()
+                .is_some_and(|line| line.line_height > 0),
+            "깊이 {depth}: 줄이 되살아나지 않았다"
+        );
+    }
+}
+
+#[test]
+fn reflow_on_demand_looks_at_the_current_document_not_the_opened_one() {
+    // Given: 열 때 경고가 하나도 없던 문서
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "본문 글").unwrap();
+    assert!(core.validation_report().is_empty());
+    let mut model = core.document().clone();
+    model.sections[0].paragraphs[0].line_segs.clear();
+    core.set_document(model);
+    // When · Then: 그 뒤 비운 줄도 찾아 다시 나눈다
+    assert_eq!(core.reflow_linesegs_on_demand(), 1);
+    assert!(core.document().sections[0].paragraphs[0].line_segs[0].line_height > 0);
 }
 
 #[test]
