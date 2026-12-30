@@ -3603,7 +3603,9 @@ where
             storage,
         )? {
             Ok(xml) => storage.push_str(out, &xml).map_err(xml_error)?,
-            Err(e) => eprintln!("[hwpx] Picture 직렬화 실패: {e}"),
+            // 그림 데이터가 없으면 저장을 멈춘다. 그림만 빼고 저장하면 사용자가 모르는 채
+            // 원본에서 사라진다.
+            Err(e) => return Err(e),
         },
         Control::Shape(shape) => {
             storage
@@ -4647,21 +4649,14 @@ where
         ),
         ShapeObject::Group(_) => unreachable!(),
         ShapeObject::Picture(pic) => {
-            return Ok(
-                match checked_xml_result(
-                    writer_to_string_with_storage(
-                        |w| picture::write_picture_with_storage(w, pic, ctx, storage),
-                        storage,
-                    ),
+            // 본문 그림과 같다 — 묶음 안 그림도 조용히 빼지 않는다.
+            return checked_xml_result(
+                writer_to_string_with_storage(
+                    |w| picture::write_picture_with_storage(w, pic, ctx, storage),
                     storage,
-                )? {
-                    Ok(xml) => xml,
-                    Err(e) => {
-                        eprintln!("[hwpx] Shape::Picture 직렬화 실패: {e}");
-                        String::new()
-                    }
-                },
-            );
+                ),
+                storage,
+            )?;
         }
         ShapeObject::Chart(ch) => ("chart", &ch.common, &ch.caption, None, NO_PTS),
         ShapeObject::Ole(o) => {
