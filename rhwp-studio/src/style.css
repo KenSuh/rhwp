@@ -6,6 +6,7 @@
 @import './styles/side-panel.css';
 @import './styles/status-bar.css';
 @import './styles/dialogs.css';
+@import './styles/context-menu-preview.css';
 @import './styles/zoom-dialog.css';
 @import './styles/char-shape-dialog.css';
 @import './styles/table-selection.css';

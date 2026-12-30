@@ -35,6 +35,7 @@ export class ViewportManager {
   private zoomAnchor: ZoomAnchor = CENTER_ZOOM_ANCHOR;
   private zoomFitMode: ZoomFitMode = 'none';
   private pageMovement: PageMovementSettings = { ...DEFAULT_PAGE_MOVEMENT };
+  private minimumZoom = MIN_DOCUMENT_ZOOM;
   private onScrollBound: () => void;
   private onWheelBound: (e: WheelEvent) => void;
   private onZoomAnimationFrameBound: (timestamp: number) => void;
@@ -351,7 +352,16 @@ export class ViewportManager {
   }
 
   private clampZoom(zoom: number): number {
-    return Math.max(MIN_DOCUMENT_ZOOM, Math.min(MAX_DOCUMENT_ZOOM, zoom));
+    return Math.max(this.minimumZoom, Math.min(MAX_DOCUMENT_ZOOM, zoom));
+  }
+
+  /**
+   * 호스트가 정하는 줌 하한. 설정 순간 하한보다 작게 보고 있었으면 100% 로 되돌린다.
+   * 모든 줌 경로(버튼·휠·맞춤·애니메이션)가 `clampZoom` 을 지나므로 우회로가 없다.
+   */
+  setMinimumZoom(zoom: number): void {
+    this.minimumZoom = Math.max(MIN_DOCUMENT_ZOOM, Math.min(MAX_DOCUMENT_ZOOM, zoom));
+    if (this.zoom < this.minimumZoom) this.setZoom(1.0);
   }
 
   setScrollTop(y: number): void {

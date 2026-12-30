@@ -19,6 +19,7 @@ import { InsertTextCommand, SplitParagraphCommand, DeleteSelectionCommand, Apply
 import type { OperationDescriptor, ParaFormatTarget, RefreshPolicy, TextMutationEffects, EditCommand, EditContext, HeaderFooterSelectionSnapshot, FormValueTarget } from './command';
 import { excludedCellKey, paraFormatTargetsForCellBlock, positionInParentCell, readTableCellInfosByPath, withCellPathTarget } from './cell-block-format';
 import type { SelectedCellBlock } from './cell-block-format';
+import { selectedTextSnippet } from './selected-text-snippet';
 import { chartTargetFromSelection, matchChartRef } from '@/core/chart-data-target';
 import type { SelectedOleRefLike } from '@/core/chart-data-target';
 import { VirtualScroll } from '@/view/virtual-scroll';
@@ -452,6 +453,8 @@ export class InputHandler {
   private imagePlacementData: {
     data: Uint8Array; ext: string; fileName: string;
     naturalWidth: number; naturalHeight: number;
+    /** 배치를 요청한 쪽이 완료 통지를 짝지을 때 쓰는 번호. */
+    requestId?: string;
   } | null = null;
   private imagePlacementDrag: {
     startClientX: number; startClientY: number;
@@ -981,9 +984,9 @@ export class InputHandler {
   // ─── 그림 삽입 배치 모드 ───────────────────────────────
 
   /** 그림 배치 모드 진입: 파일 선택 후 호출. 마우스로 영역 지정 대기 */
-  enterImagePlacementMode(data: Uint8Array, ext: string, naturalWidth: number, naturalHeight: number, fileName: string = ''): void {
+  enterImagePlacementMode(data: Uint8Array, ext: string, naturalWidth: number, naturalHeight: number, fileName: string = '', requestId?: string): void {
     this.imagePlacementMode = true;
-    this.imagePlacementData = { data, ext, fileName, naturalWidth, naturalHeight };
+    this.imagePlacementData = { data, ext, fileName, naturalWidth, naturalHeight, requestId };
     this.imagePlacementDrag = null;
     this.container.style.cursor = 'crosshair';
   }
@@ -6610,6 +6613,11 @@ export class InputHandler {
   /** 현재 선택 범위를 반환한다 (커맨드 시스템용) */
   getSelection(): { start: DocumentPosition; end: DocumentPosition } | null {
     return this.cursor.getSelectionOrdered();
+  }
+
+  /** 현재 선택(글·셀 블록·표 개체)의 평문 앞부분. 외부 확장·AI 메뉴가 문맥으로 쓴다. */
+  getSelectedTextSnippet(maxChars = 240): string {
+    return selectedTextSnippet(this.wasm, this.cursor, maxChars);
   }
 
   /** 지정된 선택 범위에 글자 서식을 적용한다 (커맨드 시스템용) */

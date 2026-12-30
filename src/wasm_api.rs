@@ -5789,6 +5789,42 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 셀 경로가 가리키는 문단에 글자처럼 취급하는 그림을 넣는다 (GearUp 임베드 계약).
+    ///
+    /// 셀 안쪽 폭보다 넓은 그림은 비율을 지켜 줄인다.
+    /// 반환: JSON `{"ok":true,"paraIdx":<셀 문단>,"controlIdx":<N>,"charOffset":<그림 뒤 자리>}`
+    #[wasm_bindgen(js_name = insertPictureInCellByPath)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_picture_in_cell_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        char_offset: u32,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        natural_width_px: u32,
+        natural_height_px: u32,
+        extension: &str,
+        description: &str,
+    ) -> Result<String, JsValue> {
+        self.insert_picture_in_cell_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            path_json,
+            char_offset as usize,
+            image_data,
+            width,
+            height,
+            natural_width_px,
+            natural_height_px,
+            extension,
+            description,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 띄운 그림을 다른 문단·셀 문단으로 옮겨 붙인다 (다른 쪽으로 끌어 놓기).
     /// 셀 경로 JSON 이 `[]` 이면 본문 문단이다.
     #[wasm_bindgen(js_name = relocateFloatingPicture)]

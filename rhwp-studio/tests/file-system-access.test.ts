@@ -86,6 +86,9 @@ test('pickOpenFileHandle는 showOpenFilePicker가 있으면 첫 handle을 반환
 
   assert.equal(result, handle);
   assert.ok(receivedOptions);
+  const types = receivedOptions.types as { accept: Record<string, string[]> }[];
+  assert.deepEqual(types[0].accept['application/x-hwp'], ['.hwp']);
+  assert.deepEqual(types[0].accept['application/hwp+zip'], ['.hwpx']);
 });
 
 test('pickOpenFileHandle는 native picker 취소 시 null을 반환한다', async () => {

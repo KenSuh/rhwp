@@ -55,7 +55,7 @@ import {
   type FileSystemFileHandleLike,
 } from '@/command/file-system-access';
 import { forgetConvertedHmlSaveHandle, forgetConvertedPdfSaveHandle } from '@/command/save-target';
-import { ContextMenu } from '@/ui/context-menu';
+import { ContextMenu, type ContextMenuItem } from '@/ui/context-menu';
 import { CommandPalette } from '@/ui/command-palette';
 import { MODAL_DIALOG_CLOSED_EVENT } from '@/ui/dialog';
 import { showHmlImportWarning } from '@/ui/hml-import-warning';
@@ -118,6 +118,7 @@ import { CENTER_ZOOM_ANCHOR } from '@/view/zoom-anchor';
 import { withBusyCursor } from '@/view/busy-cursor';
 import { formatPageIndicator } from '@/view/page-indicator';
 import { installEmbedRuntime } from '@/embed/runtime';
+import { createSealPlaceMethod } from '@/embed/seal-place';
 import { HostPasswordSave } from '@/embed/host-password-save';
 import { PasswordSaveError } from '../../npm/editor/password-save-contract.js';
 import { subscribeFieldChanges } from '@/embed/field-events';
@@ -128,6 +129,36 @@ import { initI18n, t } from '@/i18n/index.ts';
 import { SidePanelController, createDomSidePanelView } from '@/view/side-panel-host';
 import { navigateToSearchHit } from '@/ui/find-dialog';
 import { DesktopHost, getDesktopTransport, isDesktopFormat, type DesktopState } from '@/desktop/desktop-host';
+
+/** 스튜디오를 올리는 쪽이 정하는 것. 전부 선택이고, 기본값은 호스트가 통제하는 구성이다. */
+export interface StudioMountOptions {
+  /** 창 메시지 API(`src/embed`). 자기 transport 를 가진 호스트와 겹치면 안 되므로 기본은 꺼짐. */
+  enablePostMessageApi?: boolean;
+  /**
+   * 문서 수명주기를 호스트가 소유하는가. 켜면 스튜디오가 스스로 문서를 열거나 초안을 저장하거나
+   * 창 닫기를 막지 않는다 — 자동 저장·복구, 시작 빈 문서, 이탈 경고, PWA 파일 열기, 첫 실행 안내,
+   * AI 도우미 자동 로드가 모두 빠진다. 문서가 항상 `wasm` 에 있도록 Worker 뷰포트 열기도 쓰지 않는다.
+   */
+  hostOwnsDocument?: boolean;
+  /** 줌 하한. */
+  minZoom?: number;
+  /** 컨텍스트 메뉴를 띄우기 직전에 항목을 바꾸는 자리. */
+  extendContextMenu?: (
+    input: { x: number; y: number; items: ReadonlyArray<ContextMenuItem>; context: EditorContext },
+  ) => ReadonlyArray<ContextMenuItem>;
+}
+
+/** 올라간 스튜디오의 손잡이. */
+export type StudioMount = ReturnType<typeof mountStudio>;
+
+/**
+ * 문서에 이미 놓인 스튜디오 마크업 위에 편집기를 올린다. 한 창에 한 번만 부른다.
+ *
+ * 본문을 들여쓰지 않은 것은 의도다. upstream 의 모듈 최상위 코드를 줄 그대로 감싸 두어야 다음
+ * 버전 병합이 줄 단위로 맞고, 이 파일의 원문을 읽는 계약 테스트의 기준 문자열도 유지된다.
+ */
+export function mountStudio(mountOptions: StudioMountOptions = {}) {
+const hostOwnsDocument = mountOptions.hostOwnsDocument === true;
 
 // 언어팩 초기화 — 정적 마크업의 라벨을 결정된 로케일로 갱신한다. 카탈로그에 없는 키는
 // 원문(ko)으로 물러나므로 번역이 없는 상태에서도 화면은 도입 전과 같다.
@@ -147,7 +178,7 @@ Object.defineProperty(window, 'rhwpCommandErrors', { value: Object.freeze({
   inspect: inspectCommandError,
   getState: () => inputHandler?.getCommandErrorState() ?? null,
 }), configurable: true });
-if (!desktopTransport) documentState.installBeforeUnload(window);
+if (!desktopTransport && !hostOwnsDocument) documentState.installBeforeUnload(window);
 const autosaveManager = new AutosaveManager({
   exportBytes: () => wasm.exportHwp(),
   // No plaintext persistence: protected documents need a session-only recovery key.
@@ -161,7 +192,7 @@ const autosaveManager = new AutosaveManager({
   schedule: autosaveScheduleFromUserSettings(),
   onStatus: handleAutosaveStatus,
 });
-autosaveManager.connect(eventBus);
+if (!hostOwnsDocument) autosaveManager.connect(eventBus);
 wasm.onRecoveryProtectionChanged = () => { void autosaveManager.discardCurrentDraft('protection-changed'); };
 initThemeSync((effective, mode) => {
   eventBus.emit('theme-changed', { mode, effective });
@@ -757,6 +788,9 @@ async function initialize(): Promise<void> {
       eventBus,
       rendererSession,
     );
+    if (mountOptions.minZoom !== undefined) {
+      canvasView.getViewportManager().setMinimumZoom(mountOptions.minZoom);
+    }
     await startDevelopmentRenderRuntime();
 
     // [#3313] 외부 연결 그림(HWP3 pic_type=0)의 비동기 주입이 첫 렌더 이후에 끝나면
@@ -845,7 +879,12 @@ async function initialize(): Promise<void> {
 
     // InputHandler에 커맨드 디스패처 및 컨텍스트 메뉴 주입
     inputHandler.setDispatcher(dispatcher);
-    inputHandler.setContextMenu(new ContextMenu(dispatcher, registry));
+    inputHandler.setContextMenu(new ContextMenu(
+      dispatcher,
+      registry,
+      mountOptions.extendContextMenu
+        && ((x, y, items) => mountOptions.extendContextMenu!({ x, y, items, context: getContext() })),
+    ));
     inputHandler.setCommandPalette(new CommandPalette(registry, dispatcher));
     inputHandler.setCellSelectionRenderer(
       new CellSelectionRenderer(
@@ -958,6 +997,7 @@ async function initialize(): Promise<void> {
     // 먼저 갖고, 아무도 열지 않았을 때만 빈 문서를 연다.
     startupDocumentFlow = (async () => {
       await loadFromUrlParam();
+      if (hostOwnsDocument) return;
       // embed 프로파일: 자동저장 복구 다이얼로그의 드래프트 복원도 호스트가 감지할 수
       // 없는 문서 교체 경로이므로 띄우지 않는다 (드래프트 기록 자체는 유지).
       if (chromeMode !== 'embed') await offerAutosaveRecoveryIfIdle();
@@ -965,7 +1005,7 @@ async function initialize(): Promise<void> {
     })();
     // embed 프로파일: PWA launch queue로 문서를 넘겨받는 진입도 문서 교체 경로이므로
     // 설치하지 않는다.
-    if (chromeMode !== 'embed') {
+    if (chromeMode !== 'embed' && !hostOwnsDocument) {
       installPwaFileHandling(window as FileHandlingWindowLike, {
         openDocumentBytes(payload) {
           eventBus.emit('open-document-bytes', payload);
@@ -1903,7 +1943,7 @@ async function loadBytes(
     const viewportLayout = parameters.has('layout')
       ? parameters.get('layout') === 'viewport' : userSettings.getAll().import.viewportLayout;
     if (viewportLayout && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && !options.standardEditor
-        && !desktopTransport && chromeMode !== 'embed' && !pdf && !options.recoveryCipher
+        && !desktopTransport && chromeMode !== 'embed' && !hostOwnsDocument && !pdf && !options.recoveryCipher
         && /\.hwpx?$/i.test(fileName)) {
       const { openViewportDocument } = await import('./view/viewport-document-session');
       await options.validateBeforeOpen?.();
@@ -2531,7 +2571,7 @@ if (desktopTransport) {
 // 준비된 경우에만 띄운다 — 실패 화면 위에 안내가 겹치고 1회성 플래그가
 // 소모되는 것을 막는다.
 void initPromise.then(() => {
-  if (!rendererInitialized) return;
+  if (!rendererInitialized || hostOwnsDocument) return;
   if (!desktopTransport) maybeShowSkinOnboarding();
   // 내장 AI 도우미. 최상위 창의 studio 에서만 자동으로 올린다 — iframe 으로 넣은 studio 는
   // 호스트가 고른 플러그인만 가진다(`plugins.load('ai-assistant')` 로 직접 올릴 수는 있다).
@@ -2551,9 +2591,10 @@ const hostPasswordSave = new HostPasswordSave({
   completeHostSave,
 });
 
-installEmbedRuntime({
+const uninstallEmbedRuntime = !mountOptions.enablePostMessageApi ? undefined : installEmbedRuntime({
   hostWindow: window,
   parentWindow: window.parent,
+  legacyMethods: { 'seal-place': createSealPlaceMethod({ eventBus, getInputHandler: () => inputHandler }) },
   subscribeCommandError: (listener) => eventBus.on('command-error', listener),
   subscribeDocumentChanged: (listener) => eventBus.on('document-agent-changed', listener),
   subscribeFieldChanged: (listener) => {
@@ -2703,3 +2744,31 @@ installEmbedRuntime({
     async chromeSet(next) { return setChromeVisibility(next as Partial<ChromeVisibility>); },
   },
 });
+
+const ready = initPromise.then(() => {
+  if (!rendererInitialized) throw new Error(rendererInitializationError ?? '편집기를 초기화하지 못했습니다.');
+});
+// 실패는 initialize 가 이미 화면과 콘솔에 알렸다. 손잡이를 쓰지 않는 쪽에서 미처리 거절이 되지 않게 한다.
+ready.catch(() => {});
+
+return {
+  wasm,
+  eventBus,
+  dispatcher,
+  automation,
+  /** 편집기가 쓸 수 있게 되면 풀리고, 초기화가 실패하면 그 이유로 거절된다. */
+  ready,
+  getInputHandler: () => inputHandler,
+  getCanvasView: () => canvasView,
+  loadFile,
+  loadBytes,
+  restoreViewAfterFailedOpen,
+  createNewDocument,
+  dispose(): void {
+    uninstallEmbedRuntime?.();
+    inputHandler?.deactivate();
+    automation.disposeOwned();
+    eventBus.removeAll();
+  },
+};
+}

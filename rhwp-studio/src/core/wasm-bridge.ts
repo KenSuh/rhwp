@@ -3035,6 +3035,22 @@ export class WasmBridge {
   }
 
   /**
+   * 셀 경로가 가리키는 문단에 글자처럼 취급하는 그림을 넣는다 (GearUp 임베드 계약).
+   * insertPictureInCell 은 어울림 그림이라 글줄에 참여하지 않는다. 셀 안쪽 폭보다 넓으면
+   * 비율을 지켜 줄인다. 반환 charOffset 은 그림 바로 뒤 글자 자리다.
+   */
+  insertPictureInCellByPath(sec: number, parentPara: number, pathJson: string, charOffset: number,
+                            imageData: Uint8Array, width: number, height: number,
+                            naturalWidthPx: number, naturalHeightPx: number,
+                            extension: string, description: string = ''): { ok: boolean; paraIdx: number; controlIdx: number; charOffset: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).insertPictureInCellByPath(
+      sec, parentPara, pathJson, charOffset, imageData,
+      width, height, naturalWidthPx, naturalHeightPx, extension, description,
+    ));
+  }
+
+  /**
    * [Task #2230] 기존 Picture 컨트롤에 이미지를 지정한다 — 그림 미지정
    * placeholder(missing image 컨트롤)의 편집 뷰 그림 삽입.
    * 개체 틀 크기는 유지된다 (한컴 placeholder 는 틀에 그림을 맞춤).

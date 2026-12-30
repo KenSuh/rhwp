@@ -1755,6 +1755,126 @@ impl DocumentCore {
         )
     }
 
+    /// 셀 경로가 가리키는 문단에 **글자처럼 취급하는** 그림을 넣는다 (GearUp 임베드 계약).
+    ///
+    /// [`Self::insert_picture_in_cell_native`] 는 어울림 그림이라 글줄에 참여하지 않는다. 이 경로는
+    /// 그림을 글자 자리에 두고, 셀 안쪽 폭보다 넓으면 비율을 지켜 줄인다. 반환 `paraIdx` 는 셀 안
+    /// 문단 번호, `charOffset` 은 그림 바로 뒤 글자 자리다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_picture_in_cell_by_path_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path_json: &str,
+        char_offset: usize,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        natural_width_px: u32,
+        natural_height_px: u32,
+        extension: &str,
+        description: &str,
+    ) -> Result<String, HwpError> {
+        use crate::model::image::Picture;
+        use crate::model::shape::{CommonObjAttr, HorzRelTo, TextWrap, VertRelTo};
+
+        /// 셀 테두리에 그림이 닿지 않게 남기는 폭(약 2mm).
+        const CELL_EDGE_GAP: i64 = 566;
+        /// 아주 좁은 셀에서도 그림을 알아볼 수 있는 최소 폭.
+        const MIN_WIDTH: i64 = 1200;
+
+        if image_data.is_empty() {
+            return Err(HwpError::RenderError(
+                "이미지 데이터가 비어 있습니다".to_string(),
+            ));
+        }
+        let path = Self::parse_cell_path(path_json)?;
+        // BinData 를 등록하기 전에 셀과 문단을 모두 확인해 거절한 요청이 자원을 남기지 않게 한다.
+        let cell = self.resolve_cell_by_path(section_idx, parent_para_idx, &path)?;
+        let available = (i64::from(cell.width)
+            - i64::from(cell.padding.left)
+            - i64::from(cell.padding.right)
+            - CELL_EDGE_GAP)
+            .max(MIN_WIDTH) as u32;
+        let text_len = self
+            .resolve_paragraph_by_path(section_idx, parent_para_idx, &path)?
+            .text
+            .chars()
+            .count();
+        let char_offset = char_offset.min(text_len);
+        let (outer_control, _, _) = path[0];
+        let (_, _, cell_para_idx) = path[path.len() - 1];
+
+        let display_width = width.min(available).max(1);
+        let display_height = if display_width < width {
+            (u64::from(height) * u64::from(display_width) / u64::from(width)) as u32
+        } else {
+            height
+        }
+        .max(1);
+
+        let bin_data_id = self.register_embedded_bin_data(image_data, extension);
+        let picture = Picture::from_embedded_image(
+            CommonObjAttr {
+                ctrl_id: 0x67736F20, // "gso "
+                // 글자처럼 취급 · 세로 기준 문단 · 가로 기준 단 · 본문 영역 제한 · 크기 절대값 ·
+                // 위아래 배치 · 그림 번호 범주.
+                attr: 0x01
+                    | (2 << 3)
+                    | (2 << 8)
+                    | (1 << 13)
+                    | (4 << 15)
+                    | (2 << 18)
+                    | (1 << 21)
+                    | (1 << 26),
+                numbering_type: crate::model::shape::ObjectNumberingType::Picture,
+                treat_as_char: true,
+                flow_with_text: true,
+                vert_rel_to: VertRelTo::Para,
+                horz_rel_to: HorzRelTo::Column,
+                text_wrap: TextWrap::TopAndBottom,
+                width: display_width,
+                height: display_height,
+                description: description.to_string(),
+                ..Default::default()
+            },
+            bin_data_id,
+            natural_width_px,
+            natural_height_px,
+        );
+
+        let section = &mut self.document.sections[section_idx];
+        section.raw_stream = None;
+        let paragraph = Self::resolve_cell_paragraph_mut(section, parent_para_idx, &path)?;
+        let control_idx = Self::control_insert_index(paragraph, char_offset);
+        paragraph.align_ctrl_data_records();
+        paragraph
+            .controls
+            .insert(control_idx, Control::Picture(Box::new(picture)));
+        paragraph.ctrl_data_records.insert(control_idx, None);
+        Self::leave_coordinate_trace(paragraph, control_idx, char_offset);
+        paragraph.control_mask |= 0x00000800;
+        paragraph.has_para_text = true;
+
+        self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, &path, cell_para_idx);
+        self.mark_cell_control_dirty(section_idx, parent_para_idx, outer_control);
+        self.mark_section_dirty(section_idx);
+        self.recompose_section(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+
+        self.event_log.push(DocumentEvent::PictureInserted {
+            section: section_idx,
+            para: parent_para_idx,
+        });
+        Ok(crate::document_core::helpers::json_ok_with(&format!(
+            "\"paraIdx\":{},\"controlIdx\":{},\"charOffset\":{}",
+            cell_para_idx,
+            control_idx,
+            char_offset + 1
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_picture_native_anchored(
         &mut self,

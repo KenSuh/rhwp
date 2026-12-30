@@ -536,6 +536,25 @@ export function hideImagePlacementOverlay(this: any): void {
   }
 }
 
+/** `image-placement-finished` 알림 — 그림이 실제로 들어간 뒤에만 나간다. */
+export interface ImagePlacementFinished {
+  readonly requestId?: string;
+  readonly position: {
+    /** 1부터 세는 쪽 번호 */
+    readonly page?: number;
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+    readonly unit: 'px';
+    readonly sectionIndex: number;
+    readonly paragraphIndex: number;
+    readonly charOffset: number;
+    readonly hwpWidth: number;
+    readonly hwpHeight: number;
+  };
+}
+
 export function finishImagePlacement(this: any, e: MouseEvent): void {
   const drag = this.imagePlacementDrag;
   const imgData = this.imagePlacementData;
@@ -594,6 +613,7 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
   // inCell 제한 제거 — 본문에서도 사용자 클릭 위치 전달 필요.
   let paperOffsetXHu: number | undefined;
   let paperOffsetYHu: number | undefined;
+  let placedPageIndex: number | undefined;
   {
     const scrollContent = this.container.querySelector('#scroll-content');
     if (scrollContent) {
@@ -605,6 +625,7 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
       const pageLeft = this.virtualScroll.getPageLeftResolved(pageIdx, scrollContent.clientWidth);
       const dragPageX = (dragContentX - pageLeft) / zoom;
       const dragPageY = (dragContentY - pageOffset) / zoom;
+      placedPageIndex = pageIdx;
       if (inTextBox) {
         paperOffsetXHu = 0;
         paperOffsetYHu = 0;
@@ -670,6 +691,27 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
         message: `그림 삽입에 실패했습니다.\n${insertFailedMsg}`,
         durationMs: 6000,
       });
+    } else {
+      // 본문·셀 그림은 누른 자리(쪽 기준)에 놓이고, 글상자 그림은 글상자 안쪽 기준이라 캐럿 자리로 알린다.
+      const onPage = !inTextBox && paperOffsetXHu !== undefined && paperOffsetYHu !== undefined;
+      const pageIndex = placedPageIndex ?? hit.cursorRect?.pageIndex;
+      const finished: ImagePlacementFinished = {
+        requestId: imgData.requestId,
+        position: {
+          ...(pageIndex === undefined ? {} : { page: pageIndex + 1 }),
+          x: onPage ? Math.max(0, paperOffsetXHu!) / 75 : hit.cursorRect?.x ?? 0,
+          y: onPage ? Math.max(0, paperOffsetYHu!) / 75 : hit.cursorRect?.y ?? 0,
+          w: wHwp / 75,
+          h: hHwp / 75,
+          unit: 'px',
+          sectionIndex: sec,
+          paragraphIndex: paraIdx,
+          charOffset,
+          hwpWidth: wHwp,
+          hwpHeight: hHwp,
+        },
+      };
+      this.eventBus.emit('image-placement-finished', finished);
     }
   } catch (err) {
     console.warn('[InputHandler] 그림 삽입 실패:', err);

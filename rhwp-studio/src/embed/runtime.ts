@@ -18,6 +18,16 @@ import {
 import { routeEmbedRequest, type EmbedRpcHandlers } from './rpc-router.ts';
 import { isDocumentAgentError } from '../document-agent/types.ts';
 
+/**
+ * 구식 `rhwp-request` 로만 받는 확장 메서드. `notify` 는 응답 뒤에 일어난 일을 요청을 보낸
+ * 창·출처로만 알린다. 출처 검사는 런타임이 이미 끝낸 상태다.
+ */
+export type EmbedLegacyMethod = (request: {
+  id: unknown;
+  params: unknown;
+  notify: (message: Record<string, unknown>) => void;
+}) => unknown;
+
 interface EmbedRuntimeOptions {
   hostWindow: Window;
   parentWindow: Window;
@@ -26,6 +36,7 @@ interface EmbedRuntimeOptions {
   subscribeDocumentChanged?: (listener: (payload: unknown) => void) => () => void;
   /** 누름틀 진입·이탈. 클라이언트가 `field-focus-events-v1` 을 협상했을 때만 구독한다. */
   subscribeFieldChanged?: (listener: (payload: unknown) => void) => () => void;
+  legacyMethods?: Readonly<Record<string, EmbedLegacyMethod>>;
 }
 
 type EventSubscriptions = Partial<Record<'documentChanged' | 'fieldChanged' | 'commandError',
@@ -170,6 +181,7 @@ function rejectConnect(port: MessagePort, attempt: { version: number; sessionId:
 async function handleLegacy(
   event: MessageEvent,
   handlers: EmbedRpcHandlers,
+  legacyMethods: Readonly<Record<string, EmbedLegacyMethod>> = {},
 ): Promise<void> {
   const message = event.data;
   const isHwpctl = message?.type === 'hwpctl-load' && message.data;
@@ -188,7 +200,14 @@ async function handleLegacy(
     if (method === 'applyTextCommand' || method === 'revertTextCommand') {
       throw new Error('Legacy embed transport cannot execute document mutations.');
     }
-    const result = await routeEmbedRequest(method, params, handlers, true);
+    const result = Object.hasOwn(legacyMethods, method)
+      ? await legacyMethods[method]({
+        id: message.id,
+        params,
+        notify: (payload) => (event.source as WindowProxy | null)
+          ?.postMessage(payload, { targetOrigin: event.origin }),
+      })
+      : await routeEmbedRequest(method, params, handlers, true);
     response.result = result instanceof Uint8Array ? Array.from(result) : result;
   } catch (error) {
     response.error = errorText(error);
@@ -262,7 +281,7 @@ export function installEmbedRuntime(options: EmbedRuntimeOptions): () => void {
       return;
     }
     if (binding && !isPasswordSaveMethod(event.data?.method)) return;
-    void handleLegacy(event, options.handlers);
+    void handleLegacy(event, options.handlers, options.legacyMethods);
   };
   options.hostWindow.addEventListener('message', onMessage);
   return () => {
