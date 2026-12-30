@@ -666,7 +666,8 @@ impl DocumentCore {
                             fn_para_idx
                         )));
                     }
-                    f.paragraphs[fn_para_idx].split_at(char_offset)
+                    f.paragraphs[fn_para_idx]
+                        .split_at_undoing_merge(char_offset, restore_meta.as_ref())
                 }
                 Control::Endnote(e) => {
                     if fn_para_idx >= e.paragraphs.len() {
@@ -675,7 +676,8 @@ impl DocumentCore {
                             fn_para_idx
                         )));
                     }
-                    e.paragraphs[fn_para_idx].split_at(char_offset)
+                    e.paragraphs[fn_para_idx]
+                        .split_at_undoing_merge(char_offset, restore_meta.as_ref())
                 }
                 _ => {
                     return Err(HwpError::RenderError(

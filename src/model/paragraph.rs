@@ -310,6 +310,12 @@ pub struct ParaMeta {
     pub raw_header_extra: Vec<u8>,
     /// TAB 확장 데이터 — 문단 전체가 통째로 이동하므로 분할 없이 그대로 옮긴다.
     pub tab_extended: Vec<[u16; 7]>,
+    /// 앞 문단에서 열린 필드를 닫던 끝 표지. 병합이 한 문단 범위로 합치므로 undo 가 되돌린다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_field_ends: Vec<OrphanFieldEnd>,
+    /// 이 문단에서 열려 다음 문단으로 이어지던 필드의 번호. 분할은 이런 필드를 앞 문단에 둔다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_field_ids: Vec<u32>,
 }
 
 /// 문단 번호 시작 방식
@@ -807,7 +813,7 @@ pub struct FieldRange {
 /// 다단락 필드의 종료 마커. begin 문단에서 `Control::Field` 로 보존되는 것과 달리,
 /// end 문단에는 컨트롤·FieldRange 가 없어 8유닛 슬롯을 표현할 산출물이 없다.
 /// 이를 기록해 직렬화기가 `<hp:fieldEnd>` 를 같은 위치에 복원한다 (Task #1556).
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OrphanFieldEnd {
     /// text 문자열 내 위치 (이 인덱스 직전에 8유닛 fieldEnd 슬롯이 놓인다).
     /// 텍스트 끝이면 `text.chars().count()`.
@@ -2603,7 +2609,75 @@ impl Paragraph {
             numbering_restart: self.numbering_restart,
             raw_header_extra: self.raw_header_extra.clone(),
             tab_extended: self.tab_extended.clone(),
+            orphan_field_ends: self.orphan_field_ends.clone(),
+            open_field_ids: self.open_field_ids(),
         }
+    }
+
+    fn open_field_ids(&self) -> Vec<u32> {
+        (self.controls.iter().enumerate())
+            .filter(|&(ci, _)| {
+                self.field_ranges
+                    .iter()
+                    .all(|range| range.control_idx != ci)
+            })
+            .filter_map(|(_, control)| match control {
+                Control::Field(field) if field.field_id != 0 => Some(field.field_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 병합 undo 의 분할. 사라졌던 문단이 닫던 필드를 다시 두 문단에 걸치게 한다.
+    ///
+    /// `split_at` 은 Enter 의 뜻대로 걸친 필드를 앞 문단에서 끝낸다. 병합을 되돌릴 때 그대로
+    /// 쓰면 뒤 문단의 글이 필드 밖으로 빠지므로, 합쳐진 끝 표지를 먼저 걷고 새 문단에 돌려준다.
+    pub(crate) fn split_at_undoing_merge(
+        &mut self,
+        char_offset: usize,
+        meta: Option<&ParaMeta>,
+    ) -> Paragraph {
+        let ends = meta.map_or(&[][..], |meta| &meta.orphan_field_ends);
+        let split_pos = self.split_text_pos_for_logical_offset(
+            char_offset,
+            &self.split_logical_control_positions(),
+        );
+        let taken: Vec<&OrphanFieldEnd> = ends
+            .iter()
+            .filter(|end| self.take_merged_field_end(end, split_pos + end.char_idx))
+            .collect();
+        let open_fields = meta.map_or(&[][..], |meta| &meta.open_field_ids);
+        let mut tail = self.split_at_moving_fields(char_offset, open_fields);
+        for end in taken {
+            tail.shift_for_control_slot_insert(end.char_idx);
+            tail.char_count += CTRL_CHAR_CODE_UNITS;
+            tail.orphan_field_ends.push(end.clone());
+            tail.has_para_text = true;
+        }
+        tail
+    }
+
+    /// 병합으로 `at` 자리에 옮겨 온 끝 표지를 그 슬롯과 함께 걷는다. 없으면 `false`.
+    fn take_merged_field_end(&mut self, end: &OrphanFieldEnd, at: usize) -> bool {
+        let closed = self.field_ranges.iter().position(|range| {
+            range.end_char_idx == at
+                && end.begin_id_ref != 0
+                && matches!(self.controls.get(range.control_idx),
+                    Some(Control::Field(field)) if field.field_id == end.begin_id_ref)
+        });
+        if let Some(index) = closed {
+            self.field_ranges.remove(index);
+            self.remove_leading_gap_slot(at);
+            return true;
+        }
+        let orphan = self
+            .orphan_field_ends
+            .iter()
+            .position(|own| own.char_idx == at && own.begin_id_ref == end.begin_id_ref);
+        if let Some(index) = orphan {
+            self.remove_orphan_field_end(index);
+        }
+        orphan.is_some()
     }
 
     /// 캡처한 메타데이터를 되돌린다 — 병합 undo 의 `split_at` 직후에 호출한다.
@@ -2627,6 +2701,11 @@ impl Paragraph {
     /// 분할의 시맨틱이다. 병합의 역연산으로 쓰는 호출부는 `apply_meta` 로 사라진
     /// 문단의 원래 값을 되돌려야 한다 (Task #2342).
     pub fn split_at(&mut self, char_offset: usize) -> Paragraph {
+        self.split_at_moving_fields(char_offset, &[])
+    }
+
+    /// `split_at` 과 같되 번호가 `moved_fields` 에 든 열린 필드를 새 문단으로 옮긴다.
+    fn split_at_moving_fields(&mut self, char_offset: usize, moved_fields: &[u32]) -> Paragraph {
         self.layout_object_projection = false;
         self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
@@ -2693,6 +2772,7 @@ impl Paragraph {
                                 && fr.start_char_idx >= split_pos
                                 && !empty_blocks.contains(&ci)
                         })
+                    || matches!(ctrl, Control::Field(field) if moved_fields.contains(&field.field_id))
                     // 다른 문단에서 끝나는 블록 책갈피의 시작은 놓인 글자 자리를 따라간다.
                     || (self.spanning_field_id(ci).is_some()
                         && !self.field_ranges.iter().any(|fr| fr.control_idx == ci)

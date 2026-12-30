@@ -5051,8 +5051,8 @@ impl DocumentCore {
         self.document.sections[section_idx].raw_stream = None;
 
         // 문단 분리
-        let mut new_para =
-            self.document.sections[section_idx].paragraphs[para_idx].split_at(char_offset);
+        let mut new_para = self.document.sections[section_idx].paragraphs[para_idx]
+            .split_at_undoing_merge(char_offset, restore_meta.as_ref());
         if let Some(meta) = restore_meta {
             restore_para_meta(&mut new_para, meta, &self.document.doc_info.para_shapes);
         }
@@ -5946,7 +5946,7 @@ impl DocumentCore {
             cell_para_idx,
         )?;
         let original_vpos = cell_para.line_segs.first().map(|seg| seg.vertical_pos);
-        let mut new_para = cell_para.split_at(char_offset);
+        let mut new_para = cell_para.split_at_undoing_merge(char_offset, restore_meta.as_ref());
         if let Some(meta) = restore_meta {
             restore_para_meta(&mut new_para, meta, &self.document.doc_info.para_shapes);
         }
@@ -7729,7 +7729,8 @@ impl DocumentCore {
                     .line_segs
                     .first()
                     .map(|seg| seg.vertical_pos);
-                let mut new_para = paragraphs[cell_para_idx].split_at(char_offset);
+                let mut new_para = paragraphs[cell_para_idx]
+                    .split_at_undoing_merge(char_offset, restore_meta.as_ref());
                 if let Some(meta) = restore_meta {
                     restore_para_meta(&mut new_para, meta, &self.document.doc_info.para_shapes);
                 }
