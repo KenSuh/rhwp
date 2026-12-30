@@ -61,6 +61,28 @@ pub fn attr_str(attr: &quick_xml::events::attributes::Attribute) -> String {
     }
 }
 
+/// 매니페스트에 없는 `binaryItemIDRef` 앞에 여는 단계가 붙이는 표시.
+pub const UNREGISTERED_BIN_ITEM_PREFIX: &str = "unregistered:";
+
+/// 매니페스트에 등록된 참조면 그 이름을, 미등록 표시가 붙은 참조면 `None` 을 돌려준다.
+pub fn registered_bin_item(value: &str) -> Option<&str> {
+    (!value.starts_with(UNREGISTERED_BIN_ITEM_PREFIX)).then_some(value)
+}
+
+/// 채우기·OLE·글머리표 참조의 BinData 순번. 미등록 참조는 어느 순번도 아니므로 0 이다 —
+/// 이름의 숫자를 뽑으면 나중에 그 순번을 받은 다른 그림을 가리킨다.
+pub fn bin_item_slot(attr: &quick_xml::events::attributes::Attribute) -> u16 {
+    registered_bin_item(&attr_str(attr))
+        .map(|value| {
+            value
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
 /// 속성 값이 특정 문자열과 일치하는지 확인 (비교용)
 pub fn attr_eq(attr: &quick_xml::events::attributes::Attribute, val: &str) -> bool {
     attr.value.as_ref() == val

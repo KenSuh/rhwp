@@ -14,6 +14,7 @@ import { releaseHostLayoutPrograms, hostFontLayoutEnabled, hasHostFontProvider, 
 import { collectHostFontRequests } from './host-font-requests';
 import type { BodyParagraphAddress, CanvasMetricDocument } from './canvas-metric-session';
 import { requireCharShapeRunsDocument, parseCharShapeRuns, validateCharShapeRuns } from './char-shape-runs';
+import { PAST_PARAGRAPH_END } from './selection-end';
 import type { CharShapeRun } from './types';
 import type { HyperlinkTarget, HyperlinkContext } from './hyperlink';
 import { memoAnchorMatchesTarget, type MemoAnchor } from './memo';
@@ -3605,7 +3606,7 @@ export class WasmBridge {
 
   deleteRange(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number, atCaret = false): { ok: boolean; paraIdx: number; charOffset: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-    if (atCaret && this.bodyRangeHasInlineCaretSlots(sec, startPara, endPara)) return JSON.parse(this.doc.deleteRangeLogical(sec, startPara, startOffset, endPara, endOffset));
+    if (atCaret && (endOffset === PAST_PARAGRAPH_END || this.bodyRangeHasInlineCaretSlots(sec, startPara, endPara))) return JSON.parse(this.doc.deleteRangeLogical(sec, startPara, startOffset, endPara, endOffset));
     return JSON.parse(this.doc.deleteRange(sec, startPara, startOffset, endPara, endOffset));
   }
 
@@ -3616,6 +3617,7 @@ export class WasmBridge {
 
   // ─── 클립보드 API ──────────────────────────────────────
 
+  /** 시스템 클립보드 HTML 을 캐럿 범위가 아니라 복사한 조각에서 만들라는 표시를 붙인다. */
   private markLogicalCopy(result: string): string {
     return JSON.stringify({ ...JSON.parse(result), logicalSelection: true });
   }
@@ -3633,12 +3635,16 @@ export class WasmBridge {
 
   copySelection(sec: number, startPara: number, startOffset: number, endPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (endOffset === PAST_PARAGRAPH_END) return this.markLogicalCopy(this.doc.copySelection(sec, startPara, startOffset, endPara, endOffset));
     if (atCaret && this.bodyRangeHasInlineCaretSlots(sec, startPara, endPara)) return this.markLogicalCopy(this.doc.copySelectionLogical(sec, startPara, startOffset, endPara, endOffset));
     return this.doc.copySelection(sec, startPara, startOffset, endPara, endOffset);
   }
 
   copySelectionInCell(sec: number, parentPara: number, controlIdx: number, cellIdx: number, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (endOffset === PAST_PARAGRAPH_END) {
+      return this.markLogicalCopy(this.doc.copySelectionInCell(sec, parentPara, controlIdx, cellIdx, startCellPara, startOffset, endCellPara, endOffset));
+    }
     const path = JSON.stringify([{ controlIndex: controlIdx, cellIndex: cellIdx, cellParaIndex: startCellPara }]);
     if (atCaret && this.cellRangeHasInlineCaretSlots(sec, parentPara, path, startCellPara, endCellPara)) {
       return this.markLogicalCopy(this.doc.copySelectionInCellByPathLogical(sec, parentPara, path, startCellPara, startOffset, endCellPara, endOffset));
@@ -3648,6 +3654,7 @@ export class WasmBridge {
 
   copySelectionInCellByPath(sec: number, parentPara: number, pathJson: string, startCellPara: number, startOffset: number, endCellPara: number, endOffset: number, atCaret = false): string {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    if (endOffset === PAST_PARAGRAPH_END) return this.markLogicalCopy(this.doc.copySelectionInCellByPath(sec, parentPara, pathJson, startCellPara, startOffset, endCellPara, endOffset));
     if (atCaret && this.cellRangeHasInlineCaretSlots(sec, parentPara, pathJson, startCellPara, endCellPara)) return this.markLogicalCopy(this.doc.copySelectionInCellByPathLogical(sec, parentPara, pathJson, startCellPara, startOffset, endCellPara, endOffset));
     return (this.doc as any).copySelectionInCellByPath(sec, parentPara, pathJson, startCellPara, startOffset, endCellPara, endOffset);
   }

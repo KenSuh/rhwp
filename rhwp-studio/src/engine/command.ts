@@ -4,6 +4,7 @@ import type {
   RemovedParaMeta,
   WasmBridge,
 } from '@/core/wasm-bridge';
+import { selectionEndOffset } from '../core/selection-end';
 import type { BodyParagraphAddress } from '@/core/canvas-metric-session';
 import type { DocumentPosition, CharProperties, ParaProperties, CellPathLike, CellPathEntry, SectionDef, CellProperties } from '@/core/types';
 import type { HeaderFooterTextPosition, CellBlockSelectionState } from './cursor';
@@ -1271,7 +1272,7 @@ export class DeleteSelectionCommand implements EditCommand {
       this.snapshot = new SnapshotCommand('deleteSelection', end, start, (wasm) => {
         wasm.deleteRangeInCellByPath(
           start.sectionIndex, start.parentParaIndex!, cellPathJson(start),
-          cellParaIndexOf(start), start.charOffset, cellParaIndexOf(end), end.charOffset, true,
+          cellParaIndexOf(start), start.charOffset, cellParaIndexOf(end), selectionEndOffset(end), true,
         );
         return { ...start };
       });
@@ -1288,7 +1289,7 @@ export class DeleteSelectionCommand implements EditCommand {
         (wasm) => {
           wasm.deleteRange(
             start.sectionIndex, start.paragraphIndex, start.charOffset,
-            end.paragraphIndex, end.charOffset, true,
+            end.paragraphIndex, selectionEndOffset(end), true,
           );
           return { ...start };
         },

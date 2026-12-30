@@ -4,6 +4,11 @@ import { crc32, inflateRawSync } from 'node:zlib';
 
 const TEMPLATE = new URL('../../../samples/hwpx/ref/ref_empty.hwpx', import.meta.url);
 const SECTION = 'Contents/section0.xml';
+const MANIFEST = 'Contents/content.hpf';
+/** 1×1 PNG. */
+export const PNG = new Uint8Array(Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64',
+));
 const decoder = new TextDecoder();
 
 function readEntries(zip: Uint8Array): Map<string, Uint8Array> {
@@ -58,9 +63,16 @@ function writeEntries(entries: ReadonlyMap<string, Uint8Array>): Uint8Array {
   return new Uint8Array(Buffer.concat([...chunks, central, tail]));
 }
 
-/** 본문 XML 로 HWPX 한 부를 만든다. */
-export function hwpxOf(content: string): Uint8Array {
+/** 본문 XML 로 HWPX 한 부를 만든다. `images` 는 매니페스트에 올리고 데이터도 넣을 PNG 의 항목 id 다. */
+export function hwpxOf(content: string, images: readonly string[] = []): Uint8Array {
   const entries = readEntries(readFileSync(TEMPLATE));
+  const items = images.map((id) => {
+    entries.set(`BinData/${id}.png`, PNG);
+    return `<opf:item id="${id}" href="BinData/${id}.png" media-type="image/png" isEmbeded="1"/>`;
+  });
+  entries.set(MANIFEST, Buffer.from(
+    decoder.decode(entries.get(MANIFEST)).replace('</opf:manifest>', `${items.join('')}</opf:manifest>`),
+  ));
   entries.set(SECTION, Buffer.from(
     '<hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"'
     + ` xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section">${content}</hs:sec>`,

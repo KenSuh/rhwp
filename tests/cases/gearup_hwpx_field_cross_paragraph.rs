@@ -1875,3 +1875,189 @@ fn c8_text_selection_ending_before_a_trailing_table_leaves_the_table() {
         assert_eq!(secrets(&editor), 1, "합친 문단 [{start}, 2) 논리={logical}");
     }
 }
+
+#[test]
+fn c9_partial_field_pasted_into_another_field_joins_that_field() {
+    let one = |from, to| ((0, from), (0, to));
+    for (before, range, cut, paste, after) in [
+        // 필드의 앞·가운데·끝을 다른 필드 안에 붙인다.
+        ("Z[ABC][DEF]Y", one(1, 2), false, (0, 5), "Z[ABC][DAEF]Y"),
+        ("Z[ABC][DEF]Y", one(1, 2), true, (0, 4), "Z[BC][DAEF]Y"),
+        ("Z[ABC][DEF]Y", one(2, 3), false, (0, 5), "Z[ABC][DBEF]Y"),
+        ("Z[ABC][DEF]Y", one(3, 4), false, (0, 5), "Z[ABC][DCEF]Y"),
+        // 뒤 필드에서 앞 필드로.
+        ("Z[ABC][DEF]Y", one(4, 5), false, (0, 2), "Z[ADBC][DEF]Y"),
+        ("Z[ABC][DEF]Y", one(4, 5), true, (0, 3), "Z[ABDC][EF]Y"),
+        // 필드 밖의 글과 함께 고른 앞부분, 두 필드에 걸친 선택.
+        ("Z[ABC][DEF]Y", one(0, 2), false, (0, 5), "Z[ABC][DZAEF]Y"),
+        ("Z[ABC][DEF]Y", one(3, 5), false, (0, 6), "Z[ABC][DECDF]Y"),
+        // 겹친 필드 안에 붙인다.
+        (
+            "Z[ABC][D[EF]G]Y",
+            one(1, 2),
+            false,
+            (0, 6),
+            "Z[ABC][D[EAF]G]Y",
+        ),
+        (
+            "Z[ABC][D[EF]G]Y",
+            one(5, 6),
+            false,
+            (0, 2),
+            "Z[AEBC][D[EF]G]Y",
+        ),
+        // 통째로 고른 필드는 필드로 남고, 붙은 자리의 필드도 뒷글을 잃지 않는다.
+        (
+            "Z[ABC][DEF]Y",
+            one(1, 4),
+            false,
+            (0, 5),
+            "Z[ABC][D[ABC]EF]Y",
+        ),
+        // 같은 필드 안으로 돌아가는 글.
+        ("Z[ABC][DEF]Y", one(1, 2), false, (0, 2), "Z[AABC][DEF]Y"),
+        ("Z[ABC][DEF]Y", one(1, 2), false, (0, 3), "Z[ABAC][DEF]Y"),
+        // 문단에 걸친 필드 안.
+        (
+            "Z[ABC]/X[DE/FG]Y",
+            one(1, 2),
+            false,
+            (1, 2),
+            "Z[ABC]/X[DAE/FG]Y",
+        ),
+        (
+            "Z[ABC]/X[DE/FG]Y",
+            one(1, 2),
+            false,
+            (2, 1),
+            "Z[ABC]/X[DE/FAG]Y",
+        ),
+        (
+            "Z[ABC]/X[DE/FG]Y",
+            one(1, 2),
+            false,
+            (2, 0),
+            "Z[ABC]/X[DE/AFG]Y",
+        ),
+        (
+            "X[AB/CD]/Z[EFG]Y",
+            one(1, 2),
+            false,
+            (2, 2),
+            "X[AB/CD]/Z[EAFG]Y",
+        ),
+        // 여러 문단 조각.
+        (
+            "P/Q/Z[DEF]Y",
+            ((0, 0), (1, 1)),
+            false,
+            (2, 2),
+            "P/Q/Z[DP/QEF]Y",
+        ),
+        (
+            "PX/[ABC]/Z[DEF]Y",
+            ((0, 1), (1, 2)),
+            false,
+            (2, 2),
+            "PX/[ABC]/Z[DX/ABEF]Y",
+        ),
+    ] {
+        each_editor(&marked(before), |mut editor, label| {
+            assert_eq!(editor.saved(), before, "{label}: 픽스처");
+            editor.copy(range);
+            if cut {
+                editor.delete(range);
+            }
+            editor.paste(paste);
+            assert_eq!(
+                editor.saved(),
+                after,
+                "{label}: {before} {range:?} 자르기={cut} → {paste:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn c9_partial_field_joins_after_an_inline_object_on_the_same_line() {
+    // 글자처럼 취급한 표가 앞에 있으면 논리 자리가 글자 자리보다 한 칸 뒤다.
+    let table = table_with_secret_field().replacen(
+        "<hp:tr>",
+        r#"<hp:pos treatAsChar="1" vertRelTo="PARA" horzRelTo="PARA"/><hp:tr>"#,
+        1,
+    );
+    let table = table.replace(&begin(1), "").replace(&end(1), "");
+    let start = table.find("<hp:tbl ").unwrap();
+    let end = table.rfind("</hp:tbl>").unwrap() + "</hp:tbl>".len();
+    let content =
+        marked("Z[ABC][DEF]Y").replacen("<hp:t>Z", &format!("{}<hp:t>Z", &table[start..end]), 1);
+    for depth in 0..3 {
+        let mut editor = Editor::open(&content, depth, true);
+        editor.copy(((0, 2), (0, 3)));
+        editor.paste((0, 6));
+        let saved = editor.saved();
+        assert!(saved.ends_with("Z[ABC][DAEF]Y"), "깊이 {depth}: {saved}");
+    }
+}
+
+#[test]
+fn c8_whole_range_takes_every_object_and_an_ordinary_range_does_not() {
+    // 전체 선택만 끝을 u32::MAX 로 보낸다. 경계 삭제가 거절하던 조합도 복사한 만큼 지운다.
+    const PAST_END: usize = u32::MAX as usize;
+    let table = table_with_secret_field();
+    let start = table.find("<hp:tbl ").unwrap();
+    let object = &table[start..table.rfind("</hp:tbl>").unwrap() + "</hp:tbl>".len()];
+    let inline = object.replacen(
+        "<hp:tr>",
+        r#"<hp:pos treatAsChar="1" vertRelTo="PARA" horzRelTo="PARA"/><hp:tr>"#,
+        1,
+    );
+    let field = format!("{}<hp:t>F</hp:t>{}", begin(7), end(7));
+    let secrets = |editor: &Editor| {
+        section_xml(&editor.doc.export_hwpx_native().unwrap())
+            .matches("SECRET")
+            .count()
+    };
+    for (label, last) in [
+        ("표", format!("<hp:t>ZZ</hp:t>{object}")),
+        ("글자처럼 취급한 표", format!("<hp:t>ZZ</hp:t>{inline}")),
+        ("표 둘", format!("<hp:t>ZZ</hp:t>{object}{object}")),
+        ("필드와 표", format!("{field}<hp:t>ZZ</hp:t>{object}")),
+        ("표만", object.to_string()),
+    ] {
+        let tables = last.matches("<hp:tbl ").count();
+        for before in [
+            vec![],
+            vec!["<hp:t>HEAD</hp:t>"],
+            vec!["<hp:t>HEAD</hp:t>", object],
+        ] {
+            let content: String = (before.iter().copied())
+                .chain([last.as_str()])
+                .map(paragraph)
+                .collect();
+            let tables = tables + before.len() / 2;
+            let whole = ((0, 0), (before.len(), PAST_END));
+            each_editor(&content, |mut editor, place| {
+                let label = format!("{label} · {place} · 앞 문단 {}", before.len());
+                assert_eq!(secrets(&editor), tables, "{label}: 픽스처");
+                editor.logical = false;
+                editor.copy(whole);
+                editor.paste((0, 0));
+                assert_eq!(secrets(&editor), 2 * tables, "{label}: 복사");
+            });
+            each_editor(&content, |mut editor, place| {
+                let label = format!("{label} · {place} · 앞 문단 {}", before.len());
+                editor.logical = true;
+                editor.delete(whole);
+                assert_eq!(secrets(&editor), 0, "{label}: 삭제");
+                let saved = editor.saved();
+                assert!(
+                    !saved.contains("ZZ") && !saved.contains("HEAD"),
+                    "{label}: {saved}"
+                );
+                editor.type_text((0, 0), "NEW");
+                assert!(editor.saved().contains("NEW"), "{label}: 지운 뒤 입력");
+            });
+        }
+    }
+}

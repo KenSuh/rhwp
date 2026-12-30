@@ -20,6 +20,7 @@ import {
 import type { DocumentPosition, CursorRect, CellBbox, CellPathLike, ControlPlace } from '@/core/types';
 import { atOtherSelectedField, controlPlaceOf, positionOfPlace, selectedFieldAt } from './control-place';
 import type { WasmBridge } from '@/core/wasm-bridge';
+import { selectionEndOffset } from '@/core/selection-end';
 import { tableObjectClipboardTarget } from './table-object-clipboard-target';
 import { inlineOfficeClipboardImages, liftImagesToBlockLevel, needsRtfImageInlining } from './office-clipboard-images';
 import { unsupportedHwpJsonControls } from './hwpjson-paste-guard';
@@ -1923,7 +1924,7 @@ export function handleSelectAll(this: any): void {
   this.cursor.clearSelection();
   this.cursor.moveTo({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 });
   this.cursor.setAnchor();
-  this.cursor.moveToDocumentEnd();
+  if (this.cursor.moveToDocumentEnd()) this.cursor.markWholeContentSelected();
   this.updateCaret(true);
 }
 
@@ -2019,6 +2020,7 @@ export function onCopy(this: any, e: ClipboardEvent): boolean {
   const sel = this.cursor.getSelectionOrdered();
   if (!sel) return false;
   const { start, end } = sel;
+  const endOffset = selectionEndOffset(end);
 
   try {
     // WASM 내부 클립보드에 복사 (서식 보존)
@@ -2027,19 +2029,19 @@ export function onCopy(this: any, e: ClipboardEvent): boolean {
       result = this.wasm.copySelectionInCellByPath(
         start.sectionIndex, start.parentParaIndex!, JSON.stringify(start.cellPath),
         cellParaIndexOf(start), start.charOffset,
-        cellParaIndexOf(end), end.charOffset, true,
+        cellParaIndexOf(end), endOffset, true,
       );
     } else if (start.parentParaIndex !== undefined) {
       result = this.wasm.copySelectionInCell(
         start.sectionIndex, start.parentParaIndex, start.controlIndex!, start.cellIndex!,
         start.cellParaIndex!, start.charOffset,
-        end.cellParaIndex!, end.charOffset, true,
+        end.cellParaIndex!, endOffset, true,
       );
     } else {
       result = this.wasm.copySelection(
         start.sectionIndex,
         start.paragraphIndex, start.charOffset,
-        end.paragraphIndex, end.charOffset, true,
+        end.paragraphIndex, endOffset, true,
       );
     }
     const copied = JSON.parse(result);

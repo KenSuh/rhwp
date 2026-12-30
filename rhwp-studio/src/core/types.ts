@@ -913,6 +913,11 @@ export interface DocumentPosition {
   isTextBox?: boolean;
   /** hitTest에서 계산된 커서 좌표 (중첩 표 등 getCursorRect 폴백용) */
   cursorRect?: CursorRect;
+  /**
+   * 전체 선택의 끝. 떠 있는 개체는 캐럿 칸이 없어 `charOffset` 만으로는 «글 끝까지» 와 «문단 뒤에
+   * 붙은 개체까지» 를 가를 수 없다. 선택의 끝에만 붙고 캐럿 위치에는 남지 않는다.
+   */
+  coversTrailingObjects?: true;
 }
 
 /** 컨트롤이 든 문단 주소 (`getBookmarks`의 `place` 꼴). cellPath는 본문 문단에서 시작하는 [컨트롤, 셀, 문단] 경로다. */

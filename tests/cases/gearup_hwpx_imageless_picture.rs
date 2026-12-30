@@ -354,3 +354,163 @@ fn raw_t5_saves_and_keeps_its_image_and_imageless_pictures() {
     let reopened = parse_hwpx(&exported).expect("exported T5 reopens");
     assert_eq!(picture_bin_ids(&reopened), picture_bin_ids(&doc));
 }
+
+/// 첫 문단에 앞의 그림과 무관한 그림을 넣는다.
+fn insert_unrelated(core: &mut rhwp::DocumentCore, para: usize) {
+    core.insert_picture_native(0, para, 0, &[], PNG, 100, 100, 1, 1, "png", "", None, None)
+        .unwrap();
+}
+
+#[test]
+fn inserting_an_unrelated_picture_never_resolves_a_dangling_reference() {
+    // 풀리지 않은 이름이 나중에 받을 순번과 같아도, 그 그림을 지정하거나 지울 때까지 저장을 거부한다.
+    let cases: [(&str, &[&str]); 5] = [
+        ("image1", &[]),
+        ("image2", &["image1"]),
+        ("image2", &["logo"]),
+        ("image3", &["image1"]),
+        ("foo1", &[]),
+    ];
+    for (dangling, registered) in cases {
+        for path in [&[][..], &["셀"], &["셀", "셀"], &["표 캡션"], &["글상자"]] {
+            for quote in ['"', '\''] {
+                let label = format!("{registered:?} + {dangling} · {path:?} · {quote}");
+                let lost = picture(dangling).replace(
+                    &format!("binaryItemIDRef=\"{dangling}\""),
+                    &format!("binaryItemIDRef = {quote}{dangling}{quote}"),
+                );
+                let lost = (path.iter().rev()).fold(lost, |inner, kind| container(kind, &inner));
+                let good: String = registered.iter().map(|id| picture(id)).collect();
+                let images: Vec<(&str, &[u8])> = registered.iter().map(|id| (*id, PNG)).collect();
+                let body = format!("{lost}{good}{}", text_paragraph("OTHER"));
+                let input = fixture_with_images(&body, &images);
+                save_error(&label, &input);
+
+                let mut core = rhwp::DocumentCore::from_bytes(&input).unwrap();
+                for _ in 0..3 {
+                    insert_unrelated(&mut core, 1 + registered.len());
+                    let error = core
+                        .export_hwpx_native()
+                        .err()
+                        .unwrap_or_else(|| panic!("{label}: 다른 그림을 빌려 저장했다"))
+                        .to_string();
+                    assert!(error.contains(dangling), "{label}: {error}");
+                }
+                if path.is_empty() {
+                    core.delete_picture_control_native(0, 0, 0).unwrap();
+                    let saved = core
+                        .export_hwpx_native()
+                        .expect("그 그림을 지우면 저장된다");
+                    let xml = zip_entry(&saved, "Contents/section0.xml").unwrap();
+                    assert_eq!(img_refs(&xml).len(), 3 + registered.len(), "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// 항목 하나를 고친 HWPX.
+fn with_entry(hwpx: &[u8], name: &str, edit: impl Fn(String) -> String) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let mut original = zip::ZipArchive::new(Cursor::new(hwpx)).unwrap();
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..original.len() {
+        let mut entry = original.by_index(i).unwrap();
+        let path = entry.name().unwrap().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if path == name {
+            bytes = edit(String::from_utf8(bytes).unwrap()).into_bytes();
+        }
+        output
+            .start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        output.write_all(&bytes).unwrap();
+    }
+    output.finish().unwrap().into_inner()
+}
+
+#[test]
+fn dangling_fill_ole_and_bullet_references_never_borrow_an_inserted_picture() {
+    let brush = r#"<hc:fillBrush><hc:imgBrush mode="TILE"><hc:img binaryItemIDRef="image1" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/></hc:imgBrush></hc:fillBrush>"#;
+    let object =
+        |inner: &str| text_paragraph("").replace("<hp:t></hp:t>", inner) + &text_paragraph("OTHER");
+    let sized = r#"<hp:sz width="3000" height="2000"/>"#;
+    let text = r#"<hp:t>binaryItemIDRef="image1" &lt;img binaryItemIDRef='image1'</hp:t>"#;
+    let header = |extra: &str, list: &str| {
+        let extra = extra.to_string();
+        let close = format!("</hh:{list}>");
+        with_entry(
+            &fixture(&text_paragraph("OTHER")),
+            "Contents/header.xml",
+            move |xml| {
+                assert!(xml.contains("<hh:borderFills"), "픽스처 머리글");
+                if xml.contains(&close) {
+                    xml.replace(&close, &format!("{extra}{close}"))
+                } else {
+                    let added = format!("<hh:{list} itemCnt=\"1\">{extra}{close}</hh:refList>");
+                    xml.replace("</hh:refList>", &added)
+                }
+            },
+        )
+    };
+    for (label, input) in [
+        (
+            "도형 채우기",
+            fixture(&object(&format!("<hp:rect>{brush}{sized}</hp:rect>"))),
+        ),
+        (
+            "OLE",
+            fixture(&object(&format!(
+                r#"<hp:ole id="1" binaryItemIDRef="image1">{sized}</hp:ole>"#
+            ))),
+        ),
+        ("본문 글자", fixture(&object(text))),
+        (
+            "테두리/배경",
+            header(
+                &format!(r#"<hh:borderFill id="99" threeD="0" shadow="0">{brush}</hh:borderFill>"#),
+                "borderFills",
+            ),
+        ),
+        (
+            "글머리표",
+            header(
+                r#"<hh:bullet id="1" char="□" useImage="1"><hh:paraHead level="0"/><hc:img binaryItemIDRef="image1" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/></hh:bullet>"#,
+                "bullets",
+            ),
+        ),
+    ] {
+        let mut core = rhwp::DocumentCore::from_bytes(&input).unwrap();
+        let para = usize::from(!matches!(label, "테두리/배경" | "글머리표"));
+        insert_unrelated(&mut core, para);
+        let saved = core
+            .export_hwpx_native()
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let bound = |hwpx: &[u8]| -> usize {
+            ["Contents/section0.xml", "Contents/header.xml"]
+                .iter()
+                .map(|name| {
+                    zip_entry(hwpx, name)
+                        .unwrap()
+                        .matches(" binaryItemIDRef=\"image1\"")
+                        .count()
+                })
+                .sum()
+        };
+        assert_eq!(
+            bound(&saved),
+            1,
+            "{label}: 넣은 그림 하나만 image1 을 가리킨다"
+        );
+        let again = serialize_hwpx(&parse_hwpx(&saved).unwrap()).unwrap();
+        assert_eq!(bound(&again), 1, "{label}: 다시 저장");
+        if label == "본문 글자" {
+            assert_eq!(
+                parse_hwpx(&again).unwrap().sections[0].paragraphs[0].text,
+                r#"binaryItemIDRef="image1" <img binaryItemIDRef='image1'"#,
+                "글자는 그대로다"
+            );
+        }
+    }
+}

@@ -65,6 +65,11 @@ export class CursorState {
 
   /** 선택 시작점 (anchor). null이면 선택 없음 */
   private anchor: DocumentPosition | null = null;
+  /**
+   * 전체 선택(문서·구역·셀)이 세운 두 끝. 캐럿이나 anchor 가 다른 자리로 가면 저절로 풀린다.
+   * 같은 글자 범위를 끌어서 고른 선택과 달리, 마지막 문단 뒤에 떠 있는 개체까지 고른 것이다.
+   */
+  private wholeContent: { anchor: DocumentPosition; focus: DocumentPosition } | null = null;
   /** 각주/미주 내부 선택 시작점. 본문 anchor와 별도로 관리한다. */
   private fnAnchor: { fnParaIdx: number; charOffset: number } | null = null;
   /** 머리말/꼬리말 내부 선택 시작점. 정의 target까지 함께 소유한다. */
@@ -128,6 +133,7 @@ export class CursorState {
       preferredX: this.preferredX,
       atLineEnd: this.atLineEnd,
       anchor: this.anchor,
+      wholeContent: this.isWholeContentSelected(),
       fnAnchor: this.fnAnchor,
       hfAnchor: this.hfAnchor,
       _headerFooterMode: this._headerFooterMode,
@@ -169,6 +175,8 @@ export class CursorState {
         this.preferredX = state.preferredX;
         this.atLineEnd = state.atLineEnd;
         this.anchor = state.anchor;
+        this.wholeContent = null;
+        if (state.wholeContent) this.markWholeContentSelected();
         this.fnAnchor = state.fnAnchor;
         this.hfAnchor = state.hfAnchor;
         this._headerFooterMode = state._headerFooterMode;
@@ -227,6 +235,9 @@ export class CursorState {
   /** 선택 영역을 start < end 순서로 반환한다 */
   getSelectionOrdered(): { start: DocumentPosition; end: DocumentPosition } | null {
     if (!this.anchor) return null;
+    if (this.isWholeContentSelected()) {
+      return { start: { ...this.anchor }, end: { ...this.position, coversTrailingObjects: true } };
+    }
     const cmp = CursorState.comparePositions(this.anchor, this.position);
     if (cmp <= 0) {
       return { start: { ...this.anchor }, end: { ...this.position } };
@@ -290,6 +301,17 @@ export class CursorState {
     return cmp <= 0
       ? { start: { ...this.hfAnchor }, end: focus, previewPage: this._hfPreviewPage }
       : { start: focus, end: { ...this.hfAnchor }, previewPage: this._hfPreviewPage };
+  }
+
+  /** 지금 선택(anchor=처음, focus=끝)이 담긴 곳의 내용 전부임을 기록한다. */
+  markWholeContentSelected(): void {
+    this.wholeContent = this.anchor && { anchor: this.anchor, focus: this.position };
+  }
+
+  private isWholeContentSelected(): boolean {
+    return this.wholeContent !== null
+      && this.wholeContent.anchor === this.anchor
+      && this.wholeContent.focus === this.position;
   }
 
   /** 현재 위치를 anchor로 설정 (선택 시작) */
@@ -390,8 +412,10 @@ export class CursorState {
     blockPhase: number | null = null,
   ): boolean {
     if (!this.isVerifiedBodyPosition(start) || !this.isVerifiedBodyPosition(end)) return false;
+    const { coversTrailingObjects, ...focus } = end;
     this.anchor = { ...start };
-    this.position = { ...end };
+    this.position = focus;
+    if (coversTrailingObjects) this.markWholeContentSelected();
     // 범위와 블록 상태를 **한 번에** 세운다. 따로 세우면 그 사이에 "단계는 있는데 범위가 없는"
     // 상태가 생기고, 다음 F3 가 그 단계에서 이어 확장해 엉뚱한 범위를 만든다.
     this._blockSelectionMode = blockPhase !== null;
@@ -642,8 +666,11 @@ export class CursorState {
   /** 현재 조판에서 문서 위치의 캐럿 좌표를 구한다. */
   moveTo(pos: DocumentPosition): void {
     // 편집 명령이나 조합 앵커는 이전 클릭의 좌표를 물려받을 수 있다.
-    const { cursorRect: _hitRect, ...position } = pos;
+    const { cursorRect: _hitRect, coversTrailingObjects: _selectionEnd, ...position } = pos;
+    // 쪽 나누기가 끝난 뒤 좌표만 다시 구하려고 같은 자리로 옮기는 것은 선택을 바꾸지 않는다.
+    const stays = this.isWholeContentSelected() && CursorState.comparePositions(position, this.position) === 0;
     this.position = position;
+    if (stays) this.markWholeContentSelected();
     this.atLineEnd = false;
     this.updateRect();
   }
@@ -1107,8 +1134,8 @@ export class CursorState {
     this.updateRect();
   }
 
-  /** 문서 끝으로 이동 (Ctrl+End) */
-  moveToDocumentEnd(): void {
+  /** 문서 끝으로 이동 (Ctrl+End). 끝을 찾지 못하면 `false` 다. */
+  moveToDocumentEnd(): boolean {
     this.preferredX = null;
     this.atLineEnd = false;
     try {
@@ -1123,8 +1150,10 @@ export class CursorState {
         this.position = { sectionIndex: lastSec, paragraphIndex: 0, charOffset: 0 };
       }
       this.updateRect();
+      return true;
     } catch (e) {
       console.warn('[CursorState] moveToDocumentEnd 실패:', e);
+      return false;
     }
   }
 
@@ -1480,6 +1509,7 @@ export class CursorState {
       this.moveTo(atCpi(0, 0));
       this.setAnchor();
       this.moveTo(atCpi(lastCpi, lastLen));
+      this.markWholeContentSelected();
       return true;
     } catch (e) {
       console.warn('[CursorState] selectAllInCell 실패:', e);
@@ -1803,6 +1833,7 @@ export class CursorState {
         const lastParaLen = this.wasm.getParagraphLength(sec, paraCount - 1, true);
         this.anchor = { sectionIndex: sec, paragraphIndex: 0, charOffset: 0 };
         this.position = { sectionIndex: sec, paragraphIndex: paraCount - 1, charOffset: lastParaLen };
+        this.markWholeContentSelected();
       } else {
         // 문서 전체 선택
         const secCount = this.wasm.getSectionCount();
@@ -1811,6 +1842,7 @@ export class CursorState {
         const lastParaLen = this.wasm.getParagraphLength(lastSec, lastParaCount - 1, true);
         this.anchor = { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 };
         this.position = { sectionIndex: lastSec, paragraphIndex: lastParaCount - 1, charOffset: lastParaLen };
+        this.markWholeContentSelected();
         this._expandPhase = 5; // cap
       }
       this.updateRect();

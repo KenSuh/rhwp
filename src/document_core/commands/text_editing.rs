@@ -5,8 +5,8 @@ use super::super::helpers::{
 };
 use super::super::queries::rendering::FocusedPageTreePatch;
 use super::clipboard::{
-    logical_selection_end, text_end_includes_objects, text_to_split_logical_offset,
-    PAST_PARAGRAPH_END,
+    is_past_paragraph_end, logical_selection_end, text_end_includes_objects,
+    text_to_split_logical_offset, PAST_PARAGRAPH_END,
 };
 use super::formatting::restore_para_meta;
 use crate::document_core::{
@@ -188,6 +188,20 @@ fn cell_boundary_has_objects(
     Ok(true)
 }
 
+/// 전체 선택처럼 문단을 처음부터 끝까지 고른 삭제. 글과 함께 복사가 담는 개체를 모두 지운다.
+///
+/// 남길 개체가 없으므로 경계 삭제가 거절하는 조합(필드가 있는 문단, 같은 자리의 여러 개체, 셀 안
+/// 도형)도 그대로 지운다. 구역·단 정의와 글을 잃은 필드의 처리는 글자 삭제와 같다.
+fn clear_paragraph(paragraph: &mut Paragraph) {
+    let length = paragraph.text.chars().count();
+    crate::document_core::queries::memo_query::delete_text_at_keeping_memos(paragraph, 0, length);
+    for index in (0..paragraph.controls.len()).rev() {
+        if Paragraph::is_split_movable_control(&paragraph.controls[index]) {
+            paragraph.remove_control(index);
+        }
+    }
+}
+
 fn delete_paragraph_boundary(
     paragraph: &mut Paragraph,
     start: usize,
@@ -367,6 +381,16 @@ fn delete_cell_range_logical(
     let last = paragraphs
         .get(end_para)
         .ok_or_else(|| HwpError::RenderError("끝 셀 문단 범위 초과".into()))?;
+    if start_offset == 0 && is_past_paragraph_end(end_offset) {
+        clear_paragraph(&mut paragraphs[start_para]);
+        if start_para != end_para {
+            paragraphs.drain(start_para + 1..end_para);
+            let mut next = paragraphs.remove(start_para + 1);
+            clear_paragraph(&mut next);
+            paragraphs[start_para].merge_from(&next);
+        }
+        return Ok(true);
+    }
     if [first, last].iter().all(|p| {
         p.controls
             .iter()
@@ -4293,6 +4317,7 @@ impl DocumentCore {
             cell_ctx,
             None,
             None,
+            false,
         )
     }
 
@@ -4309,6 +4334,19 @@ impl DocumentCore {
             return Err(HwpError::RenderError(
                 "시작 위치가 끝 위치보다 뒤에 있음".into(),
             ));
+        }
+        if start_logical == 0 && is_past_paragraph_end(end_logical) {
+            return self.delete_range_internal(
+                section_idx,
+                start_para,
+                0,
+                end_para,
+                0,
+                None,
+                None,
+                None,
+                true,
+            );
         }
         let para = |index| {
             self.document
@@ -4369,6 +4407,7 @@ impl DocumentCore {
             None,
             Some((start.1, end.1)),
             Some((start_logical, end_logical)),
+            false,
         )?;
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"paraIdx\":{},\"charOffset\":{}",
@@ -4385,7 +4424,13 @@ impl DocumentCore {
         selected: &[usize],
         logical_boundaries: bool,
         form_logical_range: Option<(usize, usize)>,
+        whole: bool,
     ) -> Result<(), HwpError> {
+        if whole {
+            self.forget_text_reflowed_tables_in_paragraph_at(section_idx, para_idx);
+            clear_paragraph(&mut self.document.sections[section_idx].paragraphs[para_idx]);
+            return Ok(());
+        }
         if let Some((from, to)) = form_logical_range {
             let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
             let suffix = paragraph.split_at(to);
@@ -4439,6 +4484,7 @@ impl DocumentCore {
         cell_ctx: Option<(usize, usize, usize)>,
         boundaries: Option<(bool, bool)>,
         form_logical_offsets: Option<(usize, usize)>,
+        whole: bool,
     ) -> Result<String, HwpError> {
         // 인덱스/범위 검증 — section_idx 범위, start/end para 범위, 뒤집힌 오프셋(start > end)
         if section_idx >= self.document.sections.len() {
@@ -4497,7 +4543,7 @@ impl DocumentCore {
         }
 
         // 글자 축 API도 지원하지 않는 필드·개체 경계를 바꾸기 전에 거절한다.
-        if boundaries.is_none() && cell_ctx.is_none() {
+        if boundaries.is_none() && cell_ctx.is_none() && !whole {
             let paragraphs = &self.document.sections[section_idx].paragraphs;
             let first_end = if start_para == end_para {
                 (
@@ -4590,7 +4636,8 @@ impl DocumentCore {
             if start_para == end_para {
                 // 같은 문단 내 삭제
                 let count = end_offset - start_offset;
-                if count > 0
+                if whole
+                    || count > 0
                     || !first_controls.is_empty()
                     || first_form_range.is_some_and(|(from, to)| from < to)
                 {
@@ -4602,6 +4649,7 @@ impl DocumentCore {
                         &first_controls,
                         boundaries.is_some(),
                         first_form_range,
+                        whole,
                     )?;
                     // [Task #2299] 리셋 판별용 — reflow 이전 저장 흐름 end 캡처.
                     let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
@@ -4691,6 +4739,7 @@ impl DocumentCore {
                     &last_controls,
                     boundaries.is_some(),
                     last_form_range,
+                    whole,
                 )?;
                 // 2) 중간 문단 역순 제거 (composed도 동기)
                 for mid_para in (start_para + 1..end_para).rev() {
@@ -4714,6 +4763,7 @@ impl DocumentCore {
                         &first_controls,
                         boundaries.is_some(),
                         first_form_range,
+                        whole,
                     )?;
                 }
                 // 4) 첫-마지막 문단 병합 (마지막 문단이 이제 start_para+1에 위치)
@@ -7614,6 +7664,8 @@ impl DocumentCore {
     }
 
     /// 셀 선택의 논리 캐럿 범위를 지운다. 기존 글자 축 API와 함께 유지한다.
+    ///
+    /// 시작이 0 이고 끝이 `u32::MAX` 면 전체 선택이다. 두 문단 사이의 글과 개체를 모두 지운다.
     #[allow(clippy::too_many_arguments)]
     pub fn delete_range_in_cell_by_path_logical_native(
         &mut self,

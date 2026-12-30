@@ -13,9 +13,9 @@ use crate::parser::tags;
 use crate::serializer::hwpx::char_shape_tables::{line_shape_id, underline_type_from_hwpx};
 
 use super::utils::{
-    attr_str, local_name, parse_bool, parse_color, parse_fill_alpha_byte, parse_gradient_type,
-    parse_hatch_style, parse_i16, parse_i32, parse_i8, parse_u16, parse_u32, parse_u8,
-    skip_element,
+    attr_str, bin_item_slot, local_name, parse_bool, parse_color, parse_fill_alpha_byte,
+    parse_gradient_type, parse_hatch_style, parse_i16, parse_i32, parse_i8, parse_u16, parse_u32,
+    parse_u8, skip_element,
 };
 use super::HwpxError;
 
@@ -1785,12 +1785,7 @@ fn parse_border_fill(
                                 for attr in ce.attributes().flatten() {
                                     match attr.key.as_ref().as_bytes() {
                                         b"binaryItemIDRef" => {
-                                            let val = attr_str(&attr);
-                                            let num: String = val
-                                                .chars()
-                                                .filter(|c| c.is_ascii_digit())
-                                                .collect();
-                                            img_fill.bin_data_id = num.parse().unwrap_or(0);
+                                            img_fill.bin_data_id = bin_item_slot(&attr);
                                         }
                                         // imgBrush 속성에 없고 img에만 있는 경우도 같은
                                         // HWPX→HWP5 공통 모델 정규화 규약을 적용한다.
@@ -2095,13 +2090,10 @@ fn parse_bullet_hwpx(
                         .flatten()
                         .find(|a| a.key.as_ref().as_bytes() == b"binaryItemIDRef")
                     {
-                        let s = attr.value.as_ref().to_owned();
-                        let num: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-                        if let Ok(id) = num.parse::<i32>() {
-                            if id > 0 {
-                                bullet.image_bullet = id;
-                                has_image_ref = true;
-                            }
+                        let id = bin_item_slot(&attr);
+                        if id > 0 {
+                            bullet.image_bullet = id.into();
+                            has_image_ref = true;
                         }
                     }
                 }

@@ -441,8 +441,8 @@ fn drop_first_section_def_like_hancom(section: &mut Section) {
 /// 이름 번호와 위치가 어긋난 문서(156532835: `image15, image14, image4, …`)에서
 /// 참조 19개 중 12개가 다른 BinData 로 착지해 그림이 통째로 뒤바뀌었다
 /// (10k HWPX 2,283건 중 34건 오배선 실측). id → 위치+1 맵을 먼저 만들고 각
-/// `binaryItemIDRef` 값을 정확히 한 번만 다시 쓴다. 맵에 없는 참조(BinData
-/// 항목이 아닌 것)는 그대로 둔다.
+/// `binaryItemIDRef` 값을 정확히 한 번만 다시 쓴다. 맵에 없는 그림·OLE 참조는
+/// 미등록 표시를 붙인다.
 fn canonicalize_bin_item_refs(xml: &str, bin_data_items: &[content::PackageItem]) -> String {
     canonicalize_bin_item_refs_where(xml, bin_data_items, |_| true)
 }
@@ -458,91 +458,81 @@ fn canonicalize_header_image_refs(xml: &str, bin_data_items: &[content::PackageI
 }
 
 /// `binaryItemIDRef` 를 담은 요소 이름이 `rewrite_tag` 를 만족할 때만 다시 쓴다.
+///
+/// 매니페스트에 없는 이름은 모두 `utils::UNREGISTERED_BIN_ITEM_PREFIX` 를 붙여 남긴다. `image1` 처럼
+/// 생긴 이름을 그대로 두면 그 번호가 비어 있는 동안만 미해결이고, 나중에 넣은 그림이 그 순번을
+/// 받는 순간 다른 그림을 가리킨다. 풀림 여부는 여는 시점의 매니페스트로만 정한다.
 fn canonicalize_bin_item_refs_where(
     xml: &str,
     bin_data_items: &[content::PackageItem],
     rewrite_tag: impl Fn(&str) -> bool,
 ) -> String {
+    const KEY: &str = "binaryItemIDRef";
     let canonical: HashMap<&str, String> = bin_data_items
         .iter()
         .enumerate()
         .map(|(i, item)| (item.id.as_str(), format!("image{}", i + 1)))
         .collect();
-    if canonical.is_empty() {
-        return xml.to_string();
-    }
-    const KEY: &str = "binaryItemIDRef=\"";
-    const UNREGISTERED_REFERENCE_PREFIX: &str = "unregistered:";
-    let canonical_names: std::collections::HashSet<&str> =
-        canonical.values().map(String::as_str).collect();
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(pos) = rest.find(KEY) {
-        let value_start = pos + KEY.len();
-        out.push_str(&rest[..value_start]);
-        rest = &rest[value_start..];
-        let Some(end) = rest.find('"') else {
-            break;
+    let mut copied = 0;
+    for (key, _) in xml.match_indices(KEY) {
+        // 앞 참조의 값 안이거나, 태그 안의 속성 이름이 아니면(본문 글자·주석) 건드리지 않는다.
+        if key < copied {
+            continue;
+        }
+        let Some(tag) = open_tag_name(&xml[..key]).filter(|tag| rewrite_tag(tag)) else {
+            continue;
         };
-        let value = &rest[..end];
-        let tag = out.rfind('<').map_or("", |start| {
-            out[start + 1..]
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or("")
-        });
-        match canonical.get(value).filter(|_| rewrite_tag(tag)) {
+        let after_key = xml[key + KEY.len()..].trim_start();
+        let Some(quoted) = after_key.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        let Some(quote) = quoted.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let value_start = xml.len() - quoted.len() + 1;
+        let Some(len) = xml[value_start..].find(quote) else {
+            continue;
+        };
+        let value = &xml[value_start..value_start + len];
+        let id = quick_xml::escape::unescape(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+        out.push_str(&xml[copied..value_start]);
+        match canonical.get(value).or_else(|| canonical.get(id.as_ref())) {
             Some(canon) => out.push_str(canon),
             None => {
-                // 매니페스트에 없는 이름이 정규 이름과 우연히 같으면 다른 그림을 가리키게 된다.
-                if rewrite_tag(tag) && canonical_names.contains(value) {
-                    out.push_str(UNREGISTERED_REFERENCE_PREFIX);
+                let image = matches!(tag.rsplit(':').next(), Some("img" | "image" | "ole"));
+                if image && !value.is_empty() && utils::registered_bin_item(value).is_some() {
+                    out.push_str(utils::UNREGISTERED_BIN_ITEM_PREFIX);
                 }
                 out.push_str(value);
             }
         }
-        rest = &rest[end..]; // 닫는 따옴표부터 이어 붙인다.
+        copied = value_start + len;
     }
-    out.push_str(rest);
+    out.push_str(&xml[copied..]);
     out
 }
 
-/// 그림 글머리표의 manifest 참조도 본문 그림과 같은 BinData 순번으로 정규화한다.
-/// 글꼴 등의 다른 header 참조는 원본 ID로 별도 해석하므로 글머리표 구간만 바꾼다.
-fn canonicalize_bullet_image_refs(xml: &str, items: &[content::PackageItem]) -> String {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut ranges = Vec::new();
-    let mut start = None;
-    loop {
-        let before = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "bullet" => start = Some(before),
-            Ok(Event::End(e)) if e.local_name().as_ref() == "bullet" => {
-                if let Some(begin) = start.take() {
-                    ranges.push((begin, reader.buffer_position() as usize));
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+/// `before` 의 끝이 시작 태그 안의 속성 이름 자리면 그 태그 이름을 돌려준다.
+fn open_tag_name(before: &str) -> Option<&str> {
+    let tag = &before[before.rfind('<')? + 1..];
+    if tag.starts_with(['!', '?', '/']) || !tag.ends_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut quote = None;
+    for c in tag.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c == '>' => return None,
+            None => {}
         }
     }
-    let mut out = String::with_capacity(xml.len());
-    let mut last = 0;
-    for (begin, end) in ranges {
-        if begin < last
-            || end > xml.len()
-            || !xml.is_char_boundary(begin)
-            || !xml.is_char_boundary(end)
-        {
-            return xml.to_string();
-        }
-        out.push_str(&xml[last..begin]);
-        out.push_str(&canonicalize_bin_item_refs(&xml[begin..end], items));
-        last = end;
-    }
-    out.push_str(&xml[last..]);
-    out
+    quote
+        .is_none()
+        .then(|| tag.split(|c: char| c.is_ascii_whitespace()).next())
+        .flatten()
 }
 
 fn attach_hwpx_master_page(
@@ -703,7 +693,7 @@ fn parse_hwpx_package(
 
     // 3. header.xml → DocInfo, DocProperties
     let original_header = reader.read_file("Contents/header.xml")?;
-    let header_xml = canonicalize_bullet_image_refs(&original_header, &package_info.bin_data_items);
+    let header_xml = canonicalize_header_image_refs(&original_header, &package_info.bin_data_items);
     let tracking_visibility = tracked_changes::Visibility::from_header(&header_xml)?;
     // 평문 여백의 단위 전환은 header.xml이 아닌 패키지 xmlVersion에 따른다.
     let physical_plain_margin = hwpx_aux_entries
@@ -711,10 +701,8 @@ fn parse_hwpx_package(
         .find(|(path, _)| path == "version.xml")
         .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
         .is_some_and(physical_para_margin_units_from_version);
-    let (mut doc_info, doc_properties) = header::parse_hwpx_header_with_plain_margin_units(
-        &canonicalize_header_image_refs(&header_xml, &package_info.bin_data_items),
-        physical_plain_margin,
-    )?;
+    let (mut doc_info, doc_properties) =
+        header::parse_hwpx_header_with_plain_margin_units(&header_xml, physical_plain_margin)?;
     use crate::model::document_compatibility::DocumentCompatibility;
     if let Ok(bytes) = reader.read_file_bytes_limited(
         DocumentCompatibility::HWPX_ENTRY,

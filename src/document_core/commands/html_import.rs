@@ -307,8 +307,11 @@ impl DocumentCore {
 
         if has_controls {
             // 컨트롤 포함 문단은 merge 불가 → 직접 삽입
-            let right_half =
-                self.document.sections[section_idx].paragraphs[para_idx].split_at(char_offset);
+            let right_half = super::clipboard::split_for_paste(
+                &mut self.document.sections[section_idx].paragraphs[para_idx],
+                char_offset,
+                &[],
+            );
 
             // 현재 문단 (왼쪽 반)이 비어있으면 첫 번째 파싱 문단으로 대체
             let left_empty = self.document.sections[section_idx].paragraphs[para_idx]
@@ -400,8 +403,11 @@ impl DocumentCore {
         }
 
         // 다중 문단 삽입 (컨트롤 없는 텍스트만)
-        let right_half =
-            self.document.sections[section_idx].paragraphs[para_idx].split_at(char_offset);
+        let right_half = super::clipboard::split_for_paste(
+            &mut self.document.sections[section_idx].paragraphs[para_idx],
+            char_offset,
+            &[],
+        );
 
         self.document.sections[section_idx].paragraphs[para_idx].merge_from(&parsed_paras[0]);
 

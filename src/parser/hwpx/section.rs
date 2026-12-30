@@ -41,9 +41,10 @@ use crate::model::HwpUnit16;
 use crate::parser::tags;
 
 use super::utils::{
-    attr_str, local_name, parse_alpha_byte, parse_bool, parse_color, parse_fill_alpha_byte,
-    parse_gradient_type, parse_hatch_style, parse_i16, parse_i32, parse_i32_wrapping, parse_i8,
-    parse_u16, parse_u32, parse_u8, skip_element,
+    attr_str, bin_item_slot, local_name, parse_alpha_byte, parse_bool, parse_color,
+    parse_fill_alpha_byte, parse_gradient_type, parse_hatch_style, parse_i16, parse_i32,
+    parse_i32_wrapping, parse_i8, parse_u16, parse_u32, parse_u8, skip_element,
+    UNREGISTERED_BIN_ITEM_PREFIX,
 };
 use super::HwpxError;
 
@@ -3709,8 +3710,9 @@ fn parse_picture(
 
 /// 그림의 `binaryItemIDRef` 를 BinData 순번과, 순번이 없을 때의 원래 상태로 나눈다.
 ///
-/// 매니페스트에 있는 이름은 이미 `image{순번}` 이다(`canonicalize_bin_item_refs`). 다른 이름에서
-/// 숫자만 뽑으면 등록되지 않은 참조가 «그림 없음» 이나 엉뚱한 그림으로 바뀐다.
+/// 매니페스트에 있는 이름은 이미 `image{순번}` 이고, 없는 이름은 미등록 표시가 붙어 있다
+/// (`canonicalize_bin_item_refs`). 다른 이름에서 숫자만 뽑으면 등록되지 않은 참조가 «그림 없음» 이나
+/// 엉뚱한 그림으로 바뀐다. 미해결 참조에는 원래 이름을 남긴다.
 fn parse_picture_image_reference(value: String) -> (u16, Option<HwpxImageReference>) {
     if value.is_empty() {
         return (0, Some(HwpxImageReference::Empty));
@@ -3721,7 +3723,13 @@ fn parse_picture_image_reference(value: String) -> (u16, Option<HwpxImageReferen
         .filter(|id| *id != 0 && value == format!("image{id}"));
     match id {
         Some(id) => (id, None),
-        None => (0, Some(HwpxImageReference::Unresolved(value))),
+        None => {
+            let original = value
+                .strip_prefix(UNREGISTERED_BIN_ITEM_PREFIX)
+                .unwrap_or(&value);
+            let original = original.to_string();
+            (0, Some(HwpxImageReference::Unresolved(original)))
+        }
     }
 }
 
@@ -4715,10 +4723,7 @@ fn parse_shape_fill_brush(reader: &mut Reader<&[u8]>) -> Result<Fill, HwpxError>
                             for attr in ce.attributes().flatten() {
                                 match attr.key.as_ref().as_bytes() {
                                     b"binaryItemIDRef" => {
-                                        let val = attr_str(&attr);
-                                        let num: String =
-                                            val.chars().filter(|c| c.is_ascii_digit()).collect();
-                                        img_fill.bin_data_id = num.parse().unwrap_or(0);
+                                        img_fill.bin_data_id = bin_item_slot(&attr);
                                     }
                                     // [#6895] HWPX 속성명은 이진 HWP5 `FILL_INFO` 와
                                     // 반대 순서다. 공통 `ImageFill` 은 이진 저장 순서를
@@ -7907,9 +7912,7 @@ fn parse_hp_ole_element(
                 };
             }
             b"binaryItemIDRef" => {
-                let s = attr_str(&attr);
-                let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-                bin_id = digits.parse().unwrap_or(0);
+                bin_id = bin_item_slot(&attr).into();
             }
             b"id" => id_attr = Some(parse_u32(&attr)),
             b"instid" => {

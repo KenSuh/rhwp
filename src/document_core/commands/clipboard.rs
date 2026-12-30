@@ -4,9 +4,10 @@ use super::super::helpers::{
     clipboard_color_to_css, clipboard_escape_html, detect_clipboard_image_mime,
     logical_paragraph_length, logical_to_text_offset, utf16_pos_to_char_idx,
 };
+use crate::document_core::queries::memo_query::is_memo_field;
 use crate::document_core::{ClipboardData, DocumentCore};
 use crate::error::HwpError;
-use crate::model::control::Control;
+use crate::model::control::{Control, Field, FieldType};
 use crate::model::event::DocumentEvent;
 use crate::model::paragraph::{tab_ext_is_placeholder, FieldRange, LineSeg, Paragraph};
 
@@ -311,56 +312,94 @@ fn drop_unclosed_field_begins(paragraphs: &mut [Paragraph]) {
     }
 }
 
-/// 선택한 글 전체를 품고 선택 밖에도 자리가 남는 필드의 시작 번호.
+/// 문단 목록 안의 (문단 번호, 글자 자리).
+type TextPoint = (usize, usize);
+
+/// `paragraphs` 의 `last` 번 문단까지에서 시작한 필드의 (번호, 시작, 끝). 메모는 따로 다룬다.
 ///
-/// `paragraphs` 는 선택이 든 문단 목록 전체다. 통째로 고른 필드는 조각이 자기 표지를 가지고
-/// 가므로 뺀다. 메모는 따로 다룬다.
-fn fields_enclosing_selection<'a>(
+/// `paragraphs` 는 그 자리가 든 문단 목록 전체다. 한 문단에서 닫히는 필드와 다음 문단에서 닫히는
+/// 필드를 같은 모양으로 돌려주므로, 어느 필드가 자리를 품는지는 이 결과로만 판단한다.
+fn field_spans<'a>(
     paragraphs: impl Iterator<Item = &'a Paragraph>,
-    start: (usize, usize),
-    end: (usize, usize),
-) -> Vec<u32> {
-    let mut fields = Vec::new();
-    if start >= end {
-        return fields;
-    }
-    let mut open: Vec<(u32, (usize, usize))> = Vec::new();
+    last: usize,
+) -> Vec<(&'a Field, TextPoint, TextPoint)> {
+    let mut spans = Vec::new();
+    let mut open: Vec<(&Field, TextPoint)> = Vec::new();
     for (index, para) in paragraphs.enumerate() {
+        if index > last && open.is_empty() {
+            break;
+        }
+        for mark in &para.orphan_field_ends {
+            let at = (open.iter()).rposition(|(field, _)| field.field_id == mark.begin_id_ref);
+            if let Some(at) = at {
+                let (field, from) = open.remove(at);
+                spans.push((field, from, (index, mark.char_idx)));
+            }
+        }
+        if index > last {
+            continue;
+        }
         for range in &para.field_ranges {
-            let (from, to) = ((index, range.start_char_idx), (index, range.end_char_idx));
-            if from <= start && end <= to && (from, to) != (start, end) {
-                if let Some(Control::Field(field)) = para.controls.get(range.control_idx) {
-                    if field.field_id != 0
-                        && !crate::document_core::queries::memo_query::is_memo_field(field)
-                    {
-                        fields.push(field.field_id);
-                    }
+            if let Some(Control::Field(field)) = para.controls.get(range.control_idx) {
+                if !is_memo_field(field) {
+                    let (from, to) = (range.start_char_idx, range.end_char_idx);
+                    spans.push((field, (index, from), (index, to)));
                 }
             }
         }
-        for mark in &para.orphan_field_ends {
-            let Some(at) = open.iter().rposition(|(id, _)| *id == mark.begin_id_ref) else {
-                continue;
-            };
-            let (id, from) = open.remove(at);
-            let to = (index, mark.char_idx);
-            if end <= to && (from, to) != (start, end) {
-                fields.push(id);
-            }
-        }
-        if index <= start.0 {
+        let begins = open_field_begins(para);
+        if !begins.is_empty() {
             let positions = para.control_text_positions();
-            open.extend(
-                (open_field_begins(para).into_iter())
-                    .filter(|&(_, id)| id != 0)
-                    .filter_map(|(control, id)| Some((id, (index, *positions.get(control)?))))
-                    .filter(|&(_, from)| from <= start),
-            );
-        } else if open.is_empty() {
-            break;
+            open.extend(begins.into_iter().filter_map(|(control, id)| {
+                match (para.controls.get(control), positions.get(control)) {
+                    (Some(Control::Field(field)), Some(&at)) if id != 0 => {
+                        Some((field, (index, at)))
+                    }
+                    _ => None,
+                }
+            }));
+        }
+    }
+    spans
+}
+
+/// 복사한 글이 잘라 온 필드들의 시작 번호.
+#[derive(Clone, Default)]
+pub(crate) struct SourceFields {
+    /// 선택한 글 전체를 품고 선택 밖에도 자리가 남는 필드. 같은 필드 경계에 다시 붙인 글이
+    /// 필드 안으로 돌아가는 데 쓴다. 통째로 고른 필드는 조각이 자기 표지를 가지고 가므로 뺀다.
+    pub(crate) enclosing: Vec<u32>,
+    /// 일부만 고른 필드(`enclosing` 포함). 조각에 든 이 필드들은 원본을 짧게 줄인 사본이다.
+    partial: Vec<u32>,
+}
+
+fn source_fields_of_selection<'a>(
+    paragraphs: impl Iterator<Item = &'a Paragraph>,
+    start: TextPoint,
+    end: TextPoint,
+) -> SourceFields {
+    let mut fields = SourceFields::default();
+    if start >= end {
+        return fields;
+    }
+    for (field, from, to) in field_spans(paragraphs, end.0) {
+        if field.field_id == 0 || to <= start || end <= from || (start <= from && to <= end) {
+            continue;
+        }
+        fields.partial.push(field.field_id);
+        if from <= start && end <= to {
+            fields.enclosing.push(field.field_id);
         }
     }
     fields
+}
+
+/// `at` 이 어떤 필드의 두 끝 사이에 있는가. 끝에 닿기만 한 자리는 필드 밖이기도 하다.
+///
+/// 블록 책갈피는 문단을 나눠도 두 문단에 걸쳐 남으므로 세지 않는다.
+fn is_inside_field<'a>(paragraphs: impl Iterator<Item = &'a Paragraph>, at: TextPoint) -> bool {
+    (field_spans(paragraphs, at.0).iter())
+        .any(|(field, from, to)| field.field_type != FieldType::Bookmark && *from < at && at < *to)
 }
 
 /// 시작이 조각에 없는 끝 표지를 걷는다. 그대로 붙이면 원본 필드의 시작 하나를 끝 둘이 가리킨다.
@@ -380,30 +419,39 @@ fn drop_unopened_field_ends(paragraphs: &mut [Paragraph]) {
     }
 }
 
-/// 필드의 앞부분만 고른 조각은 그 필드를 짧게 줄인 사본에 담긴다. 원본 필드에 닿는 자리로
-/// 돌아가면 사본을 풀어 글만 남긴다. 풀지 않으면 필드 안에 같은 필드가 하나 더 생긴다.
-fn unwrap_field_returning_home(
+/// 필드의 일부만 고른 조각은 그 필드를 짧게 줄인 사본에 담긴다. 필드 안에 붙이거나 원본 필드에
+/// 닿는 자리로 돌아가면 사본을 풀어 글만 남긴다.
+///
+/// 풀지 않으면 붙일 자리의 필드 안에 필드가 하나 더 생기고, 그 필드는 나눈 자리에서 끊겨 뒷글을
+/// 잃는다. 원본 필드인지 다른 필드인지는 상관없다 — 글은 붙은 자리의 필드에 든다.
+fn unwrap_partial_fields(
     clip: &mut [Paragraph],
     target: Option<&Paragraph>,
     at: usize,
-    source_fields: &[u32],
+    inside_field: bool,
+    source_fields: &SourceFields,
 ) {
-    let ([para], Some(target)) = (clip, target) else {
-        return;
-    };
     let id_of = |para: &Paragraph, index: usize| match para.controls.get(index) {
         Some(Control::Field(field)) => Some(field.field_id),
         _ => None,
     };
-    for range in &target.field_ranges {
-        let home = id_of(target, range.control_idx)
-            .filter(|id| source_fields.contains(id))
-            .filter(|_| (range.start_char_idx..=range.end_char_idx).contains(&at));
-        let copy = home.and_then(|home| {
-            (0..para.controls.len()).find(|&index| id_of(para, index) == Some(home))
-        });
-        if let Some(copy) = copy {
-            para.unwrap_field_control(copy);
+    let copies: Vec<u32> = if inside_field {
+        source_fields.partial.clone()
+    } else if clip.len() == 1 {
+        (target.iter())
+            .flat_map(|target| target.field_ranges.iter().map(move |range| (target, range)))
+            .filter(|(_, range)| (range.start_char_idx..=range.end_char_idx).contains(&at))
+            .filter_map(|(target, range)| id_of(target, range.control_idx))
+            .filter(|id| source_fields.enclosing.contains(id))
+            .collect()
+    } else {
+        return;
+    };
+    for para in clip {
+        for index in (0..para.controls.len()).rev() {
+            if id_of(para, index).is_some_and(|id| copies.contains(&id)) {
+                para.unwrap_field_control(index);
+            }
         }
     }
 }
@@ -412,9 +460,27 @@ fn unwrap_field_returning_home(
 ///
 /// 조각이 나온 필드(`source_fields`)가 그 자리에 닿으면 필드를 나눈 두 문단에 걸쳐 둔다. 사이에
 /// 들어올 조각이 필드 안으로 돌아가고, 한 문단으로 다시 합치면 필드도 한 문단에서 닫힌다.
-fn split_for_paste(para: &mut Paragraph, caret: usize, source_fields: &[u32]) -> Paragraph {
+/// 그 자리를 품은 다른 필드도 마찬가지다. 나눈 자리에서 끊으면 뒷글이 필드 밖으로 밀려난다.
+pub(super) fn split_for_paste(
+    para: &mut Paragraph,
+    caret: usize,
+    source_fields: &[u32],
+) -> Paragraph {
     let (at, _) = logical_to_text_offset(para, caret);
-    let ends = para.take_field_ends_for_split(at, source_fields);
+    let mut fields = source_fields.to_vec();
+    fields.extend((para.field_ranges.iter()).filter_map(|range| {
+        let Some(Control::Field(field)) = para.controls.get(range.control_idx) else {
+            return None;
+        };
+        let inside = range.start_char_idx < at && at < range.end_char_idx;
+        // 번호 없는 필드는 끝 표지가 시작을 가리킬 수 없다. 책갈피는 나누기가 스스로 걸쳐 둔다.
+        (inside
+            && field.field_id != 0
+            && field.field_type != FieldType::Bookmark
+            && !is_memo_field(field))
+        .then_some(field.field_id)
+    }));
+    let ends = para.take_field_ends_for_split(at, &fields);
     let mut right = para.split_at(caret);
     for end in ends {
         right.put_orphan_field_ends(end.char_idx, vec![end]);
@@ -432,6 +498,13 @@ pub(super) const PAST_PARAGRAPH_END: usize = usize::MAX;
 /// 끝 자리가 하나뿐이라 그 문단의 개체를 고른 것으로 본다.
 pub(super) fn text_end_includes_objects(para: &Paragraph, end_char_offset: usize) -> bool {
     para.text.is_empty() || end_char_offset > para.text.chars().count()
+}
+
+/// 문단 끝에 붙은 개체까지 고른 끝 자리인가. 32비트 웹 API 는 `u32::MAX` 로 가리킨다.
+///
+/// 캐럿 자리만으로는 «글 끝까지» 와 «문단 전부» 를 가를 수 없으므로 전체 선택만 이 값을 보낸다.
+pub(super) fn is_past_paragraph_end(offset: usize) -> bool {
+    offset >= u32::MAX as usize
 }
 
 /// 논리 캐럿 선택의 끝 `(글자 자리, 그 자리 개체까지 담는가)`. 복사와 삭제가 함께 쓴다.
@@ -729,7 +802,7 @@ impl DocumentCore {
             let text_at = |index: usize, logical: usize| {
                 para(index).map_or(logical, |p| logical_to_text_offset(p, logical).0)
             };
-            let fields = fields_enclosing_selection(
+            let fields = source_fields_of_selection(
                 self.document.sections[section_idx].paragraphs.iter(),
                 (start_para_idx, text_at(start_para_idx, start_logical)),
                 (end_para_idx, text_at(end_para_idx, end_logical)),
@@ -807,7 +880,7 @@ impl DocumentCore {
             ));
         }
 
-        let fields = fields_enclosing_selection(
+        let fields = source_fields_of_selection(
             section.paragraphs.iter(),
             (start_para_idx, start.0),
             (end_para_idx, end.0),
@@ -815,28 +888,38 @@ impl DocumentCore {
         Ok(self.store_clipboard(clip_paragraphs, fields))
     }
 
-    /// 셀 문단 선택을 품은 필드의 시작 번호. 걸친 필드를 보려고 그 셀의 문단을 모두 읽는다.
-    fn fields_enclosing_cell_selection(
+    /// 셀 경로가 가리키는 문단 목록 전체. 걸친 필드를 보려면 그 셀의 문단을 모두 읽어야 한다.
+    fn cell_paragraphs_by_path<'a>(
+        &'a self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+    ) -> impl Iterator<Item = &'a Paragraph> + use<'a> {
+        let mut path = path.to_vec();
+        (0..).map_while(move |cell_para_idx| {
+            path.last_mut()?.2 = cell_para_idx;
+            self.resolve_paragraph_by_path(section_idx, parent_para_idx, &path)
+                .ok()
+        })
+    }
+
+    /// 셀 문단 선택이 잘라 오는 필드.
+    fn source_fields_of_cell_selection(
         &self,
         section_idx: usize,
         parent_para_idx: usize,
         path: &[(usize, usize, usize)],
         start: (usize, usize),
         end: (usize, usize),
-    ) -> Vec<u32> {
-        let paragraphs = (0..).map_while(|cell_para_idx| {
-            let mut para_path = path.to_vec();
-            para_path.last_mut()?.2 = cell_para_idx;
-            self.resolve_paragraph_by_path(section_idx, parent_para_idx, &para_path)
-                .ok()
-        });
-        fields_enclosing_selection(paragraphs, start, end)
+    ) -> SourceFields {
+        let paragraphs = self.cell_paragraphs_by_path(section_idx, parent_para_idx, path);
+        source_fields_of_selection(paragraphs, start, end)
     }
 
     fn store_clipboard(
         &mut self,
         mut clip_paragraphs: Vec<Paragraph>,
-        source_fields: Vec<u32>,
+        source_fields: SourceFields,
     ) -> String {
         // 구조적 컨트롤(SectionDef, ColumnDef 등) 제거 — 텍스트 복사에 불필요
         for para in &mut clip_paragraphs {
@@ -929,7 +1012,7 @@ impl DocumentCore {
             ));
         }
 
-        let fields = fields_enclosing_selection(
+        let fields = source_fields_of_selection(
             cell_paragraphs.iter(),
             (start_cell_para_idx, start_char_offset),
             (end_cell_para_idx, end_char_offset),
@@ -975,7 +1058,7 @@ impl DocumentCore {
             clip_paragraphs.push(clip_paragraph_text_range_for_clipboard(para, start, end));
         }
 
-        let fields = self.fields_enclosing_cell_selection(
+        let fields = self.source_fields_of_cell_selection(
             section_idx,
             parent_para_idx,
             path,
@@ -1040,7 +1123,7 @@ impl DocumentCore {
             text_bounds.1 = end.0;
             clip_paragraphs.push(clip_paragraph_caret_range_for_clipboard(para, start, end));
         }
-        let fields = self.fields_enclosing_cell_selection(
+        let fields = self.source_fields_of_cell_selection(
             section_idx,
             parent_para_idx,
             path,
@@ -1206,7 +1289,7 @@ impl DocumentCore {
             paragraphs: vec![clip_para],
             plain_text,
             copied_table_text_reflowed,
-            source_fields: Vec::new(),
+            source_fields: Default::default(),
         });
         // [Task #1161] 새 컨트롤 복사 → cascade 리셋(다음 첫 붙여넣기부터 누적 시작).
         self.paste_cascade_count = 0;
@@ -1310,12 +1393,28 @@ impl DocumentCore {
         }
 
         drop_unopened_field_ends(&mut clip_paras);
-        unwrap_field_returning_home(
+        let paragraphs = &self.document.sections[section_idx].paragraphs;
+        let target = &paragraphs[para_idx];
+        // 컨트롤 없는 한 문단 조각만 글자 자리로 받는다. 다른 조각은 문단 나누기 자리(논리 축)로
+        // 받으므로, 필드 사본을 풀어 글만 남더라도 받은 축을 그대로 해석한다.
+        let is_text = matches!(clip_paras.as_slice(), [only] if only.controls.is_empty());
+        let split_offset = char_offset;
+        let (char_offset, logical) = if is_text {
+            (char_offset, logical)
+        } else {
+            (
+                logical_to_text_offset(target, split_offset).0,
+                Some(split_offset).filter(|&offset| offset <= logical_paragraph_length(target)),
+            )
+        };
+        unwrap_partial_fields(
             &mut clip_paras,
-            Some(&self.document.sections[section_idx].paragraphs[para_idx]),
+            Some(target),
             char_offset,
+            is_inside_field(paragraphs.iter(), (para_idx, char_offset)),
             &source_fields,
         );
+        let source_fields = source_fields.enclosing;
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         // Reidentify prunes memo fragments; report what actually remains.
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
@@ -1391,7 +1490,7 @@ impl DocumentCore {
         // 1. 현재 문단을 캐럿 위치에서 분할
         let right_half = split_for_paste(
             &mut self.document.sections[section_idx].paragraphs[para_idx],
-            char_offset,
+            split_offset,
             &source_fields,
         );
 
@@ -1532,6 +1631,29 @@ impl DocumentCore {
         Ok((last_para_idx, merge_point))
     }
 
+    /// 셀 문단에 붙일 조각의 `unwrap_partial_fields`.
+    fn unwrap_partial_fields_in_cell(
+        &self,
+        clip: &mut [Paragraph],
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        caret: CellCaret,
+        source_fields: &SourceFields,
+    ) {
+        let target = self.resolve_paragraph_by_path(section_idx, parent_para_idx, path);
+        let (Ok(target), Some(last)) = (target, path.last()) else {
+            return;
+        };
+        let at = match caret {
+            CellCaret::Text(offset) => offset,
+            CellCaret::Logical(logical) => logical_to_text_offset(target, logical).0,
+        };
+        let paragraphs = self.cell_paragraphs_by_path(section_idx, parent_para_idx, path);
+        let inside = is_inside_field(paragraphs, (last.2, at));
+        unwrap_partial_fields(clip, Some(target), at, inside, source_fields);
+    }
+
     /// 내부 클립보드의 내용을 표 셀 내부에 붙여넣는다.
     pub fn paste_internal_in_cell_native(
         &mut self,
@@ -1547,12 +1669,15 @@ impl DocumentCore {
             _ => return Ok("{\"ok\":false,\"error\":\"clipboard empty\"}".to_string()),
         };
         drop_unopened_field_ends(&mut clip_paras);
-        let target = self.resolve_paragraph_by_path(
+        self.unwrap_partial_fields_in_cell(
+            &mut clip_paras,
             section_idx,
             parent_para_idx,
             &[(control_idx, cell_idx, cell_para_idx)],
+            CellCaret::Text(char_offset),
+            &source_fields,
         );
-        unwrap_field_returning_home(&mut clip_paras, target.ok(), char_offset, &source_fields);
+        let source_fields = source_fields.enclosing;
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
 
@@ -1664,13 +1789,15 @@ impl DocumentCore {
             return Err(HwpError::RenderError("경로가 비어있습니다".to_string()));
         }
         drop_unopened_field_ends(&mut clip_paras);
-        if let Ok(target) = self.resolve_paragraph_by_path(section_idx, parent_para_idx, path) {
-            let at = match caret {
-                CellCaret::Text(offset) => offset,
-                CellCaret::Logical(logical) => logical_to_text_offset(target, logical).0,
-            };
-            unwrap_field_returning_home(&mut clip_paras, Some(target), at, &source_fields);
-        }
+        self.unwrap_partial_fields_in_cell(
+            &mut clip_paras,
+            section_idx,
+            parent_para_idx,
+            path,
+            caret,
+            &source_fields,
+        );
+        let source_fields = source_fields.enclosing;
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
 
@@ -1773,9 +1900,13 @@ impl DocumentCore {
 
     /// 내부 클립보드에 붙여넣기 가능한 개체 컨트롤(표/그림/도형)이 포함되어 있는지 확인한다.
     /// SectionDef, ColumnDef 등 구조적 컨트롤은 개체가 아니므로 제외한다.
+    ///
+    /// `paste_control_native` 는 첫 문단만 붙인다. 문단이 더 있는 조각을 여기로 보내면 나머지 글이
+    /// 사라지므로, 여러 문단을 고른 복사는 개체가 들어 있어도 글 붙여넣기 경로에 맡긴다.
     pub fn clipboard_has_control_native(&self) -> bool {
         self.clipboard
             .as_ref()
+            .filter(|c| c.paragraphs.len() == 1)
             .map(|c| {
                 c.paragraphs
                     .first()
@@ -2480,8 +2611,14 @@ impl DocumentCore {
         depth: usize,
     ) -> String {
         let mut html = self.paragraph_to_html(para, start_offset, end_offset);
-        for ctrl in &para.controls {
-            html.push_str(&self.control_to_html(ctrl, depth));
+        // 내부 복사와 같은 경계다. 선택 밖의 개체를 함께 내보내면 다른 앱에 고르지 않은 표가 붙는다.
+        let start = start_offset.unwrap_or(0);
+        let end = end_offset.unwrap_or(PAST_PARAGRAPH_END);
+        let end_after = text_end_includes_objects(para, end);
+        for (ctrl, at) in para.controls.iter().zip(para.control_text_positions()) {
+            if at >= start && (at < end || (at == end && end_after)) {
+                html.push_str(&self.control_to_html(ctrl, depth));
+            }
         }
         html
     }
@@ -2890,7 +3027,7 @@ mod nested_cell_paste_reflow_tests {
             }],
             plain_text: text,
             copied_table_text_reflowed: false,
-            source_fields: Vec::new(),
+            source_fields: Default::default(),
         });
 
         core.paste_internal_in_cell_by_path_native(0, 0, &path, 0)

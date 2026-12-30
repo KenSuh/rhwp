@@ -797,7 +797,7 @@ impl DocumentCore {
             paragraphs: clip_paragraphs,
             plain_text,
             copied_table_text_reflowed: false,
-            source_fields: Vec::new(),
+            source_fields: Default::default(),
         });
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"text\":\"{}\"",
