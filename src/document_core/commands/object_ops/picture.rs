@@ -1593,6 +1593,7 @@ impl DocumentCore {
             }
         }
 
+        let img_dim = Self::checked_natural_size(natural_width_px, natural_height_px)?;
         let position_id = self.register_embedded_bin_data(image_data, extension);
 
         {
@@ -1617,7 +1618,7 @@ impl DocumentCore {
             };
             pic.image_attr.bin_data_id = position_id;
             pic.image_attr.external_path = None;
-            pic.set_replacement_size(natural_width_px * 75, natural_height_px * 75);
+            pic.set_replacement_size(img_dim.0, img_dim.1);
         }
 
         let section = &mut self.document.sections[section_idx];
@@ -1658,6 +1659,51 @@ impl DocumentCore {
             .iter()
             .position(|&pos| pos > char_offset)
             .unwrap_or(paragraph.controls.len())
+    }
+
+    /// 논리 캐럿 자리에 개체를 넣을 (글자 자리, `controls` 자리). 문단 끝을 넘으면 끝으로 본다.
+    ///
+    /// 글자 자리만으로는 같은 자리에 선 개체들 사이의 순서를 알 수 없다.
+    fn logical_control_slot(
+        paragraph: &crate::model::paragraph::Paragraph,
+        logical_offset: usize,
+    ) -> (usize, usize) {
+        use crate::document_core::helpers::{
+            find_logical_control_positions, is_logical_inline_control, logical_paragraph_length,
+            logical_to_text_offset,
+        };
+        let logical_offset = logical_offset.min(logical_paragraph_length(paragraph));
+        let (text_offset, _) = logical_to_text_offset(paragraph, logical_offset);
+        let text_offset = text_offset.min(paragraph.text.chars().count());
+        let next = paragraph
+            .controls
+            .iter()
+            .zip(find_logical_control_positions(paragraph))
+            .position(|(control, position)| {
+                if is_logical_inline_control(control) {
+                    position >= logical_offset
+                } else {
+                    position > logical_offset
+                }
+            });
+        (text_offset, next.unwrap_or(paragraph.controls.len()))
+    }
+
+    fn checked_natural_size(width_px: u32, height_px: u32) -> Result<(u32, u32), HwpError> {
+        crate::model::image::Picture::natural_size_hu(width_px, height_px).ok_or_else(|| {
+            HwpError::RenderError(format!(
+                "그림 원본 크기 {width_px}×{height_px} 픽셀이 문서에 담을 수 있는 범위를 넘습니다"
+            ))
+        })
+    }
+
+    fn check_display_size(width: u32, height: u32) -> Result<(), HwpError> {
+        if i32::try_from(width).is_ok() && i32::try_from(height).is_ok() {
+            return Ok(());
+        }
+        Err(HwpError::RenderError(format!(
+            "그림 표시 크기 {width}×{height} HWPUNIT 이 문서에 담을 수 있는 범위를 넘습니다"
+        )))
     }
 
     /// [#4347] 넣은 컨트롤이 **스트림에서 차지한 8칸**을 문단 좌표에 남긴다.
@@ -1759,7 +1805,8 @@ impl DocumentCore {
     ///
     /// [`Self::insert_picture_in_cell_native`] 는 어울림 그림이라 글줄에 참여하지 않는다. 이 경로는
     /// 그림을 글자 자리에 두고, 셀 안쪽 폭보다 넓으면 비율을 지켜 줄인다. 반환 `paraIdx` 는 셀 안
-    /// 문단 번호, `charOffset` 은 그림 바로 뒤 글자 자리다.
+    /// 문단 번호다. 받는 `char_offset` 과 돌려주는 `charOffset`(그림 바로 뒤)은 모두 글자와 인라인
+    /// 개체를 한 칸씩 세는 논리 캐럿이라, 돌려받은 자리에 이어 넣으면 넣은 순서대로 놓인다.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_picture_in_cell_by_path_native(
         &mut self,
@@ -1780,7 +1827,7 @@ impl DocumentCore {
 
         /// 셀 테두리에 그림이 닿지 않게 남기는 폭(약 2mm).
         const CELL_EDGE_GAP: i64 = 566;
-        /// 아주 좁은 셀에서도 그림을 알아볼 수 있는 최소 폭.
+        /// 테두리 간격을 남기고도 이 폭이 되지 않는 좁은 셀은 간격 없이 안쪽 폭을 다 쓴다.
         const MIN_WIDTH: i64 = 1200;
 
         if image_data.is_empty() {
@@ -1790,28 +1837,43 @@ impl DocumentCore {
         }
         let path = Self::parse_cell_path(path_json)?;
         // BinData 를 등록하기 전에 셀과 문단을 모두 확인해 거절한 요청이 자원을 남기지 않게 한다.
-        let cell = self.resolve_cell_by_path(section_idx, parent_para_idx, &path)?;
-        let available = (i64::from(cell.width)
-            - i64::from(cell.padding.left)
-            - i64::from(cell.padding.right)
-            - CELL_EDGE_GAP)
-            .max(MIN_WIDTH) as u32;
-        let text_len = self
-            .resolve_paragraph_by_path(section_idx, parent_para_idx, &path)?
-            .text
-            .chars()
-            .count();
-        let char_offset = char_offset.min(text_len);
+        let cell_width =
+            i64::from((self.resolve_cell_by_path(section_idx, parent_para_idx, &path)?).width);
+        let paragraph = self.resolve_paragraph_by_path(section_idx, parent_para_idx, &path)?;
+        let (text_offset, control_idx) = Self::logical_control_slot(paragraph, char_offset);
+        // 줄을 나눌 때와 같은 유효 안 여백(표 기본 여백 상속 포함)을 쓴다. 줄 나눔 폭은 표
+        // 바깥 여백만큼 셀보다 넓을 수 있어 셀 폭으로 한 번 더 막는다.
+        let inner = self
+            .resolve_innermost_cell_metrics(section_idx, parent_para_idx, &path)
+            .map_or(0, |cell| {
+                i64::from(cell.width).min(cell_width) - i64::from(cell.horizontal_padding)
+            });
+        let available = match inner - CELL_EDGE_GAP {
+            spaced if spaced >= MIN_WIDTH => spaced,
+            _ => inner,
+        };
+        let available = u32::try_from(available)
+            .ok()
+            .filter(|width| *width > 0)
+            .ok_or_else(|| {
+                HwpError::RenderError(format!(
+                    "셀 안쪽 폭이 {inner} HWPUNIT 이라 그림을 넣을 수 없습니다"
+                ))
+            })?;
+        let img_dim = Self::checked_natural_size(natural_width_px, natural_height_px)?;
         let (outer_control, _, _) = path[0];
         let (_, _, cell_para_idx) = path[path.len() - 1];
 
         let display_width = width.min(available).max(1);
         let display_height = if display_width < width {
-            (u64::from(height) * u64::from(display_width) / u64::from(width)) as u32
+            // 줄인 높이는 원래 높이를 넘지 않는다.
+            u32::try_from(u64::from(height) * u64::from(display_width) / u64::from(width))
+                .unwrap_or(height)
         } else {
             height
         }
         .max(1);
+        Self::check_display_size(display_width, display_height)?;
 
         let bin_data_id = self.register_embedded_bin_data(image_data, extension);
         let picture = Picture::from_embedded_image(
@@ -1839,20 +1901,22 @@ impl DocumentCore {
                 ..Default::default()
             },
             bin_data_id,
-            natural_width_px,
-            natural_height_px,
+            img_dim,
         );
 
         let section = &mut self.document.sections[section_idx];
         section.raw_stream = None;
         let paragraph = Self::resolve_cell_paragraph_mut(section, parent_para_idx, &path)?;
-        let control_idx = Self::control_insert_index(paragraph, char_offset);
         paragraph.align_ctrl_data_records();
         paragraph
             .controls
             .insert(control_idx, Control::Picture(Box::new(picture)));
         paragraph.ctrl_data_records.insert(control_idx, None);
-        Self::leave_coordinate_trace(paragraph, control_idx, char_offset);
+        Self::leave_coordinate_trace(paragraph, control_idx, text_offset);
+        let caret_after = crate::document_core::helpers::find_logical_control_positions(paragraph)
+            .get(control_idx)
+            .map_or(char_offset, |position| *position)
+            + 1;
         paragraph.control_mask |= 0x00000800;
         paragraph.has_para_text = true;
 
@@ -1869,9 +1933,7 @@ impl DocumentCore {
         });
         Ok(crate::document_core::helpers::json_ok_with(&format!(
             "\"paraIdx\":{},\"controlIdx\":{},\"charOffset\":{}",
-            cell_para_idx,
-            control_idx,
-            char_offset + 1
+            cell_para_idx, control_idx, caret_after
         )))
     }
 
@@ -1938,6 +2000,9 @@ impl DocumentCore {
             self.resolve_paragraph_by_path(section_idx, para_idx, cell_path)?;
         }
 
+        let img_dim = Self::checked_natural_size(natural_width_px, natural_height_px)?;
+        Self::check_display_size(width, height)?;
+
         // --- 1·2. BinData 등록 (콘텐츠 + 메타데이터) ---
         // [Task #2230] 그림 지정(assign_picture_image_native)과 규칙 공유를 위해
         // register_embedded_bin_data 로 추출.
@@ -1999,12 +2064,7 @@ impl DocumentCore {
                     description: description.to_string(),
                     ..Default::default()
                 };
-                let pic = Picture::from_embedded_image(
-                    common,
-                    position_id,
-                    natural_width_px,
-                    natural_height_px,
-                );
+                let pic = Picture::from_embedded_image(common, position_id, img_dim);
 
                 let (new_ctrl_idx, logical_after) = {
                     let section = &mut self.document.sections[section_idx];
@@ -2085,12 +2145,7 @@ impl DocumentCore {
                 description: description.to_string(),
                 ..Default::default()
             };
-            let pic = Picture::from_embedded_image(
-                common,
-                position_id,
-                natural_width_px,
-                natural_height_px,
-            );
+            let pic = Picture::from_embedded_image(common, position_id, img_dim);
 
             // table 같은 paragraph 의 sibling control 로 append.
             //
@@ -2163,8 +2218,7 @@ impl DocumentCore {
             ..Default::default()
         };
 
-        let pic =
-            Picture::from_embedded_image(common, position_id, natural_width_px, natural_height_px);
+        let pic = Picture::from_embedded_image(common, position_id, img_dim);
 
         // 현재 paragraph 의 sibling control 로 끼운다 (새 paragraph 생성 X).
         self.document.sections[section_idx].raw_stream = None;

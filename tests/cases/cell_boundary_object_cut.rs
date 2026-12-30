@@ -156,7 +156,9 @@ fn same_paragraph_cell_cut_removes_only_selected_object() {
                     assert_eq!(paragraph.control_text_positions(), [1, 3]);
                     core.set_document(document);
                 }
-                let outside = cell(core.document(), &path)[0].controls[0].clone();
+                // 글 끝에서 끝난 선택은 뒤에 붙은 개체를 복사하지 않으므로 지우지도 않는다.
+                let kept = if tail { 2 } else { 1 };
+                let outside = cell(core.document(), &path)[0].controls[..kept].to_vec();
                 delete(
                     &mut core,
                     &path,
@@ -167,10 +169,10 @@ fn same_paragraph_cell_cut_removes_only_selected_object() {
                 .unwrap();
                 let after = cell(core.document(), &path);
                 assert_eq!(after[0].text, if tail { "가🦦" } else { "가🦦라" });
-                assert_eq!(names(&after[..1]), ["첫 문단 밖"]);
+                assert_eq!(names(&after[..1]), ["첫 문단 밖", "첫 문단 안"][..kept]);
                 assert_eq!(
                     serde_json::to_value(&after[0].controls).unwrap(),
-                    serde_json::to_value([outside]).unwrap()
+                    serde_json::to_value(outside).unwrap()
                 );
                 assert_eq!(names(&after[2..]), ["끝 문단 안", "끝 문단 밖"]);
             }

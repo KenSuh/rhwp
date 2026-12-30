@@ -245,6 +245,7 @@ impl DocumentCore {
                     text_offset,
                     Some(char_offset),
                     &parsed_paras[0],
+                    &[],
                 );
                 inserted_at
             } else {
@@ -558,6 +559,7 @@ impl DocumentCore {
                 cell_para_idx,
                 CellCaret::Text(char_offset),
                 &parsed_paras,
+                &[],
             )?
         };
 
@@ -650,6 +652,7 @@ impl DocumentCore {
                 cell_para_idx,
                 caret,
                 &parsed_paras,
+                &[],
             )?
         };
 

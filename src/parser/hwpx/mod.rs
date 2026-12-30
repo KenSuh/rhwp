@@ -472,6 +472,9 @@ fn canonicalize_bin_item_refs_where(
         return xml.to_string();
     }
     const KEY: &str = "binaryItemIDRef=\"";
+    const UNREGISTERED_REFERENCE_PREFIX: &str = "unregistered:";
+    let canonical_names: std::collections::HashSet<&str> =
+        canonical.values().map(String::as_str).collect();
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(pos) = rest.find(KEY) {
@@ -490,7 +493,13 @@ fn canonicalize_bin_item_refs_where(
         });
         match canonical.get(value).filter(|_| rewrite_tag(tag)) {
             Some(canon) => out.push_str(canon),
-            None => out.push_str(value),
+            None => {
+                // 매니페스트에 없는 이름이 정규 이름과 우연히 같으면 다른 그림을 가리키게 된다.
+                if rewrite_tag(tag) && canonical_names.contains(value) {
+                    out.push_str(UNREGISTERED_REFERENCE_PREFIX);
+                }
+                out.push_str(value);
+            }
         }
         rest = &rest[end..]; // 닫는 따옴표부터 이어 붙인다.
     }

@@ -4,7 +4,10 @@ use super::super::helpers::{
     get_textbox_from_shape, logical_paragraph_length, logical_to_text_offset,
 };
 use super::super::queries::rendering::FocusedPageTreePatch;
-use super::clipboard::text_to_split_logical_offset;
+use super::clipboard::{
+    logical_selection_end, text_end_includes_objects, text_to_split_logical_offset,
+    PAST_PARAGRAPH_END,
+};
 use super::formatting::restore_para_meta;
 use crate::document_core::{
     ActiveFieldInfo, DeferredPaginationDescriptor, DeferredPaginationTargetStatus, DocumentCore,
@@ -128,7 +131,7 @@ fn cell_boundary_has_objects(
     end: usize,
 ) -> Result<bool, HwpError> {
     let positions = paragraph.control_text_positions();
-    let end_after = end >= paragraph.text.chars().count();
+    let end_after = text_end_includes_objects(paragraph, end);
     let selected: Vec<usize> = paragraph
         .controls
         .iter()
@@ -191,15 +194,14 @@ fn delete_paragraph_boundary(
     end: usize,
     has_objects: bool,
 ) {
-    let text_len = paragraph.text.chars().count();
-    let end = end.min(text_len);
+    let end_after = text_end_includes_objects(paragraph, end);
+    let end = end.min(paragraph.text.chars().count());
     if start > end {
         return;
     }
     if has_objects {
-        let end_after = end == text_len;
         let positions = paragraph.control_text_positions();
-        // 복사와 같은 반개방 글자 범위를 쓴다. 문단 끝 경계는 후행 개체까지 포함한다.
+        // 복사와 같은 반개방 글자 범위를 쓴다. 후행 개체는 복사가 담을 때만 지운다.
         // 슬롯 제거를 공통 모델 연산에 맡겨 글자 모양과 필드의 컨트롤 번호도 함께 옮긴다.
         for control in (0..paragraph.controls.len()).rev() {
             let at = positions[control];
@@ -249,7 +251,7 @@ fn delete_cell_range(
     let first_end = if start_para == end_para {
         end_offset
     } else {
-        first_len
+        PAST_PARAGRAPH_END
     };
     let first_objects = cell_boundary_has_objects(first, start_offset, first_end)?;
     let last_objects = if start_para == end_para {
@@ -281,11 +283,13 @@ fn delete_cell_range(
 }
 
 /// 논리 캐럿 범위에는 실제로 선택된 인라인 개체만 포함한다.
-/// 글자 축 API와 달리 개체 직전·직후가 서로 다른 경계다.
+/// 글자 축 API와 달리 개체 직전·직후가 서로 다른 경계다. 다음 문단까지 이어지는 선택(`continues`)은
+/// 문단 끝에 떠 있는 개체도 포함한다.
 fn logical_cell_boundary(
     paragraph: &Paragraph,
     from: usize,
     to: usize,
+    continues: bool,
 ) -> Result<(usize, usize, Vec<usize>), HwpError> {
     let logical_length = logical_paragraph_length(paragraph);
     if from > to || to > logical_length {
@@ -309,7 +313,7 @@ fn logical_cell_boundary(
             (start < end
                 && matches!(control, Control::Table(_) | Control::Picture(_))
                 && (at > start || (at == start && !after_start))
-                && (at < end || (at == end && (after_end || to == logical_length))))
+                && (at < end || (at == end && (after_end || continues))))
                 .then_some(index)
         })
         .collect();
@@ -375,7 +379,8 @@ fn delete_cell_range_logical(
     } else {
         logical_paragraph_length(first)
     };
-    let first_boundary = logical_cell_boundary(first, start_offset, first_end)?;
+    let first_boundary =
+        logical_cell_boundary(first, start_offset, first_end, start_para != end_para)?;
     if start_para == end_para {
         if start_offset == end_offset {
             return Ok(false);
@@ -383,7 +388,7 @@ fn delete_cell_range_logical(
         delete_logical_cell_boundary(&mut paragraphs[start_para], first_boundary);
     } else {
         // 양쪽 경계가 유효한지 모두 확인한 뒤 변경한다.
-        let last_boundary = logical_cell_boundary(last, 0, end_offset)?;
+        let last_boundary = logical_cell_boundary(last, 0, end_offset, false)?;
         delete_logical_cell_boundary(&mut paragraphs[end_para], last_boundary);
         paragraphs.drain(start_para + 1..end_para);
         delete_logical_cell_boundary(&mut paragraphs[start_para], first_boundary);
@@ -1596,9 +1601,35 @@ pub(super) fn insert_body_text_with_field_affinity(
     char_offset: usize,
     logical: Option<usize>,
     source: &Paragraph,
+    source_fields: &[u32],
 ) {
-    let active = active_field_control(active_field, section_idx, para_idx, None);
     let inserted_at = char_offset.min(para.text.chars().count());
+    // 필드 안에서 잘라 낸 글은 그 필드의 경계에 붙여도 필드 안으로 돌아간다.
+    let active = active_field_control(active_field, section_idx, para_idx, None).or_else(|| {
+        (para.field_ranges.iter())
+            .filter(|range| {
+                range.start_char_idx == inserted_at || range.end_char_idx == inserted_at
+            })
+            .map(|range| range.control_idx)
+            .find(|&index| {
+                matches!(para.controls.get(index), Some(Control::Field(field))
+                        if source_fields.contains(&field.field_id))
+            })
+    });
+    // 다음 문단에서 닫히는 필드는 시작 표지만 이 문단에 있다. 글은 그 표지 바로 뒤에 넣는다.
+    let positions = para.control_text_positions();
+    let open_begin = active.is_none().then(|| {
+        (para.controls.iter().enumerate()).rposition(|(index, control)| {
+            matches!(control, Control::Field(field) if source_fields.contains(&field.field_id))
+                && positions.get(index) == Some(&inserted_at)
+                && !para.field_ranges.iter().any(|r| r.control_idx == index)
+        })
+    });
+    let after_begin = open_begin.flatten().map(|index| {
+        let next = index + 1;
+        (positions.get(next) == Some(&inserted_at)).then_some(next)
+    });
+    let closing = para.take_orphan_field_ends(inserted_at, source_fields);
     let after =
         logical.is_some_and(|offset| super::super::helpers::logical_to_text_offset(para, offset).1);
     // A text offset and a before/after flag cannot address the gap between two objects.
@@ -1608,7 +1639,10 @@ pub(super) fn insert_body_text_with_field_affinity(
             .zip(para.logical_control_positions())
             .position(|(ctrl, slot)| slot == offset && ctrl.is_logical_inline())
     });
-    if next_control.is_some() {
+    if let Some(next) = after_begin {
+        para.replace_text_at_control_boundary(inserted_at, 0, &source.text, None, true, next);
+        para.invalidate_layout_inputs();
+    } else if next_control.is_some() {
         para.replace_text_at_control_boundary(
             char_offset,
             0,
@@ -1622,6 +1656,7 @@ pub(super) fn insert_body_text_with_field_affinity(
         replace_paragraph_text(para, char_offset, 0, &source.text, active, after);
     }
     para.inherit_inserted_text_controls(source, inserted_at);
+    para.put_orphan_field_ends(inserted_at + source.text.chars().count(), closing);
 }
 
 #[derive(serde::Serialize)]
@@ -4322,10 +4357,9 @@ impl DocumentCore {
         let start = para(start_para).map_or((start_logical, false), |p| {
             logical_to_text_offset(p, start_logical)
         });
-        let mut end = para(end_para).map_or((end_logical, false), |p| {
-            logical_to_text_offset(p, end_logical)
+        let end = para(end_para).map_or((end_logical, false), |p| {
+            logical_selection_end(p, end_logical)
         });
-        end.1 |= para(end_para).is_some_and(|p| end_logical >= logical_paragraph_length(p));
         self.delete_range_internal(
             section_idx,
             start_para,
@@ -4363,7 +4397,7 @@ impl DocumentCore {
             delete_paragraph_boundary(
                 &mut self.document.sections[section_idx].paragraphs[para_idx],
                 start.0,
-                end.0,
+                if end.1 { PAST_PARAGRAPH_END } else { end.0 },
                 true,
             );
             return Ok(());
@@ -4468,7 +4502,7 @@ impl DocumentCore {
             let first_end = if start_para == end_para {
                 (
                     end_offset,
-                    end_offset >= paragraphs[end_para].text.chars().count(),
+                    text_end_includes_objects(&paragraphs[end_para], end_offset),
                 )
             } else {
                 (paragraphs[start_para].text.chars().count(), true)
@@ -4480,7 +4514,7 @@ impl DocumentCore {
                     (0, false),
                     (
                         end_offset,
-                        end_offset >= paragraphs[end_para].text.chars().count(),
+                        text_end_includes_objects(&paragraphs[end_para], end_offset),
                     ),
                 )?;
             }

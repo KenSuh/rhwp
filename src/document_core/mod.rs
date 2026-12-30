@@ -145,6 +145,9 @@ pub(crate) struct ClipboardData {
     /// The copied control owns renderer text-reflow provenance that must be
     /// inherited by a pasted table clone.
     pub(crate) copied_table_text_reflowed: bool,
+    /// 복사한 글 전체를 품던 필드의 시작 번호(안쪽부터). 같은 필드 경계에 다시 붙인 글이
+    /// 필드 안으로 돌아가는 데 쓴다.
+    pub(crate) source_fields: Vec<u32>,
 }
 
 /// 표 셀 행/열 바꿈 전용 내부 버퍼

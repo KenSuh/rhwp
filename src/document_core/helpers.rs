@@ -12,7 +12,7 @@ pub(crate) fn is_treat_as_char_object_control(ctrl: &Control) -> bool {
     ctrl.is_treat_as_char_object()
 }
 
-fn is_logical_inline_control(ctrl: &Control) -> bool {
+pub(crate) fn is_logical_inline_control(ctrl: &Control) -> bool {
     ctrl.is_logical_inline()
 }
 

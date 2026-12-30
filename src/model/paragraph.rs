@@ -1680,6 +1680,97 @@ impl Paragraph {
         self.remove_leading_gap_slot(char_idx);
     }
 
+    /// `at` 자리에서 `fields` 가운데 하나를 닫는 끝 표지와 그 뒤(바깥) 끝 표지를 걷어 돌려준다.
+    ///
+    /// 그 필드 안의 글을 같은 자리에 되돌려 넣을 때 쓴다. 넣은 뒤
+    /// [`Self::put_orphan_field_ends`]로 새 글 끝에 다시 놓는다.
+    pub(crate) fn take_orphan_field_ends(
+        &mut self,
+        at: usize,
+        fields: &[u32],
+    ) -> Vec<OrphanFieldEnd> {
+        let here: Vec<usize> = (self.orphan_field_ends.iter().enumerate())
+            .filter(|(_, end)| end.char_idx == at)
+            .map(|(index, _)| index)
+            .collect();
+        let first = here
+            .iter()
+            .position(|&index| fields.contains(&self.orphan_field_ends[index].begin_id_ref));
+        let taken = first.map_or(&[][..], |first| &here[first..]);
+        let ends = taken
+            .iter()
+            .map(|&index| self.orphan_field_ends[index].clone())
+            .collect();
+        for &index in taken.iter().rev() {
+            self.remove_orphan_field_end(index);
+        }
+        ends
+    }
+
+    /// [`Self::take_orphan_field_ends`]로 걷은 끝 표지를 그 순서대로 `at` 자리에 놓는다.
+    pub(crate) fn put_orphan_field_ends(&mut self, at: usize, ends: Vec<OrphanFieldEnd>) {
+        for mut end in ends {
+            self.shift_for_control_slot_insert(at);
+            self.char_count += CTRL_CHAR_CODE_UNITS;
+            self.has_para_text = true;
+            end.char_idx = at;
+            let index = self
+                .orphan_field_ends
+                .iter()
+                .position(|own| own.char_idx > at)
+                .unwrap_or(self.orphan_field_ends.len());
+            self.orphan_field_ends.insert(index, end);
+        }
+    }
+
+    /// `at` 을 품거나 `at` 에 닿은 `fields` 의 끝 표지를 걷어, `at` 부터 센 자리로 돌려준다.
+    ///
+    /// 필드 안의 여러 문단을 되돌려 넣으려고 `at` 에서 문단을 나눌 때 쓴다. 걷은 끝을 새 문단에
+    /// [`Self::put_orphan_field_ends`]로 놓으면 그 필드는 두 문단에 걸친다.
+    pub(crate) fn take_field_ends_for_split(
+        &mut self,
+        at: usize,
+        fields: &[u32],
+    ) -> Vec<OrphanFieldEnd> {
+        let mut touching: Vec<usize> = (self.field_ranges.iter().enumerate())
+            .filter(|(_, range)| (range.start_char_idx..=range.end_char_idx).contains(&at))
+            .filter(|(_, range)| {
+                matches!(self.controls.get(range.control_idx), Some(Control::Field(field))
+                    if fields.contains(&field.field_id))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        // 안쪽 필드가 먼저 닫힌다.
+        touching.sort_by_key(|&index| {
+            let range = &self.field_ranges[index];
+            (range.end_char_idx, std::cmp::Reverse(range.control_idx))
+        });
+        let mut ends = Vec::new();
+        for &index in &touching {
+            let range = self.field_ranges[index].clone();
+            if let Some(Control::Field(field)) = self.controls.get(range.control_idx) {
+                ends.push(OrphanFieldEnd {
+                    char_idx: range.end_char_idx - at,
+                    begin_id_ref: field.field_id,
+                    field_id: range.end_field_id,
+                    begin_ctrl_id: field.ctrl_id,
+                    ..Default::default()
+                });
+            }
+            self.remove_leading_gap_slot(range.end_char_idx);
+        }
+        touching.sort_unstable();
+        for index in touching.into_iter().rev() {
+            self.field_ranges.remove(index);
+        }
+        ends.extend(
+            self.take_orphan_field_ends(at, fields)
+                .into_iter()
+                .map(|end| OrphanFieldEnd { char_idx: 0, ..end }),
+        );
+        ends
+    }
+
     /// `char_idx` 글자 앞 갭의 첫 8유닛을 걷어낸다. 글자 끝 갭(`char_idx` 가 글자 수)도 받는다.
     ///
     /// 고아 필드 끝·제목 차례 표시처럼 컨트롤 목록에 없는 표지에 쓴다. 갭 안의 차례는 축에
@@ -2647,7 +2738,7 @@ impl Paragraph {
             .filter(|end| self.take_merged_field_end(end, split_pos + end.char_idx))
             .collect();
         let open_fields = meta.map_or(&[][..], |meta| &meta.open_field_ids);
-        let mut tail = self.split_at_moving_fields(char_offset, open_fields);
+        let mut tail = self.split_at_moving_fields(char_offset, open_fields, false);
         for end in taken {
             tail.shift_for_control_slot_insert(end.char_idx);
             tail.char_count += CTRL_CHAR_CODE_UNITS;
@@ -2683,7 +2774,8 @@ impl Paragraph {
     /// 지운 글을 같은 자리에 다시 넣으면 필드 안팎이 바뀌는 자리 `(지운 글의 끝, 지운 글의 시작)`.
     ///
     /// 삽입은 경계 글을 필드 종류에 따라 한쪽에만 둔다. 반대쪽에 있던 글은 다시 넣는 것으로
-    /// 되돌릴 수 없으므로, 되돌리기는 이 자리에 닿는 삭제를 문단째 복원해야 한다.
+    /// 되돌릴 수 없으므로, 되돌리기는 이 자리에 닿는 삭제를 문단째 복원해야 한다. 어느 자리든
+    /// 지운 글의 안쪽에 있으면 양쪽 글이 한쪽으로 몰리므로 마찬가지다.
     pub(crate) fn field_edges_lost_by_reinsertion(&self) -> (Vec<usize>, Vec<usize>) {
         let (mut ends_at, mut starts_at) = (Vec::new(), Vec::new());
         for range in &self.field_ranges {
@@ -2698,14 +2790,19 @@ impl Paragraph {
         }
         ends_at.extend(self.orphan_field_ends.iter().map(|end| end.char_idx));
         let positions = self.control_text_positions();
-        ends_at.extend(self.controls.iter().zip(positions).enumerate().filter_map(
-            |(index, (control, at))| {
-                (matches!(control, Control::Field(_))
-                    && self.spanning_field_id(index).is_none()
-                    && !self.field_ranges.iter().any(|r| r.control_idx == index))
-                .then_some(at)
-            },
-        ));
+        for (index, (control, at)) in self.controls.iter().zip(positions).enumerate() {
+            if !matches!(control, Control::Field(_))
+                || self.field_ranges.iter().any(|r| r.control_idx == index)
+            {
+                continue;
+            }
+            // 다른 문단에서 닫히는 블록 책갈피의 시작은 경계 글을 앞(밖)에 둔다.
+            if self.spanning_field_id(index).is_some() {
+                starts_at.push(at);
+            } else {
+                ends_at.push(at);
+            }
+        }
         (ends_at, starts_at)
     }
 
@@ -2730,11 +2827,25 @@ impl Paragraph {
     /// 분할의 시맨틱이다. 병합의 역연산으로 쓰는 호출부는 `apply_meta` 로 사라진
     /// 문단의 원래 값을 되돌려야 한다 (Task #2342).
     pub fn split_at(&mut self, char_offset: usize) -> Paragraph {
-        self.split_at_moving_fields(char_offset, &[])
+        self.split_at_moving_fields(char_offset, &[], false)
+    }
+
+    /// `split_at` 과 같되 나누는 자리의 빈 필드를 앞쪽에 남긴다.
+    ///
+    /// 선택은 양 끝에 닿은 빈 필드를 모두 담는다. 선택 끝을 자를 때 이것을 써야 시작 쪽과 같은
+    /// 규칙이 된다.
+    pub(crate) fn split_at_keeping_empty_fields(&mut self, char_offset: usize) -> Paragraph {
+        self.split_at_moving_fields(char_offset, &[], true)
     }
 
     /// `split_at` 과 같되 번호가 `moved_fields` 에 든 열린 필드를 새 문단으로 옮긴다.
-    fn split_at_moving_fields(&mut self, char_offset: usize, moved_fields: &[u32]) -> Paragraph {
+    /// `keep_empty_fields` 면 나누는 자리의 빈 필드는 이 문단에 남는다.
+    fn split_at_moving_fields(
+        &mut self,
+        char_offset: usize,
+        moved_fields: &[u32],
+        keep_empty_fields: bool,
+    ) -> Paragraph {
         self.layout_object_projection = false;
         self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
@@ -2765,12 +2876,14 @@ impl Paragraph {
 
         // 글을 모두 지운 블록 책갈피가 나누는 자리에 있으면 한컴 12.30처럼 시작은 앞 문단 끝에 남고
         // 끝 표지만 새 문단 맨 앞으로 가 블록이 문단 나누기를 품는다.
+        let empty_at_split =
+            |fr: &FieldRange| fr.start_char_idx == split_pos && fr.end_char_idx == split_pos;
         let empty_blocks: Vec<usize> = self
             .field_ranges
             .iter()
             .filter(|fr| {
-                fr.start_char_idx == split_pos
-                    && fr.end_char_idx == split_pos
+                !keep_empty_fields
+                    && empty_at_split(fr)
                     && self.spanning_field_id(fr.control_idx).is_some()
             })
             .map(|fr| fr.control_idx)
@@ -2799,6 +2912,7 @@ impl Paragraph {
                         .any(|fr| {
                             fr.control_idx == ci
                                 && fr.start_char_idx >= split_pos
+                                && !(keep_empty_fields && empty_at_split(fr))
                                 && !empty_blocks.contains(&ci)
                         })
                     || matches!(ctrl, Control::Field(field) if moved_fields.contains(&field.field_id))
@@ -3053,6 +3167,8 @@ impl Paragraph {
                         ..Default::default()
                     });
                 }
+            } else if keep_empty_fields && empty_at_split(fr) {
+                kept_field_ranges.push(fr.clone());
             } else if fr.start_char_idx >= split_pos {
                 // 완전히 새 문단 쪽 → 인덱스 조정 후 이관 (control_idx는 5-2에서 리매핑)
                 new_field_ranges.push(FieldRange {

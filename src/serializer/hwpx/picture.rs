@@ -39,7 +39,7 @@ use std::io::Write;
 use quick_xml::Writer;
 
 use crate::model::image::{
-    EffectColor, EffectPoint, EffectRgb, ImageEffect, Picture, PictureShadow,
+    EffectColor, EffectPoint, EffectRgb, HwpxImageReference, ImageEffect, Picture, PictureShadow,
 };
 use crate::model::shape::{
     CommonObjAttr, HorzAlign, HorzRelTo, ShapeComponentAttr, SizeCriterion, TextFlow, TextWrap,
@@ -423,12 +423,29 @@ where
 {
     let bin_id = p.image_attr.bin_data_id;
     // #1567: bin_id==0 은 원본 `binaryItemIDRef=""`(이미지 참조 없는 placeholder pic, 표 셀
-    // 등)에 대응한다(파서 `unwrap_or(0)`). resolve 실패해도 빈 ref 를 verbatim 방출해
+    // 등)에 대응한다. resolve 실패해도 빈 ref 를 verbatim 방출해
     // pic 컨트롤을 보존한다(종전: Err → 호출자 section.rs:701 이 조용히 드롭 → IR_DIFF).
     // 비-0 미해결은 진짜 BinDataContent 누락이므로 진단(Err)을 유지해 손실 은폐를 막는다.
+    // 참조가 없거나 매니페스트에 없는 이름이던 그림도 0 이지만 빈 자리가 아니므로 거부한다.
     let manifest_id = match ctx.resolve_bin_id(bin_id) {
         Some(id) => id,
-        None if bin_id == 0 => "",
+        None if bin_id == 0 => match &p.hwpx_image_reference {
+            None | Some(HwpxImageReference::Empty) => "",
+            Some(HwpxImageReference::Absent) => {
+                return Err(SerializeError::XmlError(xml_value(
+                    storage,
+                    "<hp:pic> binaryItemIDRef 없음 (그림 참조 누락)",
+                )?))
+            }
+            Some(HwpxImageReference::Unresolved(reference)) => {
+                return Err(SerializeError::XmlError(xml_value(
+                    storage,
+                    format_args!(
+                        "<hp:pic> binaryItemIDRef 미등록 참조 {reference:?} (매니페스트에 없음)"
+                    ),
+                )?))
+            }
+        },
         None => {
             return Err(SerializeError::XmlError(xml_value(
                 storage,

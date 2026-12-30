@@ -10,6 +10,20 @@ pub(crate) fn external_picture_basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or("")
 }
 
+/// 등록된 그림을 가리키지 않는 HWPX 그림 참조(`<hc:img binaryItemIDRef>`)의 원래 상태.
+///
+/// 셋 다 `bin_data_id` 로는 0 이라 구별되지 않는다. 의도한 빈 자리만 빈 참조로 다시 쓰고,
+/// 나머지는 저장이 거부한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HwpxImageReference {
+    /// `binaryItemIDRef=""` — 그림을 지운 그림 개체.
+    Empty,
+    /// `<hc:img>` 나 `binaryItemIDRef` 속성이 없다.
+    Absent,
+    /// 매니페스트에 없는 이름. 원래 값을 그대로 든다.
+    Unresolved(String),
+}
+
 /// 그림 개체 (HWPTAG_SHAPE_COMPONENT_PICTURE)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Picture {
@@ -66,6 +80,10 @@ pub struct Picture {
     /// HWPX `<hp:pic lock="...">` 값 — 개체 잠금(보호) 여부. 파서가 읽지 않고
     /// 직렬화기가 항상 "0"을 방출해 lock="1"로 저장된 그림이 왕복 시 잠금 해제됐다.
     pub lock: bool,
+    /// `bin_data_id` 가 0 인 HWPX 그림의 원래 참조 상태. `bin_data_id` 가 0 이 아니거나
+    /// HWPX 에서 읽지 않은 그림은 `None` 이다.
+    #[serde(skip)]
+    pub hwpx_image_reference: Option<HwpxImageReference>,
 }
 
 impl Picture {
@@ -78,17 +96,23 @@ impl Picture {
         self.common.set_locked(locked);
     }
 
+    /// 원본 픽셀 크기를 HWPUNIT(픽셀 × 75)으로 바꾼다. 자르기 좌표가 INT32 라 그 안에 들지
+    /// 않으면 `None` 이다. 그림 데이터를 문서에 등록하기 전에 부른다.
+    pub(crate) fn natural_size_hu(width_px: u32, height_px: u32) -> Option<(u32, u32)> {
+        let side = |px: u32| px.checked_mul(75).filter(|hu| i32::try_from(*hu).is_ok());
+        Some((side(width_px)?, side(height_px)?))
+    }
+
     /// Construct an embedded picture with the existing insertion geometry contract.
-    /// `common` owns placement; the source crop and imgDim both use pixels × 75.
+    /// `common` owns placement; the source crop and imgDim both use `img_dim`, which
+    /// callers obtain from [`Self::natural_size_hu`].
     pub(crate) fn from_embedded_image(
         common: CommonObjAttr,
         bin_data_id: u16,
-        natural_width_px: u32,
-        natural_height_px: u32,
+        img_dim: (u32, u32),
     ) -> Self {
         let width = common.width;
         let height = common.height;
-        let img_dim = (natural_width_px * 75, natural_height_px * 75);
         Self {
             common,
             shape_attr: ShapeComponentAttr {

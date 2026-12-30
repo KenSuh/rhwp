@@ -128,6 +128,7 @@ import { DocumentAgentController } from '@/document-agent/controller';
 import { initI18n, t } from '@/i18n/index.ts';
 import { SidePanelController, createDomSidePanelView } from '@/view/side-panel-host';
 import { navigateToSearchHit } from '@/ui/find-dialog';
+import { openStartupDocument } from './startup-document';
 import { DesktopHost, getDesktopTransport, isDesktopFormat, type DesktopState } from '@/desktop/desktop-host';
 
 /** 스튜디오를 올리는 쪽이 정하는 것. 전부 선택이고, 기본값은 호스트가 통제하는 구성이다. */
@@ -993,16 +994,13 @@ async function initialize(): Promise<void> {
     setupEventListeners();
     setupModalFocusRestore();
     setupGlobalShortcuts();
-    // 시작 진입점은 순서를 지켜야 한다 — ?url= 로드와 자동저장 복구가 문서를 열 기회를
-    // 먼저 갖고, 아무도 열지 않았을 때만 빈 문서를 연다.
-    startupDocumentFlow = (async () => {
-      await loadFromUrlParam();
-      if (hostOwnsDocument) return;
+    startupDocumentFlow = openStartupDocument(hostOwnsDocument, {
+      openFromUrl: async () => { await loadFromUrlParam(); },
       // embed 프로파일: 자동저장 복구 다이얼로그의 드래프트 복원도 호스트가 감지할 수
       // 없는 문서 교체 경로이므로 띄우지 않는다 (드래프트 기록 자체는 유지).
-      if (chromeMode !== 'embed') await offerAutosaveRecoveryIfIdle();
-      await openBlankDocumentIfIdle();
-    })();
+      offerRecovery: async () => { if (chromeMode !== 'embed') await offerAutosaveRecoveryIfIdle(); },
+      openBlank: async () => { await openBlankDocumentIfIdle(); },
+    });
     // embed 프로파일: PWA launch queue로 문서를 넘겨받는 진입도 문서 교체 경로이므로
     // 설치하지 않는다.
     if (chromeMode !== 'embed' && !hostOwnsDocument) {

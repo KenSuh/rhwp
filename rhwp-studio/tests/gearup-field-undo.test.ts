@@ -93,6 +93,36 @@ for (const depth of [1, 2]) {
   }
 }
 
+// 표지를 넘는 삭제는 표지 양쪽 글을 한 번에 지운다. 어느 방향·깊이에서든 되돌리면 제자리로 돌아와야 한다.
+const second = para('<hp:t>HEAD</hp:t>')
+  + para(`<hp:t>A</hp:t>${begin}<hp:t>12</hp:t>${end}<hp:t>B</hp:t>`);
+const crossings: [string, string, number, number, number][] = [
+  ['the end marker', body, 1, 1, 2],
+  ['the begin marker', body, 0, 1, 2],
+  ['a whole paragraph around the end marker', body, 1, 0, 4],
+  ['a whole paragraph around the begin marker', body, 0, 0, 4],
+  ['both markers of a closed field', second, 1, 0, 4],
+  ['one marker of a closed field', second, 1, 0, 2],
+];
+for (const depth of [0, 1, 2]) {
+  for (const [name, content, paragraph, from, count] of crossings) {
+    for (const direction of ['forward', 'backward'] as const) {
+      test(`deleting ${direction} across ${name} is undone exactly at cell depth ${depth}`, () => {
+        const start: DocumentPosition = depth === 0 ? position(paragraph, from) : {
+          ...position(0, from), parentParaIndex: 0, controlIndex: 0, cellIndex: 0,
+          cellParaIndex: depth === 1 ? paragraph : 0,
+          cellPath: Array.from({ length: depth }, (_, step) => ({
+            controlIndex: 0, cellIndex: 0, cellParaIndex: step === depth - 1 ? paragraph : 0,
+          })),
+        };
+        let wrapped = content;
+        for (let i = 0; i < depth; i += 1) wrapped = cell(wrapped);
+        assertExactUndoRedo(wrapped, () => new command.DeleteTextCommand(start, count, direction));
+      });
+    }
+  }
+}
+
 /** 필드가 든 두 문단에서 첫 문단 `from` 부터 둘째 문단 2 까지 복사해 뒤 문단에 붙이고, 표지 수를 센다. */
 function copyIntoTarget(depth: number, from: number): { begins: number; ends: number } {
   let content = body + para('<hp:t>TARGET</hp:t>');

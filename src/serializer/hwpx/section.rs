@@ -1963,11 +1963,10 @@ where
                 storage,
             )?
         };
-        if let Ok(xml) = xml_result {
-            storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
-            storage.push_str(out, &xml).map_err(xml_error)?;
-            storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
-        }
+        let xml = xml_result;
+        storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
+        storage.push_str(out, &xml).map_err(xml_error)?;
+        storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
     }
 
     Ok(())
@@ -2131,17 +2130,16 @@ where
     if ofe.begin_id_ref == 0 {
         return Ok(());
     }
-    if let Ok(xml) = checked_xml_result(
+    let xml = checked_xml_result(
         writer_to_string_with_storage(
             |w| write_field_end_full(w, ofe.begin_id_ref, ofe.field_id),
             storage,
         ),
         storage,
-    )? {
-        storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
-        storage.push_str(out, &xml).map_err(xml_error)?;
-        storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
-    }
+    )?;
+    storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
+    storage.push_str(out, &xml).map_err(xml_error)?;
+    storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
 
     Ok(())
 }
@@ -3530,33 +3528,29 @@ where
     match control {
         // [#4677] 책갈피는 위치 슬롯이다 — 슬롯 축에 들어온 이상 여기서 제자리에 방출한다
         // (종전 `emit_inorder_bookmarks` 의 역할을 대체).
-        Control::Bookmark(bm) => match checked_xml_result(
-            writer_to_string_with_storage(|w| write_bookmark(w, bm), storage),
-            storage,
-        )? {
-            Ok(xml) => {
-                storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
-                storage.push_str(out, &xml).map_err(xml_error)?;
-                storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
-            }
-            Err(e) => eprintln!("[hwpx] Bookmark 직렬화 실패: {e}"),
-        },
+        Control::Bookmark(bm) => {
+            let xml = checked_xml_result(
+                writer_to_string_with_storage(|w| write_bookmark(w, bm), storage),
+                storage,
+            )?;
+
+            storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
+            storage.push_str(out, &xml).map_err(xml_error)?;
+            storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
+        }
         Control::Hyperlink(link) => {
             let field_id = ctx.next_generated_hyperlink_id();
-            match checked_xml_result(
+            let xml = checked_xml_result(
                 writer_to_string_with_storage(
                     |w| write_hyperlink_begin(w, link, field_id),
                     storage,
                 ),
                 storage,
-            )? {
-                Ok(xml) => {
-                    storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
-                    storage.push_str(out, &xml).map_err(xml_error)?;
-                    storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
-                }
-                Err(e) => eprintln!("[hwpx] Hyperlink 직렬화 실패: {e}"),
-            }
+            )?;
+
+            storage.push_str(out, "<hp:ctrl>").map_err(xml_error)?;
+            storage.push_str(out, &xml).map_err(xml_error)?;
+            storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
         }
         // 찾아보기 표식 — 한컴 실측(06926, 23건)은 `secondKey` 가 비면 아예 쓰지 않는다.
         Control::IndexMark(im) => {
@@ -3585,28 +3579,26 @@ where
                 .push_str(out, &render_equation_with_storage(eq, ctx, storage)?)
                 .map_err(xml_error)?;
         }
-        Control::Table(tbl) => match checked_xml_result(
-            writer_to_string_with_storage(
-                |w| table::write_table_with_storage(w, tbl, ctx, storage),
+        Control::Table(tbl) => {
+            let xml = checked_xml_result(
+                writer_to_string_with_storage(
+                    |w| table::write_table_with_storage(w, tbl, ctx, storage),
+                    storage,
+                ),
                 storage,
-            ),
-            storage,
-        )? {
-            Ok(xml) => storage.push_str(out, &xml).map_err(xml_error)?,
-            Err(e) => eprintln!("[hwpx] Table 직렬화 실패: {e}"),
-        },
-        Control::Picture(pic) => match checked_xml_result(
-            writer_to_string_with_storage(
-                |w| picture::write_picture_with_storage(w, pic, ctx, storage),
+            )?;
+            storage.push_str(out, &xml).map_err(xml_error)?;
+        }
+        Control::Picture(pic) => {
+            let xml = checked_xml_result(
+                writer_to_string_with_storage(
+                    |w| picture::write_picture_with_storage(w, pic, ctx, storage),
+                    storage,
+                ),
                 storage,
-            ),
-            storage,
-        )? {
-            Ok(xml) => storage.push_str(out, &xml).map_err(xml_error)?,
-            // 그림 데이터가 없으면 저장을 멈춘다. 그림만 빼고 저장하면 사용자가 모르는 채
-            // 원본에서 사라진다.
-            Err(e) => return Err(e),
-        },
+            )?;
+            storage.push_str(out, &xml).map_err(xml_error)?;
+        }
         Control::Shape(shape) => {
             storage
                 .push_str(out, &render_shape_with_storage(shape, ctx, storage)?)
@@ -3697,13 +3689,11 @@ where
                     .push_str(out, "</hp:fieldBegin>")
                     .map_err(xml_error)?;
             } else {
-                match checked_xml_result(
+                let xml = checked_xml_result(
                     writer_to_string_with_storage(|w| write_field_begin(w, f), storage),
                     storage,
-                )? {
-                    Ok(xml) => storage.push_str(out, &xml).map_err(xml_error)?,
-                    Err(e) => eprintln!("[hwpx] Field 직렬화 실패: {e}"),
-                }
+                )?;
+                storage.push_str(out, &xml).map_err(xml_error)?;
             }
             storage.push_str(out, "</hp:ctrl>").map_err(xml_error)?;
         }
@@ -3747,14 +3737,14 @@ where
         Control::AutoNumber(an) => storage
             .push_str(out, &render_autonum_with_storage(an, storage)?)
             .map_err(xml_error)?,
-        Control::Form(form) => match checked_xml_result(
-            writer_to_string_with_storage(|w| super::form::write_form(w, form), storage),
-            storage,
-        )? {
+        Control::Form(form) => {
+            let xml = checked_xml_result(
+                writer_to_string_with_storage(|w| super::form::write_form(w, form), storage),
+                storage,
+            )?;
             // 폼은 <hp:run> 직접 자식 (Table/Picture와 동일, <hp:ctrl> 비포장)
-            Ok(xml) => storage.push_str(out, &xml).map_err(xml_error)?,
-            Err(e) => eprintln!("[hwpx] Form 직렬화 실패: {e}"),
-        },
+            storage.push_str(out, &xml).map_err(xml_error)?;
+        }
         Control::CharOverlap(co) => storage
             .push_str(out, &render_compose_with_storage(co, storage)?)
             .map_err(xml_error)?,
@@ -4474,13 +4464,14 @@ where
 fn checked_xml_result<S: crate::storage::Storage, T>(
     result: Result<T, SerializeError>,
     storage: &S,
-) -> Result<Result<T, SerializeError>, SerializeError>
+) -> Result<T, SerializeError>
 where
     S::Error: std::fmt::Display,
 {
-    // Existing semantic-error branches remain; request exhaustion must escape them.
+    // 하위 개체 하나를 쓰지 못하면 저장 전체를 멈춘다. 여기서 실패를 호출자에게 값으로 넘기면
+    // 감싼 표·글상자·캡션이 기록만 남기고 자기 자신을 통째로 빼는 자리가 생긴다.
     storage.bytes(0).map_err(xml_error)?;
-    Ok(result)
+    result
 }
 fn writer_to_string_with_storage<S: crate::storage::Storage, F>(
     f: F,
@@ -4527,42 +4518,26 @@ where
 {
     // Rectangle: Writer-based serializer (drawText 포함)
     if let ShapeObject::Rectangle(r) = shape {
-        return Ok(
-            match checked_xml_result(
-                writer_to_string_with_storage(
-                    |w| super::shape::write_rect_with_storage(w, r, ctx, storage),
-                    storage,
-                ),
+        return checked_xml_result(
+            writer_to_string_with_storage(
+                |w| super::shape::write_rect_with_storage(w, r, ctx, storage),
                 storage,
-            )? {
-                Ok(xml) => xml,
-                Err(e) => {
-                    eprintln!("[hwpx] Shape::Rectangle 직렬화 실패: {e}");
-                    String::new()
-                }
-            },
+            ),
+            storage,
         );
     }
     // Line: Writer-based serializer
     if let ShapeObject::Line(l) = shape {
-        return Ok(
-            match checked_xml_result(
-                writer_to_string_with_storage(
-                    |w| super::shape::write_line_with_storage(w, l, ctx, storage),
-                    storage,
-                ),
+        return checked_xml_result(
+            writer_to_string_with_storage(
+                |w| super::shape::write_line_with_storage(w, l, ctx, storage),
                 storage,
-            )? {
-                Ok(xml) => xml,
-                Err(e) => {
-                    eprintln!("[hwpx] Shape::Line 직렬화 실패: {e}");
-                    String::new()
-                }
-            },
+            ),
+            storage,
         );
     }
     if let ShapeObject::Group(g) = shape {
-        let mut xml = match checked_xml_result(
+        let mut xml = checked_xml_result(
             writer_to_string_with_storage(
                 |w| {
                     super::shape::write_container_open_with_storage(
@@ -4575,13 +4550,7 @@ where
                 storage,
             ),
             storage,
-        )? {
-            Ok(xml) => xml,
-            Err(e) => {
-                eprintln!("[hwpx] Shape::Group 직렬화 실패: {e}");
-                String::new()
-            }
-        };
+        )?;
         for child in &g.children {
             storage
                 .push_str(&mut xml, &render_shape_with_storage(child, ctx, storage)?)
@@ -4589,7 +4558,7 @@ where
         }
         // 캡션 (#1403) 은 자식 도형 뒤에 방출 — 한컴 실물(aift.hwpx) 순서
         // 설명(#1392)은 캡션 직후 (write_container_close 내부)
-        match checked_xml_result(
+        let close = checked_xml_result(
             writer_to_string_with_storage(
                 |w| {
                     super::shape::write_container_close_with_storage(
@@ -4603,10 +4572,9 @@ where
                 storage,
             ),
             storage,
-        )? {
-            Ok(close) => storage.push_str(&mut xml, &close).map_err(xml_error)?,
-            Err(e) => eprintln!("[hwpx] Shape::Group 닫기 실패: {e}"),
-        }
+        )?;
+        storage.push_str(&mut xml, &close).map_err(xml_error)?;
+
         return Ok(xml);
     }
     const NO_PTS: &[crate::model::Point] = &[];
@@ -4656,26 +4624,18 @@ where
                     storage,
                 ),
                 storage,
-            )?;
+            );
         }
         ShapeObject::Chart(ch) => ("chart", &ch.common, &ch.caption, None, NO_PTS),
         ShapeObject::Ole(o) => {
             // [#3546] hp:chart 출신(chart_id_ref 표식)은 hp:ole 이 아니라 원형
             // hp:chart(+switch) 구조로 재방출한다.
-            return Ok(
-                match checked_xml_result(
-                    writer_to_string_with_storage(
-                        |w| super::shape::write_ole_or_chart_with_storage(w, o, ctx, storage),
-                        storage,
-                    ),
+            return checked_xml_result(
+                writer_to_string_with_storage(
+                    |w| super::shape::write_ole_or_chart_with_storage(w, o, ctx, storage),
                     storage,
-                )? {
-                    Ok(xml) => xml,
-                    Err(e) => {
-                        eprintln!("[hwpx] Shape::Ole 직렬화 실패: {e}");
-                        String::new()
-                    }
-                },
+                ),
+                storage,
             );
         }
     };
@@ -4852,7 +4812,6 @@ where
             ),
             storage,
         )?
-        .unwrap_or_default()
     } else {
         String::new()
     };
@@ -4863,24 +4822,21 @@ where
                 storage,
             ),
             storage,
-        )?
-        .unwrap_or_default();
+        )?;
         let fb = checked_xml_result(
             writer_to_string_with_storage(
                 |w| super::shape::write_fill_brush_with_storage(w, &d.fill, ctx, storage),
                 storage,
             ),
             storage,
-        )?
-        .unwrap_or_default();
+        )?;
         let sh = checked_xml_result(
             writer_to_string_with_storage(
                 |w| super::shape::write_shadow_with_storage(w, d, storage),
                 storage,
             ),
             storage,
-        )?
-        .unwrap_or_default();
+        )?;
         let dt = if let Some(tb) = d.text_box.as_ref().filter(|tb| !tb.paragraphs.is_empty()) {
             checked_xml_result(
                 writer_to_string_with_storage(
@@ -4889,7 +4845,6 @@ where
                 ),
                 storage,
             )?
-            .unwrap_or_default()
         } else {
             String::new()
         };
@@ -4967,30 +4922,27 @@ where
     // 캡션 (#1403) — HWP5 파서는 모든 도형의 캡션을 적재하므로(parser/control/shape.rs)
     // legacy 경로(ellipse/arc/polygon/curve/chart/ole)도 방출해야 소실되지 않는다.
     if let Some(cap) = caption {
-        match checked_xml_result(
+        let xml = checked_xml_result(
             writer_to_string_with_storage(
                 |w| super::table::write_caption_with_storage(w, cap, ctx, storage),
                 storage,
             ),
             storage,
-        )? {
-            Ok(xml) => storage.push_str(&mut out, &xml).map_err(xml_error)?,
-            Err(e) => eprintln!("[hwpx] Shape({tag}) 캡션 직렬화 실패: {e}"),
-        }
+        )?;
+        storage.push_str(&mut out, &xml).map_err(xml_error)?;
     }
     // 설명 (#1451) — caption 직후 (OWPML AbstractShapeObjectType: outMargin→caption→shapeComment).
     // picture.rs:104 선례와 동일 순서. legacy 경로(ellipse/arc/polygon/curve/chart/ole) 보존.
     // 빈 description 미방출은 write_shape_comment 내부 가드로 보장된다.
-    match checked_xml_result(
+    let xml = checked_xml_result(
         writer_to_string_with_storage(
             |w| super::shape::write_shape_comment_with_storage(w, c, storage),
             storage,
         ),
         storage,
-    )? {
-        Ok(xml) => storage.push_str(&mut out, &xml).map_err(xml_error)?,
-        Err(e) => eprintln!("[hwpx] Shape({tag}) shapeComment 직렬화 실패: {e}"),
-    }
+    )?;
+    storage.push_str(&mut out, &xml).map_err(xml_error)?;
+
     storage
         .push_str(&mut out, &xml_value(storage, format_args!("</hp:{tag}>"))?)
         .map_err(xml_error)?;

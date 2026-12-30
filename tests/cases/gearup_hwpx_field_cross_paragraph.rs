@@ -1578,3 +1578,300 @@ fn copying_part_of_a_spanning_field_pastes_no_unpaired_marker() {
         );
     }
 }
+
+/// 본문·셀·중첩 셀에서 같은 편집을 글자 자리와 논리 캐럿 두 경로로 실행한다.
+struct Editor {
+    doc: rhwp::DocumentCore,
+    depth: usize,
+    logical: bool,
+}
+
+type Range = ((usize, usize), (usize, usize));
+
+impl Editor {
+    fn open(content: &str, depth: usize, logical: bool) -> Self {
+        let body = (0..depth).fold(content.to_string(), |inner, _| {
+            wrapped_field_list("cell", &inner)
+        });
+        let doc = rhwp::DocumentCore::from_bytes(&fixture(&body)).unwrap();
+        Self {
+            doc,
+            depth,
+            logical,
+        }
+    }
+
+    fn path(&self, para: usize) -> Vec<(usize, usize, usize)> {
+        let mut path = vec![(0, 0, 0); self.depth];
+        if let Some(last) = path.last_mut() {
+            last.2 = para;
+        }
+        path
+    }
+
+    fn copy(&mut self, ((sp, so), (ep, eo)): Range) {
+        let path = self.path(0);
+        match (self.depth, self.logical) {
+            (0, false) => self.doc.copy_selection_native(0, sp, so, ep, eo),
+            (0, true) => self.doc.copy_selection_logical_native(0, sp, so, ep, eo),
+            (_, false) => {
+                (self.doc).copy_selection_in_cell_by_path_native(0, 0, &path, sp, so, ep, eo)
+            }
+            (_, true) => (self.doc)
+                .copy_selection_in_cell_by_path_logical_native(0, 0, &path, sp, so, ep, eo),
+        }
+        .unwrap();
+    }
+
+    fn delete(&mut self, ((sp, so), (ep, eo)): Range) {
+        let path = self.path(0);
+        match (self.depth, self.logical) {
+            (0, false) => self.doc.delete_range_native(0, sp, so, ep, eo, None),
+            (0, true) => self.doc.delete_range_logical_native(0, sp, so, ep, eo),
+            (_, false) => self
+                .doc
+                .delete_range_in_cell_by_path(0, 0, &path, sp, so, ep, eo),
+            (_, true) => {
+                (self.doc).delete_range_in_cell_by_path_logical_native(0, 0, &path, sp, so, ep, eo)
+            }
+        }
+        .unwrap();
+    }
+
+    fn paste(&mut self, (para, offset): (usize, usize)) {
+        let path = self.path(para);
+        match (self.depth, self.logical) {
+            (0, false) => self.doc.paste_internal_native(0, para, offset),
+            (0, true) => self.doc.paste_internal_logical_native(0, para, offset),
+            (_, false) => (self.doc).paste_internal_in_cell_by_path_native(0, 0, &path, offset),
+            (_, true) => {
+                (self.doc).paste_internal_in_cell_by_path_logical_native(0, 0, &path, offset)
+            }
+        }
+        .unwrap();
+    }
+
+    fn type_text(&mut self, (para, offset): (usize, usize), text: &str) {
+        let path = self.path(para);
+        if self.depth == 0 {
+            self.doc.insert_text_native(0, para, offset, text)
+        } else {
+            (self.doc).insert_text_in_cell_by_path(0, 0, &path, offset, text)
+        }
+        .unwrap();
+    }
+
+    /// 저장하고 다시 열어 저장해도 같은지 본 뒤, 필드·문단·글자 순서를 `[`·`]`·`/` 로 적는다.
+    fn saved(&self) -> String {
+        let saved = self.doc.export_hwpx_native().unwrap();
+        assert_eq!(serialize_hwpx(&parse_hwpx(&saved).unwrap()).unwrap(), saved);
+        let paragraphs: Vec<String> = field_tokens(&section_xml(&saved))
+            .split(|token| token == ")P")
+            .map(|tokens| {
+                (tokens.iter())
+                    .map(|token| match token.as_bytes()[0] {
+                        b'B' => "[",
+                        b'E' => "]",
+                        b'"' => token.trim_matches('"'),
+                        _ => "",
+                    })
+                    .collect::<String>()
+            })
+            .filter(|text| !text.is_empty())
+            .collect();
+        paragraphs.join("/")
+    }
+}
+
+/// `[`·`]` 로 적은 필드가 든 문단들(`/` 로 나눔). 필드 번호는 열린 차례다.
+fn marked(text: &str) -> String {
+    let (mut next, mut open) = (0, Vec::new());
+    text.split('/')
+        .map(|line| {
+            let mut run = String::new();
+            for ch in line.chars() {
+                match ch {
+                    '[' => {
+                        next += 1;
+                        open.push(next);
+                        run.push_str(&begin(next));
+                    }
+                    ']' => run.push_str(&end(open.pop().unwrap())),
+                    ch => run.push_str(&format!("<hp:t>{ch}</hp:t>")),
+                }
+            }
+            paragraph(&run)
+        })
+        .collect()
+}
+
+fn each_editor(content: &str, mut check: impl FnMut(Editor, &str)) {
+    for depth in 0..3 {
+        for logical in [false, true] {
+            let label = format!("깊이 {depth} 논리={logical}");
+            check(Editor::open(content, depth, logical), &label);
+        }
+    }
+}
+
+#[test]
+fn c9_cut_and_paste_within_field_keeps_the_text_in_the_field() {
+    for (before, cut, paste, after) in [
+        // 포크의 c1_cut_and_paste_within_field_keeps_the_sequence.
+        ("ZZ[12/AB]CD", ((1, 0), (1, 1)), (1, 1), "ZZ[12/BA]CD"),
+        // 자른 자리에 그대로 되돌리면 원본이다.
+        ("ZZ[12/AB]CD", ((1, 1), (1, 2)), (1, 1), "ZZ[12/AB]CD"),
+        ("ZZ[12/AB]CD", ((1, 0), (1, 2)), (1, 0), "ZZ[12/AB]CD"),
+        ("ZZ[12/AB]CD", ((0, 2), (0, 3)), (0, 2), "ZZ[12/AB]CD"),
+        ("ZZ[12/AB]CD", ((0, 2), (0, 4)), (0, 2), "ZZ[12/AB]CD"),
+        // 한 문단 안에서 닫히는 필드.
+        ("X[ABC]Y", ((0, 3), (0, 4)), (0, 3), "X[ABC]Y"),
+        ("X[ABC]Y", ((0, 1), (0, 2)), (0, 1), "X[ABC]Y"),
+        ("X[ABC]Y", ((0, 1), (0, 2)), (0, 3), "X[BCA]Y"),
+        // 겹친 필드는 안쪽부터 닫힌다.
+        ("[A[BC]]D", ((0, 2), (0, 3)), (0, 2), "[A[BC]]D"),
+        // 여러 문단 조각.
+        ("X[AB/CD/EF]Y", ((0, 2), (1, 1)), (0, 2), "X[AB/CD/EF]Y"),
+        ("X[AB/CD/EF]Y", ((1, 1), (2, 2)), (1, 1), "X[AB/CD/EF]Y"),
+        ("X[AB/CD/EF]Y", ((0, 1), (1, 1)), (0, 1), "X[AB/CD/EF]Y"),
+    ] {
+        each_editor(&marked(before), |mut editor, label| {
+            assert_eq!(editor.saved(), before, "{label}: 픽스처");
+            editor.copy(cut);
+            editor.delete(cut);
+            editor.paste(paste);
+            assert_eq!(
+                editor.saved(),
+                after,
+                "{label}: {before} {cut:?} → {paste:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn c9_text_from_outside_the_field_still_lands_outside() {
+    each_editor(&marked("ZZ[12/AB]CD"), |mut editor, label| {
+        editor.type_text((1, 2), "X");
+        assert_eq!(editor.saved(), "ZZ[12/AB]XCD", "{label}: 경계에 친 글");
+    });
+    each_editor(&marked("ZZ[12/AB]CD"), |mut editor, label| {
+        let cut = ((1, 0), (1, 1));
+        editor.copy(cut);
+        editor.delete(cut);
+        editor.type_text((1, 1), "X");
+        assert_eq!(
+            editor.saved(),
+            "ZZ[12/B]XCD",
+            "{label}: 자른 뒤 경계에 친 글"
+        );
+    });
+    for (from, paste, after) in [
+        // 필드 밖의 글을 경계에 붙인다.
+        (((1, 2), (1, 3)), (1, 2), "ZZ[12/AB]CCD"),
+        // 필드 안의 글을 필드에서 떨어진 자리에 붙인다.
+        (((1, 0), (1, 1)), (1, 4), "ZZ[12/AB]CDA"),
+        (((1, 0), (1, 1)), (0, 0), "AZZ[12/AB]CD"),
+    ] {
+        each_editor(&marked("ZZ[12/AB]CD"), |mut editor, label| {
+            editor.copy(from);
+            editor.paste(paste);
+            assert_eq!(editor.saved(), after, "{label}: {from:?} → {paste:?}");
+        });
+    }
+}
+
+#[test]
+fn c8_empty_fields_touching_the_selection_are_copied_whole() {
+    for (source, from, expected) in [
+        // 포크의 c7_empty_field_at_included_end_boundary_is_copied_whole (r7 · interior).
+        ("[A][]/T", ((0, 0), (0, 1)), "[A][]/[A][]T"),
+        ("[A][]B[]/T", ((0, 0), (0, 1)), "[A][]B[]/[A][]T"),
+        // 시작 쪽 경계도 같은 규칙이다.
+        ("[A][]B[]/T", ((0, 1), (0, 2)), "[A][]B[]/[]B[]T"),
+        ("[][A]B/T", ((0, 0), (0, 1)), "[][A]B/[][A]T"),
+        // 닿지 않은 빈 필드와 선택 끝에서 시작하는 필드는 빠진다.
+        ("AB[]C/T", ((0, 0), (0, 1)), "AB[]C/AT"),
+        ("A[B]/T", ((0, 0), (0, 1)), "A[B]/AT"),
+    ] {
+        each_editor(&marked(source), |mut editor, label| {
+            editor.copy(from);
+            editor.paste((1, 0));
+            assert_eq!(editor.saved(), expected, "{label}: {source} {from:?}");
+        });
+    }
+}
+
+#[test]
+fn c8_text_selection_ending_before_a_trailing_table_leaves_the_table() {
+    // `ZZ` 문단 뒤에 표 문단을 합치면 표는 «ZZ» 바로 뒤, 글자 자리 2 에 선다.
+    let table = table_with_secret_field();
+    let trailing = table.replacen("<hp:tbl ", "<hp:t>ZZ</hp:t><hp:tbl ", 1);
+    let content = format!("{trailing}{}", paragraph("<hp:t>DEST</hp:t>"));
+    let secrets = |editor: &Editor| {
+        section_xml(&editor.doc.export_hwpx_native().unwrap())
+            .matches("SECRET")
+            .count()
+    };
+    for start in [0, 1] {
+        each_editor(&content, |mut editor, label| {
+            assert_eq!(secrets(&editor), 1, "{label}: 픽스처");
+            editor.copy(((0, start), (0, 2)));
+            editor.paste((1, 0));
+            assert_eq!(secrets(&editor), 1, "{label}: [{start}, 2) 가 표를 담았다");
+            assert!(
+                editor.saved().contains(&format!("{}DEST", &"ZZ"[start..])),
+                "{label}"
+            );
+        });
+    }
+    // 오려도 표는 제자리에 남는다. 복사가 담지 않은 것을 삭제가 지우면 표가 사라진다.
+    for start in [0, 1] {
+        each_editor(&content, |mut editor, label| {
+            let cut = ((0, start), (0, 2));
+            editor.copy(cut);
+            editor.delete(cut);
+            assert_eq!(
+                secrets(&editor),
+                1,
+                "{label}: [{start}, 2) 삭제가 표를 지웠다"
+            );
+            editor.paste((1, 0));
+            assert_eq!(secrets(&editor), 1, "{label}: [{start}, 2) 오려 붙이기");
+        });
+    }
+    each_editor(&content, |mut editor, label| {
+        let cut = ((0, 0), (1, 1));
+        editor.copy(cut);
+        editor.delete(cut);
+        assert_eq!(secrets(&editor), 0, "{label}: 문단을 지나간 삭제");
+        editor.paste((0, 3));
+        assert_eq!(secrets(&editor), 1, "{label}: 문단을 지나간 오려 붙이기");
+    });
+    // 다음 문단까지 이어진 선택과 표를 직접 고른 복사는 표를 담는다.
+    each_editor(&content, |mut editor, label| {
+        editor.copy(((0, 0), (1, 1)));
+        editor.paste((1, 4));
+        assert_eq!(secrets(&editor), 2, "{label}: 문단을 지나간 선택");
+    });
+    each_editor(&content, |mut editor, label| {
+        let path = editor.path(0);
+        editor.doc.copy_control_native(0, 0, &path, 0).unwrap();
+        editor.paste((1, 4));
+        assert_eq!(secrets(&editor), 2, "{label}: 표 복사");
+    });
+
+    // R1 재현 그대로 — 두 문단을 합쳐 만든 문서.
+    let separate = format!(
+        "{}{table}{}",
+        paragraph("<hp:t>ZZ</hp:t>"),
+        paragraph("<hp:t>DEST</hp:t>")
+    );
+    for (start, logical) in [(0, false), (1, false), (0, true), (1, true)] {
+        let mut editor = Editor::open(&separate, 0, logical);
+        editor.doc.merge_paragraph_native(0, 1).unwrap();
+        editor.copy(((0, start), (0, 2)));
+        editor.paste((1, 0));
+        assert_eq!(secrets(&editor), 1, "합친 문단 [{start}, 2) 논리={logical}");
+    }
+}

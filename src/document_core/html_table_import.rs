@@ -1063,11 +1063,13 @@ impl DocumentCore {
             .nth(1)
             .unwrap_or("png")
             .to_string();
-        let new_bin_id = self.register_embedded_bin_data(&decoded, &extension);
-
         // width/height 추출
         let width = parse_html_attr_f64(img_tag, "width").unwrap_or(200.0);
         let height = parse_html_attr_f64(img_tag, "height").unwrap_or(150.0);
+        let (nat_w, nat_h) =
+            image_pixel_size(&decoded).unwrap_or((width.max(1.0) as u32, height.max(1.0) as u32));
+        let img_dim = crate::model::image::Picture::natural_size_hu(nat_w, nat_h)?;
+        let new_bin_id = self.register_embedded_bin_data(&decoded, &extension);
 
         // px → HWPUNIT
         let w_hu = crate::renderer::px_to_hwpunit(width, self.dpi) as u32;
@@ -1089,10 +1091,8 @@ impl DocumentCore {
         pic.common.vert_rel_to = crate::model::shape::VertRelTo::Para;
         pic.common.horz_rel_to = crate::model::shape::HorzRelTo::Para;
         pic.common.flow_with_text = true;
-        let (nat_w, nat_h) =
-            image_pixel_size(&decoded).unwrap_or((width.max(1.0) as u32, height.max(1.0) as u32));
         let pic =
-            crate::model::image::Picture::from_embedded_image(pic.common, new_bin_id, nat_w, nat_h);
+            crate::model::image::Picture::from_embedded_image(pic.common, new_bin_id, img_dim);
         Some(pic)
     }
 }

@@ -1331,8 +1331,7 @@ mod tests {
         // 대응 표현이 없다(HWPX 는 하이퍼링크를 Field(HYPERLINK) 로 표현). 종전엔
         // `render_control_slot` 의 catch-all `_ => {}` 로 떨어져 **경고도 없이** 사라졌다.
         // 이 테스트는 "드롭 자체"만 확인한다 — 드롭이 실제로 조용하지 않은지(stderr
-        // 경고)는 이 코드베이스의 기존 관례상 단위 테스트로 캡처하지 않는다(Table/
-        // Picture/Field 직렬화 실패 eprintln! 도 동일). `warn_if_unrepresentable_in_hwpx`
+        // 경고)는 이 코드베이스의 기존 관례상 단위 테스트로 캡처하지 않는다. `warn_if_unrepresentable_in_hwpx`
         // (section.rs)가 실제 경고를 담당한다.
         //
         // [#4388 후속] `--verify` 가 이 손실을 검출해야 한다는 조건은 **되돌렸다** —

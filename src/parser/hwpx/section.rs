@@ -19,8 +19,8 @@ use crate::model::document::{Section, SectionDef};
 use crate::model::footnote::{Endnote, Footnote};
 use crate::model::header_footer::{Footer, Header, HeaderFooterApply, MasterPage};
 use crate::model::image::{
-    CropInfo, EffectColor, EffectPoint, EffectRgb, ImageAttr, ImageEffect, PictureEffects,
-    PictureShadow,
+    CropInfo, EffectColor, EffectPoint, EffectRgb, HwpxImageReference, ImageAttr, ImageEffect,
+    PictureEffects, PictureShadow,
 };
 use crate::model::page::{
     BindingMethod, ColumnDef, ColumnDirection, ColumnType, PageBorderBasis, PageBorderFill,
@@ -3376,6 +3376,7 @@ fn parse_picture(
     // 이미지 속성 읽기
     let mut has_pos = false; // <pos> 파싱 여부 — <offset>이 덮어쓰지 않도록 방지
     let mut caption: Option<crate::model::shape::Caption> = None;
+    let mut image_reference = Some(HwpxImageReference::Absent);
     let mut buf = Vec::new();
     loop {
         let event = reader.read_event_into(&mut buf);
@@ -3598,11 +3599,8 @@ fn parse_picture(
                         for attr in ce.attributes().flatten() {
                             match attr.key.as_ref().as_bytes() {
                                 b"binaryItemIDRef" => {
-                                    // "image1" → BinData ID 1
-                                    let val = attr_str(&attr);
-                                    let num: String =
-                                        val.chars().filter(|c| c.is_ascii_digit()).collect();
-                                    img_attr.bin_data_id = num.parse().unwrap_or(0);
+                                    (img_attr.bin_data_id, image_reference) =
+                                        parse_picture_image_reference(attr_str(&attr));
                                 }
                                 b"bright" => img_attr.brightness = parse_i8(&attr),
                                 b"contrast" => img_attr.contrast = parse_i8(&attr),
@@ -3686,6 +3684,7 @@ fn parse_picture(
 
     let mut pic = crate::model::image::Picture::default();
     pic.image_attr = img_attr;
+    pic.hwpx_image_reference = image_reference;
     pic.common = common;
     pic.shape_attr = shape_attr;
     pic.href = href;
@@ -3706,6 +3705,24 @@ fn parse_picture(
     pic.set_locked(lock);
 
     Ok(Control::Picture(Box::new(pic)))
+}
+
+/// 그림의 `binaryItemIDRef` 를 BinData 순번과, 순번이 없을 때의 원래 상태로 나눈다.
+///
+/// 매니페스트에 있는 이름은 이미 `image{순번}` 이다(`canonicalize_bin_item_refs`). 다른 이름에서
+/// 숫자만 뽑으면 등록되지 않은 참조가 «그림 없음» 이나 엉뚱한 그림으로 바뀐다.
+fn parse_picture_image_reference(value: String) -> (u16, Option<HwpxImageReference>) {
+    if value.is_empty() {
+        return (0, Some(HwpxImageReference::Empty));
+    }
+    let id = value
+        .strip_prefix("image")
+        .and_then(|digits| digits.parse::<u16>().ok())
+        .filter(|id| *id != 0 && value == format!("image{id}"));
+    match id {
+        Some(id) => (id, None),
+        None => (0, Some(HwpxImageReference::Unresolved(value))),
+    }
 }
 
 fn parse_picture_effects(reader: &mut Reader<&[u8]>) -> Result<PictureEffects, HwpxError> {

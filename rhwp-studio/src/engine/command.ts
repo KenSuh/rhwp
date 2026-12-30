@@ -923,8 +923,11 @@ export class DeleteTextCommand implements EditCommand {
       const start = this.position.charOffset;
       const end = start + this.count;
       const context = wasm.getHyperlinkContext(target);
+      const { endsAt = [], startsAt = [] } = context.fieldEdges ?? {};
+      // 지운 범위 안쪽에 필드 표지가 있으면 지운 글은 표지의 양쪽 글이다. 한 자리에 다시 넣으면 한쪽으로 몰린다.
+      const crossesField = [...endsAt, ...startsAt].some(marker => start < marker && marker < end);
       if (context.links.some(link => start < link.end && link.start < end)
-        || context.fieldEdges?.endsAt.includes(end) || context.fieldEdges?.startsAt.includes(start)
+        || crossesField || endsAt.includes(end) || startsAt.includes(start)
         || touchesMemoAnchor(wasm.getMemoAnchors(), target, start, end)) {
         this.fragmentId = wasm.captureDeleteRange(target.section, target.para, target.para);
       }

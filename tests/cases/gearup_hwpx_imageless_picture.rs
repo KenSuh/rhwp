@@ -6,7 +6,8 @@
 //! 그림 없는 그림 개체(`<hc:img binaryItemIDRef="">`)의 저장→재열기 왕복과 미등록 그림 참조 거부를 검증한다.
 //!
 //! 한컴은 그림을 지운 그림 개체를 빈 참조로 저장한다(T5 결재 양식의 두 번째 `<hp:pic>`). rhwp 는 이것을
-//! bin_data_id 0 으로 읽고 같은 빈 참조로 쓴다. 비어 있지 않은데 등록되지 않은 참조는 계속 거부한다.
+//! bin_data_id 0 으로 읽고 같은 빈 참조로 쓴다. 참조가 비어 있지 않은데 풀리지 않거나 참조 자체가 없으면
+//! 저장을 거부한다. 거부는 그림이 표·중첩 표·캡션·묶음 어디에 있든 같다.
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -17,6 +18,11 @@ use rhwp::serializer::hwpx::serialize_hwpx;
 const T5: &[u8] = include_bytes!("../fixtures/table-fidelity/T5_36395325_gyeoljae_consulting.hwpx");
 
 fn fixture(body: &str) -> Vec<u8> {
+    fixture_with_images(body, &[])
+}
+
+/// `images` 는 매니페스트에 올리고 데이터도 넣을 그림의 (항목 id, 바이트).
+fn fixture_with_images(body: &str, images: &[(&str, &[u8])]) -> Vec<u8> {
     use std::io::{Cursor, Read, Write};
     let template = include_bytes!("../../samples/hwpx/ref/ref_empty.hwpx");
     let mut original = zip::ZipArchive::new(Cursor::new(template)).unwrap();
@@ -32,10 +38,32 @@ fn fixture(body: &str) -> Vec<u8> {
         if name == "Contents/section0.xml" {
             bytes = section.as_bytes().to_vec();
         }
+        if name == "Contents/content.hpf" {
+            let items: String = (images.iter())
+                .map(|(id, _)| {
+                    format!(
+                        r#"<opf:item id="{id}" href="BinData/{id}.png" media-type="image/png" isEmbeded="1"/>"#
+                    )
+                })
+                .collect();
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("</opf:manifest>", &format!("{items}</opf:manifest>"))
+                .into_bytes();
+        }
         output
             .start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
         output.write_all(&bytes).unwrap();
+    }
+    for (id, bytes) in images {
+        output
+            .start_file(
+                format!("BinData/{id}.png"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        output.write_all(bytes).unwrap();
     }
     output.finish().unwrap().into_inner()
 }
@@ -155,22 +183,157 @@ fn non_empty_unregistered_picture_reference_is_still_refused() {
     }
 }
 
+fn save_error(label: &str, input: &[u8]) -> String {
+    let doc = parse_hwpx(input).unwrap_or_else(|e| panic!("{label}: 열기 {e}"));
+    let internal = serialize_hwpx(&doc)
+        .err()
+        .unwrap_or_else(|| panic!("{label}: 풀리지 않는 그림 참조는 저장을 거부해야 한다"))
+        .to_string();
+    // `exportHwpx()` 가 부르는 경로도 같은 오류를 내야 한다.
+    let public = rhwp::DocumentCore::from_bytes(input)
+        .unwrap()
+        .export_hwpx_native()
+        .err()
+        .unwrap_or_else(|| panic!("{label}: exportHwpx 가 그림을 잃고 저장했다"))
+        .to_string();
+    assert!(public.contains("binaryItemIDRef"), "{label}: {public}");
+    internal
+}
+
 #[test]
-fn unresolvable_picture_reference_keeps_the_picture_control() {
-    // 숫자 없는 참조와 참조가 아예 없는 그림은 v0.9.3 이 «그림 없음» 으로 읽는다. 가리키던 데이터가
-    // 처음부터 없으므로 저장은 되고, 그림 자리는 남는다.
-    for body in [
-        picture("foo"),
-        picture("").replace(r#" binaryItemIDRef="""#, ""),
-        picture("").replace(
-            r#"<hc:img binaryItemIDRef="" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>"#,
-            "",
-        ),
+fn unresolved_and_absent_references_are_refused_instead_of_becoming_empty() {
+    // 참조 상태마다 뜻이 다르다. 빈 참조만 «그림 없음» 이고, 나머지를 빈 참조로 쓰면 원본의 뜻을 잃는다.
+    for reference in [
+        "foo",
+        "image0",
+        "image07",
+        "image",
+        "7",
+        "image99999",
+        "Image1",
     ] {
-        let doc = parse_hwpx(&fixture(&body)).expect("opens");
-        assert_eq!(picture_bin_ids(&doc), vec![0]);
-        let saved = serialize_hwpx(&doc).expect("saves");
-        assert_eq!(picture_bin_ids(&parse_hwpx(&saved).unwrap()), vec![0]);
+        let error = save_error(reference, &fixture(&picture(reference)));
+        assert!(error.contains("미등록"), "{reference}: {error}");
+        assert!(error.contains(reference), "{reference}: {error}");
+    }
+    let without_attribute = picture("").replace(r#" binaryItemIDRef="""#, "");
+    let without_element = picture("").replace(
+        r#"<hc:img binaryItemIDRef="" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>"#,
+        "",
+    );
+    for (label, body) in [
+        ("속성 없음", without_attribute),
+        ("요소 없음", without_element),
+    ] {
+        assert_ne!(body, picture(""), "{label}: 픽스처가 바뀌지 않았다");
+        let error = save_error(label, &fixture(&body));
+        assert!(error.contains("누락"), "{label}: {error}");
+    }
+}
+
+#[test]
+fn an_unregistered_name_never_borrows_a_registered_picture() {
+    // 매니페스트의 «logo» 는 첫 그림이라 안에서 image1 로 센다. 문서가 적은 «image1» 은 매니페스트에 없다.
+    let images: [(&str, &[u8]); 1] = [("logo", PNG)];
+    let good = fixture_with_images(&picture("logo"), &images);
+    let saved = serialize_hwpx(&parse_hwpx(&good).unwrap()).expect("등록된 그림은 저장된다");
+    assert_eq!(picture_bin_ids(&parse_hwpx(&saved).unwrap()), vec![1]);
+
+    let error = save_error("image1", &fixture_with_images(&picture("image1"), &images));
+    assert!(error.contains("미등록"), "{error}");
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\nIDATx\x9cc\0\x01\0\0\x05\0\x01\r\n-\xb4\0\0\0\0IEND\xaeB`\x82";
+
+fn text_paragraph(text: &str) -> String {
+    format!(
+        r#"<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>{text}</hp:t></hp:run></hp:p>"#
+    )
+}
+
+/// `content` 문단들을 담은 개체 하나짜리 문단.
+fn container(kind: &str, content: &str) -> String {
+    let sublist = |inner: &str| format!("<hp:subList>{inner}</hp:subList>");
+    let cell = |inner: &str| {
+        format!(
+            r#"<hp:tr><hp:tc borderFillIDRef="1">{}<hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="9000" height="1000"/></hp:tc></hp:tr>"#,
+            sublist(inner)
+        )
+    };
+    let caption = format!(
+        r#"<hp:caption side="BOTTOM" fullSz="0" width="8504" gap="850" lastWidth="0">{}</hp:caption>"#,
+        sublist(content)
+    );
+    let object = match kind {
+        "셀" => format!(
+            r#"<hp:tbl rowCnt="1" colCnt="1" borderFillIDRef="1">{}</hp:tbl>"#,
+            cell(content)
+        ),
+        "표 캡션" => format!(
+            r#"<hp:tbl rowCnt="1" colCnt="1" borderFillIDRef="1">{caption}{}</hp:tbl>"#,
+            cell(&text_paragraph("칸"))
+        ),
+        "글상자" => format!(
+            "<hp:rect><hp:drawText>{}</hp:drawText></hp:rect>",
+            sublist(content)
+        ),
+        "도형 캡션" => format!("<hp:rect>{caption}</hp:rect>"),
+        "각주" => format!(
+            "<hp:ctrl><hp:footNote>{}</hp:footNote></hp:ctrl>",
+            sublist(content)
+        ),
+        "머리말" => format!(
+            r#"<hp:ctrl><hp:header id="1" applyPageType="BOTH">{}</hp:header></hp:ctrl>"#,
+            sublist(content)
+        ),
+        other => panic!("모르는 컨테이너 {other}"),
+    };
+    format!(
+        r#"<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">{object}</hp:run></hp:p>"#
+    )
+}
+
+#[test]
+fn missing_picture_data_stops_the_save_inside_every_container() {
+    // 안쪽 오류를 컨테이너가 삼키면 표나 도형이 통째로 빠진 파일이 «저장됨» 으로 나간다.
+    let containers: [&[&str]; 11] = [
+        &[],
+        &["셀"],
+        &["셀", "셀"],
+        &["표 캡션"],
+        &["셀", "표 캡션"],
+        &["표 캡션", "셀"],
+        &["글상자"],
+        &["셀", "글상자"],
+        &["도형 캡션"],
+        &["각주"],
+        &["머리말"],
+    ];
+    for path in containers {
+        let label = path.join(" > ");
+        let wrap = |reference: &str| {
+            let inner = format!("{}{}", text_paragraph("SIBLING"), picture(reference));
+            let nested = (path.iter().rev()).fold(inner, |inner, kind| container(kind, &inner));
+            format!(
+                "{}{nested}{}",
+                text_paragraph("BEFORE"),
+                text_paragraph("AFTER")
+            )
+        };
+        let images: [(&str, &[u8]); 1] = [("image1", PNG)];
+        let error = save_error(&label, &fixture_with_images(&wrap("image7"), &images));
+        assert!(error.contains("미등록"), "{label}: {error}");
+
+        // 같은 자리의 정상 그림은 곁의 글·그림과 함께 남는다.
+        let saved = serialize_hwpx(
+            &parse_hwpx(&fixture_with_images(&wrap("image1"), &images)).expect("열기"),
+        )
+        .unwrap_or_else(|e| panic!("{label}: 정상 그림 저장 {e}"));
+        let xml = zip_entry(&saved, "Contents/section0.xml").unwrap();
+        assert_eq!(img_refs(&xml), ["image1"], "{label}");
+        for text in ["BEFORE", "SIBLING", "AFTER"] {
+            assert_eq!(xml.matches(text).count(), 1, "{label}: {text}");
+        }
     }
 }
 

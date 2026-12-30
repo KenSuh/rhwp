@@ -17,7 +17,7 @@ export interface HyperlinkInfo {
 export interface HyperlinkContext {
   text: string;
   links: HyperlinkInfo[];
-  /** 지운 글의 끝(endsAt)·시작(startsAt)이 여기 닿으면 다시 넣기로는 필드 안팎이 되살아나지 않는다. */
+  /** 지운 글의 끝(endsAt)·시작(startsAt)이 여기 닿거나 지운 글 안쪽에 여기 있는 자리가 들면 다시 넣기로는 필드 안팎이 되살아나지 않는다. */
   fieldEdges?: { endsAt: number[]; startsAt: number[] };
 }
 

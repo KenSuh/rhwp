@@ -1,6 +1,8 @@
 // 임베드 호스트가 표·그림 spec 을 한 번에 넣는 커맨드 — 되돌리기는 스냅샷 한 쌍으로 한다. 본문과 셀 안을 모두 받는다.
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { DocumentPosition, CellPathEntry } from '@/core/types';
+import type { RollbackOutcome } from '@/core/command-error';
+import { SnapshotCommand } from '@/engine/command';
 import type { EditCommand } from '@/engine/command';
 
 /** 셀/표 정렬 값 — ParaProperties.alignment 의 부분집합. */
@@ -26,54 +28,35 @@ export interface EmbedPictureSpec {
   altText?: string;
 }
 
-/** 삽입 전후 스냅샷으로 되돌리고 다시 실행하는 커맨드. */
+/**
+ * 삽입 한 번을 스냅샷으로 되돌리고 다시 실행하는 커맨드.
+ *
+ * 스냅샷은 공용 `SnapshotCommand` 가 맡는다. 히스토리는 명령이 신고한 스냅샷 수로 코어 상한을
+ * 지키므로, 따로 저장하고 신고하지 않으면 코어가 아직 쓰는 스냅샷을 밀어낸다.
+ */
 abstract class EmbedSnapshotCommand implements EditCommand {
   abstract readonly type: string;
   readonly timestamp = Date.now();
-  private beforeId: number | null = null;
-  private afterId: number | null = null;
-  private cursorAfter: DocumentPosition | null = null;
   protected readonly position: DocumentPosition;
+  private readonly snapshot: SnapshotCommand;
 
   constructor(position: DocumentPosition) {
     this.position = { ...position };
+    this.snapshot = new SnapshotCommand(
+      'embedInsert', this.position, this.position, (wasm) => this.insert(wasm),
+    );
   }
 
-  protected abstract insert(wasm: WasmBridge): DocumentPosition;
+  /** 넣은 뒤 캐럿. 엔진이 넣지 않고 거절했으면 `null` 이며 히스토리에 남지 않는다. */
+  protected abstract insert(wasm: WasmBridge): DocumentPosition | null;
 
-  execute(wasm: WasmBridge): DocumentPosition {
-    if (this.afterId !== null && this.cursorAfter) {
-      wasm.restoreSnapshot(this.afterId);
-      return { ...this.cursorAfter };
-    }
-    this.beforeId = wasm.saveSnapshot();
-    try {
-      this.cursorAfter = this.insert(wasm);
-      this.afterId = wasm.saveSnapshot();
-    } catch (error) {
-      // 표를 만든 뒤 칸 채우기가 실패한 경우처럼 반쯤 넣은 상태를 남기지 않는다.
-      wasm.restoreSnapshot(this.beforeId);
-      this.discard(wasm);
-      throw error;
-    }
-    return { ...this.cursorAfter };
-  }
-
-  undo(wasm: WasmBridge): DocumentPosition {
-    if (this.beforeId !== null) wasm.restoreSnapshot(this.beforeId);
-    return { ...this.position };
-  }
-
-  mergeWith(): EditCommand | null {
-    return null;
-  }
-
-  discard(wasm: WasmBridge): void {
-    if (this.beforeId !== null) wasm.discardSnapshot(this.beforeId);
-    if (this.afterId !== null) wasm.discardSnapshot(this.afterId);
-    this.beforeId = null;
-    this.afterId = null;
-  }
+  execute(wasm: WasmBridge): DocumentPosition { return this.snapshot.execute(wasm); }
+  undo(wasm: WasmBridge): DocumentPosition { return this.snapshot.undo(wasm); }
+  mergeWith(): null { return null; }
+  isNoOp(): boolean { return this.snapshot.isNoOp(); }
+  failureRecovery(): RollbackOutcome { return this.snapshot.failureRecovery(); }
+  snapshotResourceCount(): number { return this.snapshot.snapshotResourceCount(); }
+  discard(wasm: WasmBridge): void { this.snapshot.discard(wasm); }
 }
 
 export class EmbedInsertTableCommand extends EmbedSnapshotCommand {
@@ -83,7 +66,7 @@ export class EmbedInsertTableCommand extends EmbedSnapshotCommand {
     super(position);
   }
 
-  protected insert(wasm: WasmBridge): DocumentPosition {
+  protected insert(wasm: WasmBridge): DocumentPosition | null {
     return insertTableSpec(wasm, this.position, this.spec);
   }
 }
@@ -95,7 +78,7 @@ export class EmbedInsertPictureCommand extends EmbedSnapshotCommand {
     super(position);
   }
 
-  protected insert(wasm: WasmBridge): DocumentPosition {
+  protected insert(wasm: WasmBridge): DocumentPosition | null {
     return insertPictureSpec(wasm, this.position, this.spec);
   }
 }
@@ -104,7 +87,7 @@ function insertTableSpec(
   wasm: WasmBridge,
   position: DocumentPosition,
   spec: EmbedTableSpec,
-): DocumentPosition {
+): DocumentPosition | null {
   const rows = Math.max(1, Number(spec?.rows ?? spec?.cells?.length ?? 1));
   const cols = Math.max(1, Number(spec?.cols ?? spec?.cells?.[0]?.length ?? 1));
   const cellPath = documentPositionCellPath(position);
@@ -116,7 +99,7 @@ function insertTableSpec(
       position.charOffset,
       { rowCount: rows, colCount: cols },
     );
-    if (!result?.ok) return { ...position };
+    if (!result?.ok) return null;
     // 표는 캐럿 자리에서 갈라진 문단에 서므로 바깥 셀 문단 번호가 바뀔 수 있다 — 엔진이 준 경로를 쓴다.
     const firstCell = result.cellPath;
     const lastStep = firstCell.length - 1;
@@ -177,7 +160,7 @@ function insertTableSpec(
     rows,
     cols,
   );
-  if (!result?.ok) return { ...position };
+  if (!result?.ok) return null;
 
   const paraIdx = result.paraIdx;
   const controlIdx = result.controlIdx ?? 0;
@@ -231,11 +214,14 @@ function insertTableSpec(
   };
 }
 
+/** 저장 형식의 크기 필드(부호 있는 32비트) 상한. */
+const MAX_HWP_UNIT = 0x7fffffff;
+
 function insertPictureSpec(
   wasm: WasmBridge,
   position: DocumentPosition,
   spec: EmbedPictureSpec,
-): DocumentPosition {
+): DocumentPosition | null {
   if (spec?.imageRef?.kind !== 'binData') {
     throw new Error('EmbedInsertPictureCommand는 binData 이미지 삽입만 지원합니다.');
   }
@@ -246,6 +232,9 @@ function insertPictureSpec(
     ? dimensions.height / dimensions.width
     : 9 / 16;
   const heightHwp = Math.max(1, Math.round(widthHwp * ratio));
+  // WASM 경계는 u32 로 감싸므로 넘친 값이 작은 크기로 둔갑하기 전에 거절한다.
+  const sizes = [widthHwp, heightHwp, dimensions.width * 75, dimensions.height * 75];
+  if (sizes.some((size) => size > MAX_HWP_UNIT)) throw new Error('그림 크기가 너무 큽니다.');
   const ext = imageMimeToExtension(mime);
   const cellPath = documentPositionCellPath(position);
   if (position.parentParaIndex !== undefined && cellPath.length > 0) {
@@ -262,7 +251,7 @@ function insertPictureSpec(
       ext,
       spec.altText || spec.caption || 'AI 생성 이미지',
     );
-    if (!result?.ok) return { ...position };
+    if (!result?.ok) return null;
     return {
       ...position,
       charOffset: result.charOffset ?? position.charOffset + 1,

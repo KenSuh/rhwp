@@ -419,6 +419,8 @@ impl BuildState<'_> {
                 format!("image does not fit the content frame: {id}"),
             ));
         }
+        let img_dim = Picture::natural_size_hu(image.width, image.height)
+            .ok_or_else(|| error("LIMIT", format!("image pixel size out of range: {id}")))?;
         self.instances = self
             .instances
             .checked_add(1)
@@ -468,7 +470,7 @@ impl BuildState<'_> {
             ..Default::default()
         };
         common.attr = crate::serializer::control::pack_common_attr_bits(&common);
-        let mut picture = Picture::from_embedded_image(common, bin, image.width, image.height);
+        let mut picture = Picture::from_embedded_image(common, bin, img_dim);
         picture.instance_id = self.instances as u32;
         Ok(picture)
     }

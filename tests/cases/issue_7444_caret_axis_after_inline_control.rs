@@ -67,9 +67,10 @@ fn copy_selection_logical_after_footnote_leaves_footnote_out() {
 }
 
 #[test]
-fn copy_selection_logical_to_paragraph_end_keeps_trailing_floating_shape() {
+fn text_selection_ending_before_a_trailing_floating_shape_leaves_the_shape() {
     // AB 끝(글자 위치 2)에 글자처럼 취급하지 않는 사각형을 둔다. 이 도형은 논리 칸이 없어
-    // 문단 논리 길이가 2 다. 0..2 는 문단 전체 선택이므로 copySelection 처럼 도형을 담는다.
+    // 문단 논리 길이가 2 다. 0..2 는 글 두 자를 고른 선택이라 뒤에 붙은 도형을 담지 않는다.
+    // 도형까지 고른 선택은 문단 끝을 넘거나 개체를 직접 고른다.
     let mut doc = HwpDocument::create_empty();
     doc.insert_text_native(0, 0, 0, "AB").expect("본문 입력");
     doc.create_shape_control_native(
@@ -99,5 +100,14 @@ fn copy_selection_logical_to_paragraph_end_keeps_trailing_floating_shape() {
 
     doc.copy_selection_logical(0, 0, 0, 0, 2).expect("복사");
     doc.paste_internal_native(0, 0, 2).expect("붙여넣기");
-    assert_eq!(shapes(&doc), 2);
+    assert_eq!(shapes(&doc), 1);
+
+    doc.copy_selection_native(0, 0, 0, 0, 65535)
+        .expect("문단 끝을 넘는 복사");
+    doc.paste_internal_native(0, 0, 0).expect("붙여넣기");
+    let total: usize = (doc.document().sections[0].paragraphs.iter())
+        .flat_map(|paragraph| &paragraph.controls)
+        .filter(|ctrl| matches!(ctrl, Control::Shape(_)))
+        .count();
+    assert_eq!(total, 2);
 }
