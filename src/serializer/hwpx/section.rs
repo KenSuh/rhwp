@@ -2098,6 +2098,28 @@ fn emit_orphan_field_end(out: &mut String, ofe: &OrphanFieldEnd) {
         .expect("unbounded run XML")
 }
 
+/// 글이 없는 문단의 아직 내지 않은 고아 fieldEnd 를 지금 자리에 낸다.
+fn emit_orphan_ends_of_empty_paragraph<S: crate::storage::Storage>(
+    splitter: &mut RunSplitter,
+    para: &Paragraph,
+    emitted: &mut [bool],
+    expected_utf16_pos: &mut u32,
+    storage: &S,
+) -> Result<(), SerializeError>
+where
+    S::Error: std::fmt::Display,
+{
+    for (ofe, done) in para.orphan_field_ends.iter().zip(emitted) {
+        if ofe.char_idx == 0 && !*done {
+            splitter.cut_before_with_storage(splitter.ir_pos(*expected_utf16_pos), storage)?;
+            emit_orphan_field_end_with_storage(&mut splitter.content, ofe, storage)?;
+            *expected_utf16_pos = expected_utf16_pos.saturating_add(8);
+            *done = true;
+        }
+    }
+    Ok(())
+}
+
 fn emit_orphan_field_end_with_storage<S: crate::storage::Storage>(
     out: &mut String,
     ofe: &OrphanFieldEnd,
@@ -2639,6 +2661,11 @@ where
     orphan_emitted.resize(para.orphan_field_ends.len(), false);
     let text_char_count = para.text.chars().count();
     let control_positions = para.control_text_positions();
+    let field_closes_at = |control_idx: usize, char_idx: usize| {
+        para.field_ranges
+            .iter()
+            .any(|fr| fr.control_idx == control_idx && fr.end_char_idx == char_idx)
+    };
 
     // 빈 문단(text == "")의 0-length 필드: 메인 루프가 실행되지 않아
     // pre-char 검사를 통과하지 못한다. 따라서 슬롯마다 `inner_slot_count`를
@@ -2646,6 +2673,18 @@ where
     // 연속 또는 중첩 필드의 닫는 순서가 뒤바뀐다.
     if para.text.is_empty() {
         while slot_idx < slots.len() {
+            // 다음 문단으로 이어지는 필드가 열리기 전에 앞 문단의 필드를 닫는다.
+            if matches!(slots[slot_idx], Control::Field(_))
+                && !field_closes_at(slot_ctrl_indices[slot_idx], 0)
+            {
+                emit_orphan_ends_of_empty_paragraph(
+                    &mut splitter,
+                    para,
+                    &mut orphan_emitted,
+                    &mut expected_utf16_pos,
+                    storage,
+                )?;
+            }
             splitter.cut_before_with_storage(splitter.ir_pos(expected_utf16_pos), storage)?;
             markpens.flush_with_storage(
                 splitter.ir_pos(expected_utf16_pos),
@@ -2687,14 +2726,13 @@ where
             }
         }
         // [Task #1556] 빈 문단의 고아 fieldEnd (char_idx == 0).
-        for (i, ofe) in para.orphan_field_ends.iter().enumerate() {
-            if ofe.char_idx == 0 && !orphan_emitted[i] {
-                splitter.cut_before_with_storage(splitter.ir_pos(expected_utf16_pos), storage)?;
-                emit_orphan_field_end_with_storage(&mut splitter.content, ofe, storage)?;
-                expected_utf16_pos = expected_utf16_pos.saturating_add(8);
-                orphan_emitted[i] = true;
-            }
-        }
+        emit_orphan_ends_of_empty_paragraph(
+            &mut splitter,
+            para,
+            &mut orphan_emitted,
+            &mut expected_utf16_pos,
+            storage,
+        )?;
     }
 
     for (idx, c) in para.text.chars().enumerate() {
@@ -2747,7 +2785,9 @@ where
             // 그 fieldBegin 이 정말 이 갭(이 글자 앞)에 놓인 것일 때만이다. 뒤 글자 앞의
             // fieldBegin 이 앞 갭의 고아 end 를 앞지르면 두 문단에 걸친 필드의 짝이 뒤바뀐다
             // (블록 책갈피를 그 안에서 나눈 문단: `라마<end>바<begin>사`).
-            let field_begin_owns_gap = matches!(slots[slot_idx], Control::Field(_))
+            // 그 필드가 이 자리에서 바로 닫힐 때(빈 누름틀)만이다. 글이 이어지는 필드를 앞세우면
+            // `<end A><begin B>글<end B>` 가 `<begin B><end A>글<end B>` 로 엇갈려 저장된다.
+            let field_begin_owns_gap = field_closes_at(slot_ctrl_indices[slot_idx], idx)
                 && control_positions.get(slot_ctrl_indices[slot_idx]) == Some(&idx);
             if let Some(oi) = para
                 .orphan_field_ends
