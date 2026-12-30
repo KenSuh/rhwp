@@ -2807,6 +2807,7 @@ impl DocumentCore {
             0
         };
         let columns_before = table.column_bounds();
+        let widths_before = table.get_column_widths();
         let mut applied_width_delta: i64 = 0;
         let mut applied_height_delta: i64 = 0;
         for update in updates {
@@ -2842,7 +2843,8 @@ impl DocumentCore {
         } else {
             table.sync_ctrl_height_from_rows(drawn_rows, height_surplus);
         }
-        if applied_width_delta == 0 {
+        // 열 폭이 그대로면 칸 하나만 바뀐 것이므로 저장된 표 폭을 지킨다.
+        if applied_width_delta == 0 || table.get_column_widths() == widths_before {
             table.common.width = original_width;
             if table.raw_ctrl_data.len() >= common_obj_offsets::WIDTH.end {
                 table.raw_ctrl_data[common_obj_offsets::WIDTH]
