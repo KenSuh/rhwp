@@ -3896,12 +3896,17 @@ impl Paragraph {
             }
         };
 
+        // 지우기와 넣기도 표지를 옮기므로, 편집 전 자리에서 한 번만 옮기도록 떠 둔다.
+        let orphan_ends = self.orphan_field_ends.clone();
+        let title_marks = self.title_marks.clone();
         if deleted > 0 {
             self.delete_text_at(at, deleted);
         }
         if inserted > 0 {
             self.insert_text_at_caret(at, text, after_inline_control);
         }
+        self.orphan_field_ends = orphan_ends;
+        self.title_marks = title_marks;
         self.field_ranges = (ranges.iter().enumerate())
             .map(|(ri, r)| FieldRange {
                 start_char_idx: place(r.start_char_idx, Slot::Control(r.control_idx)),
