@@ -1014,6 +1014,45 @@ impl Field {
         format!("Clickhere:set:{}:{}", set_len, inner)
     }
 
+    /// 누름틀의 안내문·메모를 바꾸고, 저장에 쓰이는 사본(파라미터·본문 안내문)도 맞춘다.
+    ///
+    /// `command` 만 바꾸면 HWPX 저장이 원문 파라미터를 그대로 써서 옛 안내문으로 돌아간다.
+    pub(crate) fn set_click_here_texts(&mut self, guide: &str, memo: &str) {
+        self.command = Self::build_clickhere_command(guide, memo);
+        self.raw_parameters_xml = None;
+        let mut has_command = false;
+        for item in &mut self.parameters.items {
+            let Parameter::String {
+                name: Some(name),
+                value,
+                preserve_space,
+            } = item
+            else {
+                continue;
+            };
+            match name.as_str() {
+                "Command" => {
+                    value.clone_from(&self.command);
+                    *preserve_space = true;
+                    has_command = true;
+                }
+                "Direction" => *value = guide.to_string(),
+                "HelpState" => *value = memo.to_string(),
+                _ => {}
+            }
+        }
+        if !self.parameters.is_empty() && !has_command {
+            self.parameters.items.push(Parameter::String {
+                name: Some("Command".to_string()),
+                value: self.command.clone(),
+                preserve_space: true,
+            });
+        }
+        if let Some(residue) = &mut self.guide_residue {
+            residue.text = guide.to_string();
+        }
+    }
+
     /// FieldType을 문자열로 변환한다.
     pub fn field_type_str(&self) -> &'static str {
         match self.field_type {

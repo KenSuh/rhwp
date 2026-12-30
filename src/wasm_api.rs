@@ -8347,7 +8347,7 @@ impl HwpDocument {
         use crate::document_core::queries::field_query::{
             find_click_here_mut, write_ctrl_data_name,
         };
-        use crate::model::control::{Control, Field};
+        use crate::model::control::Control;
 
         for section in &mut self.document.sections {
             let Some((para, control_idx)) = section
@@ -8363,7 +8363,7 @@ impl HwpDocument {
                 if guide != field.guide_text().unwrap_or("")
                     || memo != field.memo_text().unwrap_or("")
                 {
-                    field.command = Field::build_clickhere_command(guide, memo);
+                    field.set_click_here_texts(guide, memo);
                 }
                 field.properties = (field.properties & !1) | u32::from(editable);
                 field.ctrl_data_name = (!name.is_empty()).then(|| name.to_string());
