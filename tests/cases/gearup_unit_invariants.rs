@@ -250,3 +250,69 @@ fn undo_snapshots_do_not_copy_image_bytes() {
         );
     }
 }
+
+/// 쪽 끝에 걸린 새 표는 다시 연 문서와 같은 쪽 수를 가진다.
+///
+/// 문서 작성기는 표를 만든 직후의 쪽 수와 저장본을 다시 연 쪽 수가 같아야 저장을 받아들인다.
+/// 표를 다음 쪽으로 넘기면서 앞쪽에서 쓴 높이를 들고 가면 둘째 행이 빈자리가 넉넉한데도 셋째 쪽으로
+/// 밀린다. 첫 문단의 아래 간격을 조금씩 키워 쪽 끝에 남는 높이를 한 줄 폭 안에서 훑는다.
+#[test]
+fn new_table_at_a_page_end_paginates_like_the_reopened_document() {
+    let mut split_differs = Vec::new();
+    for line_count in 38..=42 {
+        for spacing in (0..3200).step_by(400) {
+            let mut core = DocumentCore::new_empty();
+            core.create_blank_document_native().expect("빈 문서");
+            for line in 0..line_count {
+                core.insert_text_native(0, line, 0, "앞줄")
+                    .expect("앞줄 입력");
+                // 표 바로 앞 제목만 12pt 다. 새 칸은 그 글자 크기로 만들어지고, 아래에서 9pt 로 줄면
+                // 표의 선언 높이가 실제 행 높이보다 크게 남는다.
+                if line + 1 == line_count {
+                    core.apply_char_format_native(0, line, 0, 2, r#"{"fontSize":1200}"#)
+                        .expect("제목 글자 크기");
+                }
+                core.split_paragraph_native(0, line, 2, None)
+                    .expect("앞줄 나누기");
+            }
+            core.apply_para_format_native(0, 0, &format!(r#"{{"spacingAfter":{spacing}}}"#))
+                .expect("첫 문단 아래 간격");
+            core.create_table_ex_native(0, line_count, 0, 2, 1, false, Some(&[40_000]), None)
+                .expect("표 만들기");
+            let table_para = core.document().sections[0]
+                .paragraphs
+                .iter()
+                .position(|para| matches!(para.controls.first(), Some(Control::Table(_))))
+                .expect("표 문단");
+            core.set_table_properties_native(0, table_para, 0, r#"{"pageBreak":2}"#)
+                .expect("행 단위 쪽 나눔");
+            for cell in 0..2 {
+                core.insert_text_in_cell_native(0, table_para, 0, cell, 0, 0, "칸")
+                    .expect("칸 입력");
+                core.apply_char_format_in_cell_native(
+                    0,
+                    table_para,
+                    0,
+                    cell,
+                    0,
+                    0,
+                    1,
+                    r#"{"fontSize":900}"#,
+                )
+                .expect("칸 글자 크기");
+            }
+            let before = core.page_count();
+            let saved = core.export_hwp_native().expect("HWP 저장");
+            let after = DocumentCore::from_bytes(&saved)
+                .expect("다시 열기")
+                .page_count();
+            if before != after {
+                split_differs.push((line_count, spacing, before, after));
+            }
+        }
+    }
+    assert!(
+        split_differs.is_empty(),
+        "(앞줄 수, 아래 간격, 저장 전 쪽 수, 다시 연 쪽 수) {split_differs:?}"
+    );
+}

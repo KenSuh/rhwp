@@ -1883,6 +1883,8 @@ impl TypesetEngine {
                     );
                 }
                 st.advance_column_or_new_page();
+                // 앞쪽에서 잡은 문단 시작 높이를 새 쪽까지 들고 가지 않는다.
+                placement_para_start_height = st.current_height;
                 reserve_declared_table_total = true;
             }
         }
