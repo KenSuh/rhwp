@@ -1,8 +1,8 @@
 //! 구역 문단 처리의 finish_paragraph_anchor_state 단계. 조건·예약·발행 순서를 유지한다.
 use crate::renderer::typeset::{
-    compute_body_wide_top_reserve_for_para, ComposedParagraph, Control, DeferredTableFlushPoint,
-    Issue2424TypesetProfile, MeasuredTable, PageDef, PageItem, Paragraph, ResolvedStyleSet,
-    TypesetEngine, TypesetState,
+    compute_body_wide_top_reserve_for_para, is_synthetic_line_seg, ComposedParagraph, Control,
+    DeferredTableFlushPoint, Issue2424TypesetProfile, MeasuredTable, PageDef, PageItem, Paragraph,
+    ResolvedStyleSet, TypesetEngine, TypesetState,
 };
 // 저장된 TAC 줄의 끝뿐 아니라 다음 원본 줄의 앞 간격도 같은 축에서
 // 실제 수용 끝을 인증해야 한다. 단순 advance_end는 축 보존의 근거가 아니다.
@@ -434,6 +434,21 @@ impl TypesetEngine {
                         let band_full_width = anchor_sw > 0 && (anchor_sw - col_w_hu).abs() < 3000;
                         if !band_full_width {
                             st.arm_control_wrap(anchor_cs, anchor_sw, para_idx, false);
+                        } else if paragraphs
+                            .get(para_idx + 1)
+                            .is_some_and(|next| next.line_segs.iter().all(is_synthetic_line_seg))
+                        {
+                            // 옆 공간이 없어 띠를 매칭할 후속 문단도 없다. 저장 줄이 자기 위치를
+                            // 증언하지 않는 뒤 문단은 배치처럼 표 아래에서 시작해야 하므로, 열린
+                            // 배제 밴드를 여기서 닫아 표 높이를 쪽 예산에 넣는다.
+                            // 배치는 표 뒤 흐름을 host 줄간격만큼 더 내린다. 같은 끝에서 이어 간다.
+                            st.close_square_band();
+                            let host_tail =
+                                para.line_segs.first().map_or(0, |line| line.line_spacing);
+                            st.advance_flow_by(crate::renderer::hwpunit_to_px(
+                                host_tail.max(0),
+                                self.dpi,
+                            ));
                         }
                     }
                 }
