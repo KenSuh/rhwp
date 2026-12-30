@@ -94,6 +94,21 @@ fn process_para(para: &mut Paragraph) {
             }
         }
 
+        // 다른 문단에서 열린 필드의 끝과 제목 차례 표시도 같은 글자 뒤에 남긴다.
+        let shift = |at: &mut usize| {
+            if *at >= end {
+                *at -= removed_len;
+            } else if *at > start {
+                *at = start;
+            }
+        };
+        for field_end in &mut para.orphan_field_ends {
+            shift(&mut field_end.char_idx);
+        }
+        for mark in &mut para.title_marks {
+            shift(&mut mark.char_idx);
+        }
+
         // [Task #1893] char_offsets/char_shapes/char_count 직접 수술 — 원본 utf16
         // 좌표 기준. 역순 처리라 오른쪽 removal 의 시프트가 왼쪽 utf16 좌표에 영향
         // 없고, 삭제 폭(u_end−u_start)은 원본 스냅샷 불변량이다. 컨트롤/필드 마커의
