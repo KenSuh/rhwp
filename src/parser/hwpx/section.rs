@@ -2521,7 +2521,7 @@ fn parse_table(
             b"cellSpacing" => table.cell_spacing = parse_i16(&attr),
             b"borderFillIDRef" => table.border_fill_id = parse_u16(&attr),
             b"noAdjust" => {
-                if attr_str(&attr) == "1" {
+                if parse_bool_attr(&attr) {
                     table_record_flags |= 0x08;
                 }
             }
