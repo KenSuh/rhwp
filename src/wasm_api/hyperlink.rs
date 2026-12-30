@@ -70,9 +70,11 @@ impl HwpDocument {
     pub fn get_hyperlink_context(&self, target_json: &str) -> Result<String, JsValue> {
         let target: HyperlinkTarget = parse(target_json)?;
         let paragraph = self.core.hyperlink_paragraph(&target)?;
+        let (ends_at, starts_at) = paragraph.field_edges_lost_by_reinsertion();
         Ok(serde_json::json!({
             "text": paragraph.text,
             "links": self.core.hyperlinks_native(&target)?,
+            "fieldEdges": { "endsAt": ends_at, "startsAt": starts_at },
         })
         .to_string())
     }

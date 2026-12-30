@@ -2680,6 +2680,35 @@ impl Paragraph {
         orphan.is_some()
     }
 
+    /// 지운 글을 같은 자리에 다시 넣으면 필드 안팎이 바뀌는 자리 `(지운 글의 끝, 지운 글의 시작)`.
+    ///
+    /// 삽입은 경계 글을 필드 종류에 따라 한쪽에만 둔다. 반대쪽에 있던 글은 다시 넣는 것으로
+    /// 되돌릴 수 없으므로, 되돌리기는 이 자리에 닿는 삭제를 문단째 복원해야 한다.
+    pub(crate) fn field_edges_lost_by_reinsertion(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut ends_at, mut starts_at) = (Vec::new(), Vec::new());
+        for range in &self.field_ranges {
+            let (start, end) = (range.start_char_idx, range.end_char_idx);
+            if keeps_boundary_text_outside(self.controls.get(range.control_idx)) {
+                ends_at.push(end);
+                starts_at.push(start);
+            } else {
+                ends_at.push(start);
+                starts_at.push(end);
+            }
+        }
+        ends_at.extend(self.orphan_field_ends.iter().map(|end| end.char_idx));
+        let positions = self.control_text_positions();
+        ends_at.extend(self.controls.iter().zip(positions).enumerate().filter_map(
+            |(index, (control, at))| {
+                (matches!(control, Control::Field(_))
+                    && self.spanning_field_id(index).is_none()
+                    && !self.field_ranges.iter().any(|r| r.control_idx == index))
+                .then_some(at)
+            },
+        ));
+        (ends_at, starts_at)
+    }
+
     /// 캡처한 메타데이터를 되돌린다 — 병합 undo 의 `split_at` 직후에 호출한다.
     pub fn apply_meta(&mut self, meta: ParaMeta) {
         self.para_shape_id = meta.para_shape_id;

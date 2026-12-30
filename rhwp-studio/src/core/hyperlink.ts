@@ -14,7 +14,12 @@ export interface HyperlinkInfo {
   /** 문서 내부 책갈피 링크의 대상 이름. 이때 uri는 `?<이름>` 원문이다. */
   bookmark?: string;
 }
-export interface HyperlinkContext { text: string; links: HyperlinkInfo[] }
+export interface HyperlinkContext {
+  text: string;
+  links: HyperlinkInfo[];
+  /** 지운 글의 끝(endsAt)·시작(startsAt)이 여기 닿으면 다시 넣기로는 필드 안팎이 되살아나지 않는다. */
+  fieldEdges?: { endsAt: number[]; startsAt: number[] };
+}
 
 /** 캡션의 특수 셀 번호를 본문/글상자로 재해석하지 않는다. */
 export function hyperlinkTarget(pos: DocumentPosition): HyperlinkTarget {
