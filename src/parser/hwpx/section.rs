@@ -5817,6 +5817,12 @@ fn parse_field_begin_attrs(e: &quick_xml::events::BytesStart) -> Field {
                     fieldid_attr = Some(v);
                 }
             }
+            b"zorder" => {
+                f.begin_attrs.get_or_insert_default().zorder = attr_str(&attr).parse().ok();
+            }
+            b"metaTag" => {
+                f.begin_attrs.get_or_insert_default().meta_tag = Some(attr_str(&attr));
+            }
             b"editable" => {
                 // properties bit 0 = editable in form
                 if attr_str(&attr) == "1" {
@@ -6354,7 +6360,7 @@ fn parse_ctrl_field_begin(
                         if attr.key.as_ref().as_bytes() == b"textDirection" {
                             let dir = attr_str(&attr);
                             if dir != "HORIZONTAL" {
-                                f.memo_text_direction = Some(dir);
+                                f.memo_text_direction = Some(dir.into());
                             }
                         }
                     }

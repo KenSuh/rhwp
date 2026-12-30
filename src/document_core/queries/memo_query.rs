@@ -1968,6 +1968,7 @@ fn new_memo_field(
         field_id,
         ctrl_id: tags::FIELD_UNKNOWN,
         instance_id: None,
+        begin_attrs: None,
         raw_type: None,
         ctrl_data_name: None,
         memo_index: number,

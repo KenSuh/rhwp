@@ -41,25 +41,26 @@ pub fn field_begin_open_tag(field: &Field) -> String {
     let name = xml_escape_attr(field.ctrl_data_name.as_deref().unwrap_or(""));
     // [#task-m100] 원본 `fieldid` 속성 보존 — id 와 별개 값일 수 있어(#1512) 생략하면
     // 왕복 시 영구 손실된다. 없으면(None) 속성 자체를 생략(#1391 자기닫힘 태그 호환).
-    match field.instance_id {
-        Some(fieldid) => format!(
-            r#"<hp:fieldBegin id="{}" type="{}" name="{}" editable="{}" dirty="{}" fieldid="{}""#,
-            id_str,
-            ft,
-            name,
-            bool01(field.is_editable_in_form()),
-            bool01(field.is_dirty()),
-            fieldid,
-        ),
-        None => format!(
-            r#"<hp:fieldBegin id="{}" type="{}" name="{}" editable="{}" dirty="{}""#,
-            id_str,
-            ft,
-            name,
-            bool01(field.is_editable_in_form()),
-            bool01(field.is_dirty()),
-        ),
+    let mut tag = format!(
+        r#"<hp:fieldBegin id="{}" type="{}" name="{}" editable="{}" dirty="{}""#,
+        id_str,
+        ft,
+        name,
+        bool01(field.is_editable_in_form()),
+        bool01(field.is_dirty()),
+    );
+    // 한컴 원본의 속성 순서(dirty → zorder → fieldid → metaTag)를 따른다.
+    let begin_attrs = field.begin_attrs.as_deref();
+    if let Some(zorder) = begin_attrs.and_then(|attrs| attrs.zorder) {
+        tag.push_str(&format!(r#" zorder="{zorder}""#));
     }
+    if let Some(fieldid) = field.instance_id {
+        tag.push_str(&format!(r#" fieldid="{fieldid}""#));
+    }
+    if let Some(meta_tag) = begin_attrs.and_then(|attrs| attrs.meta_tag.as_deref()) {
+        tag.push_str(&format!(r#" metaTag="{}""#, xml_escape_attr(meta_tag)));
+    }
+    tag
 }
 
 fn xml_escape_attr(s: &str) -> String {
@@ -78,34 +79,30 @@ fn xml_escape_attr(s: &str) -> String {
 pub fn write_field_begin<W: Write>(w: &mut Writer<W>, field: &Field) -> Result<(), SerializeError> {
     let id_str = field.field_id.to_string();
     let ft = field_type_attr(field);
+    let begin_attrs = field.begin_attrs.as_deref();
+    let zorder_str = begin_attrs
+        .and_then(|attrs| attrs.zorder)
+        .map(|v| v.to_string());
     let fieldid_str = field.instance_id.map(|v| v.to_string());
     let editable_str = bool01(field.is_editable_in_form());
     let dirty_str = bool01(field.is_dirty());
-    match &fieldid_str {
-        Some(fieldid_str) => empty_tag(
-            w,
-            "hp:fieldBegin",
-            &[
-                ("id", &id_str),
-                ("type", ft),
-                ("name", field.ctrl_data_name.as_deref().unwrap_or("")),
-                ("editable", editable_str),
-                ("dirty", dirty_str),
-                ("fieldid", fieldid_str),
-            ],
-        ),
-        None => empty_tag(
-            w,
-            "hp:fieldBegin",
-            &[
-                ("id", &id_str),
-                ("type", ft),
-                ("name", field.ctrl_data_name.as_deref().unwrap_or("")),
-                ("editable", editable_str),
-                ("dirty", dirty_str),
-            ],
-        ),
+    let mut attrs = vec![
+        ("id", id_str.as_str()),
+        ("type", ft),
+        ("name", field.ctrl_data_name.as_deref().unwrap_or("")),
+        ("editable", editable_str),
+        ("dirty", dirty_str),
+    ];
+    if let Some(zorder) = zorder_str.as_deref() {
+        attrs.push(("zorder", zorder));
     }
+    if let Some(fieldid) = fieldid_str.as_deref() {
+        attrs.push(("fieldid", fieldid));
+    }
+    if let Some(meta_tag) = begin_attrs.and_then(|attrs| attrs.meta_tag.as_deref()) {
+        attrs.push(("metaTag", meta_tag));
+    }
+    empty_tag(w, "hp:fieldBegin", &attrs)
 }
 
 /// `<hp:fieldEnd>` — 필드 끝 마커.

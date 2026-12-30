@@ -7663,7 +7663,7 @@ mod tests {
         let mut f = Field::default();
         f.field_type = FieldType::Memo;
         f.field_id = 9;
-        f.memo_text_direction = Some("VERTICAL".to_string());
+        f.memo_text_direction = Some("VERTICAL".into());
         let mut memo_para = Paragraph::default();
         memo_para.text = "메모".to_string();
         f.memo_paragraphs.push(memo_para);

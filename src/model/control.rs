@@ -750,6 +750,15 @@ fn unescape_parameter_xml(s: &str) -> String {
 #[cfg(test)]
 mod parameter_list_codec_tests;
 
+/// 의미를 쓰지 않고 원본 값만 되돌려 쓰는 HWPX `<hp:fieldBegin>` 속성. 없던 속성은 `None` 이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct FieldBeginAttrs {
+    /// `zorder`. 한컴은 모든 필드에 쓴다(실측 `-1`).
+    pub zorder: Option<i32>,
+    /// `metaTag`. 빈 문자열도 원본 값이다.
+    pub meta_tag: Option<String>,
+}
+
 /// 필드 컨트롤
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Field {
@@ -776,6 +785,10 @@ pub struct Field {
     /// `id`(=field_id, 문서 내 고유)와 별개 값이며 실물 파일에서 서로 다를 수 있다(#1512).
     /// `None` 이면 fieldid 속성 자체가 없었거나 파서가 값을 못 읽은 경우 — 방출 생략.
     pub instance_id: Option<u32>,
+    /// 편집에 쓰지 않는 HWPX `<hp:fieldBegin>` 속성. 저장할 때 되돌려 쓴다.
+    /// `Control` 크기를 늘리지 않도록 상자에 담는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub begin_attrs: Option<Box<FieldBeginAttrs>>,
     /// CTRL_DATA에서 읽은 필드 이름 (누름틀 고치기에서 설정)
     pub ctrl_data_name: Option<String>,
     /// 메모 인덱스 (hwplib: memoIndex)
@@ -785,7 +798,7 @@ pub struct Field {
     /// 메모 본문 subList 의 `textDirection` 속성 (예: "VERTICAL"). 세로쓰기 메모가
     /// 왕복 시 가로쓰기로 뒤집히지 않도록 원본 값을 보존한다.
     /// `None` 이면 기본값 "HORIZONTAL" 방출.
-    pub memo_text_direction: Option<String>,
+    pub memo_text_direction: Option<Box<str>>,
     /// HWPX `<hp:parameters>` 요소 원문 verbatim (#1391).
     ///
     /// HWPX→HWPX 왕복 전용 바이트 정확 캐시다 — 이미 코퍼스 전수(3,418건)로 검증된
