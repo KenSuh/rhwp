@@ -354,6 +354,27 @@ pub(super) fn append_table_rows(
     table.update_ctrl_dimensions();
 }
 
+/// 표 캡션 글 폭. 캡션이 없으면 None이다.
+fn table_caption_text_width(table: &crate::model::table::Table) -> Option<u32> {
+    table
+        .caption
+        .as_ref()
+        .map(|caption| caption.text_width(table.common.width, &table.common.margin))
+}
+
+/// 표 폭이 바뀌면 그림·도형 캡션처럼 표 캡션 글도 새 폭으로 다시 줄 나눈다.
+fn reflow_table_caption(
+    table: &mut crate::model::table::Table,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    dpi: f64,
+    is_hwp3_variant: bool,
+) {
+    let width = table_caption_text_width(table);
+    if let (Some(width), Some(caption)) = (width, table.caption.as_mut()) {
+        super::text_editing::reflow_caption_to_width(caption, width, styles, dpi, is_hwp3_variant);
+    }
+}
+
 impl DocumentCore {
     pub(crate) fn get_table_mut(
         &mut self,
@@ -2964,9 +2985,16 @@ impl DocumentCore {
         }
 
         let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
+        let caption_width_before = table_caption_text_width(table);
         // 최상위 표의 측정값을 같은 셀 번호의 중첩 표에 적용하지 않는다.
         let (reflow_cells, inline_height_changed) =
             Self::apply_cell_resize_updates(table, &updates, &[]);
+        if table_caption_text_width(table) != caption_width_before {
+            let (styles, dpi) = (self.resolve_render_styles(), self.dpi);
+            let hwp3_layout = self.document.layout_profile().hwp3_layout();
+            let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
+            reflow_table_caption(table, &styles, dpi, hwp3_layout);
+        }
         if inline_height_changed {
             self.invalidate_resized_table_host(
                 section_idx,
@@ -3035,7 +3063,9 @@ impl DocumentCore {
         };
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
         let prior_height = table.common.height;
+        let caption_width_before = table_caption_text_width(table);
         let (reflow_cells, _) = Self::apply_cell_resize_updates(table, &updates, &drawn_rows);
+        let caption_width_changed = table_caption_text_width(table) != caption_width_before;
         if let Some(height) = unchanged_single_row_height {
             // A fixed single row can already have the requested height while
             // the declared table extent still carries an older, taller size.
@@ -3045,6 +3075,13 @@ impl DocumentCore {
         }
         if table.common.treat_as_char && prior_height != table.common.height {
             self.invalidate_resized_table_host(section_idx, parent_para_idx, &[])?;
+        }
+
+        if caption_width_changed {
+            let (styles, dpi) = (self.resolve_render_styles(), self.dpi);
+            let hwp3_layout = self.document.layout_profile().hwp3_layout();
+            let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+            reflow_table_caption(table, &styles, dpi, hwp3_layout);
         }
 
         // 너비가 변경된 셀의 모든 문단에 대해 line_segs 재계산 (텍스트 리플로우)
