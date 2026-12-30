@@ -815,6 +815,13 @@ impl Table {
         i64::from(self.cell_spacing).saturating_mul(span.saturating_sub(1) as i64)
     }
 
+    /// 표 선언 폭에서 열 폭 합을 뺀 셀 간격 몫. 바깥 두 간격과 열 사이 간격을 합한 값이다.
+    fn declared_width_spacing_hu(&self) -> HwpUnit {
+        let spacing = i64::from(self.outer_cell_spacing_hu())
+            + self.inner_cell_spacing_hu(usize::from(self.col_count));
+        HwpUnit::try_from(spacing).unwrap_or(0)
+    }
+
     #[cfg(test)]
     pub(crate) fn reset_paragraph_frame_owner_widths_calls_for_test() {
         PARAGRAPH_FRAME_OWNER_WIDTHS_CALLS.with(|calls| calls.set(0));
@@ -1558,7 +1565,7 @@ impl Table {
         let total_width = self
             .base_grid_column_widths()
             .into_iter()
-            .fold(0, HwpUnit::saturating_add);
+            .fold(self.declared_width_spacing_hu(), HwpUnit::saturating_add);
         let total_height = self.get_row_heights().iter().sum();
         self.sync_ctrl_dimensions(total_width, total_height);
     }
@@ -1831,7 +1838,9 @@ impl Table {
         // 요청한 열 폭을 크기 갱신과 직렬화의 같은 소유 값으로 사용한다.
         let total_width = widths
             .iter()
-            .try_fold(0u32, |sum, width| sum.checked_add(*width))
+            .try_fold(self.declared_width_spacing_hu(), |sum, width| {
+                sum.checked_add(*width)
+            })
             .ok_or_else(|| "표 전체 열 폭이 HWPUNIT 범위를 넘습니다".to_string())?;
         for cell in &mut self.cells {
             let c = cell.col as usize;
@@ -2937,7 +2946,8 @@ impl Table {
         if let Some(plan) = &col_plan {
             // [#10462] 표 폭 = 격자 오른쪽 끝(나누기 전과 같다). `update_ctrl_dimensions` 의 열 합은
             // span 1 칸이 없는 열을 기본 폭으로 세어 줄마다 경계가 다른 표에서 틀린다.
-            self.sync_ctrl_dimensions(plan.width, self.common.height);
+            let width = plan.width.saturating_add(self.declared_width_spacing_hu());
+            self.sync_ctrl_dimensions(width, self.common.height);
             // 기존 셀 영역의 물리적 경계도 같은 새 격자로 옮겨 서식을 보존한다.
             for zone in &mut self.zones {
                 let start = usize::from(zone.start_col);
