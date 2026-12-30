@@ -282,6 +282,52 @@ fn caret_text_offset(para: &Paragraph, logical: usize) -> Result<(usize, bool), 
     Ok(logical_to_text_offset(para, logical))
 }
 
+/// 이 문단에서 열려 다른 문단에서 닫히는 필드의 컨트롤 번호와 필드 번호. 메모는 따로 다룬다.
+fn open_field_begins(para: &Paragraph) -> Vec<(usize, u32)> {
+    (para.controls.iter().enumerate())
+        .filter_map(|(index, control)| match control {
+            Control::Field(field)
+                if !crate::document_core::queries::memo_query::is_memo_field(field)
+                    && !para.field_ranges.iter().any(|r| r.control_idx == index) =>
+            {
+                Some((index, field.field_id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 여러 문단에 걸친 필드의 끝이 선택 밖이면 시작 표지를 걷는다. 글은 남긴다.
+fn drop_unclosed_field_begins(paragraphs: &mut [Paragraph]) {
+    let ends: std::collections::HashSet<u32> = (paragraphs.iter())
+        .flat_map(|para| para.orphan_field_ends.iter().map(|end| end.begin_id_ref))
+        .collect();
+    for para in paragraphs {
+        for (index, id) in open_field_begins(para).into_iter().rev() {
+            if !ends.contains(&id) {
+                para.remove_unclosed_field_begin(index);
+            }
+        }
+    }
+}
+
+/// 시작이 조각에 없는 끝 표지를 걷는다. 그대로 붙이면 원본 필드의 시작 하나를 끝 둘이 가리킨다.
+///
+/// 클립보드에는 남겨 둔다. 서식만 옮길 수 있는 순수한 글인지 물을 때 표지가 있었음을 알아야 한다.
+fn drop_unopened_field_ends(paragraphs: &mut [Paragraph]) {
+    let begins: std::collections::HashSet<u32> = (paragraphs.iter())
+        .flat_map(|para| open_field_begins(para).into_iter().map(|(_, id)| id))
+        .collect();
+    for para in paragraphs {
+        for index in (0..para.orphan_field_ends.len()).rev() {
+            let end = &para.orphan_field_ends[index];
+            if end.memo_index == 0 && !begins.contains(&end.begin_id_ref) {
+                para.remove_orphan_field_end(index);
+            }
+        }
+    }
+}
+
 pub(super) fn clip_paragraph_text_range_for_clipboard(
     source: &Paragraph,
     start_char_offset: usize,
@@ -336,17 +382,21 @@ fn clip_paragraph_caret_range_for_clipboard(
         }
     }
 
+    let mut keeps_open_field = false;
     for (idx, ctrl) in old_controls.iter().enumerate() {
-        if matches!(
-            ctrl,
-            Control::SectionDef(_) | Control::ColumnDef(_) | Control::Field(_)
-        ) {
+        // 다음 문단에서 닫히는 필드는 시작 자리로 가린다. 끝이 선택 밖이면 뒤에서 걷는다.
+        let open_field = matches!(ctrl, Control::Field(_))
+            && !old_ranges.iter().any(|range| range.control_idx == idx);
+        if matches!(ctrl, Control::SectionDef(_) | Control::ColumnDef(_))
+            || (matches!(ctrl, Control::Field(_)) && !open_field)
+        {
             continue;
         }
         let pos = control_positions.get(idx).copied().unwrap_or(text_len);
         let after_start = pos > start || (pos == start && !start_after_control);
         if after_start && pos <= end {
             keep_control[idx] = true;
+            keeps_open_field |= open_field;
         }
     }
 
@@ -385,7 +435,7 @@ fn clip_paragraph_caret_range_for_clipboard(
     suffix.control_mask = recompute_clipboard_control_mask(&suffix);
     // 남긴 컨트롤과 누름틀 표지를 원래 글자 자리 앞 갭에 둔다 — 나눈 문단의 갭에는 버린
     // 컨트롤과 앞 문단에 남은 슬롯이 섞여 있다.
-    if !suffix.field_ranges.is_empty() {
+    if !suffix.field_ranges.is_empty() || keeps_open_field {
         suffix.rebuild_char_offsets(&kept_positions);
     }
     suffix
@@ -638,6 +688,7 @@ impl DocumentCore {
         for para in &mut clip_paragraphs {
             strip_structural_controls_for_text_clipboard(para);
         }
+        drop_unclosed_field_begins(&mut clip_paragraphs);
 
         // 플레인 텍스트 추출
         let plain_text: String = clip_paragraphs
@@ -724,28 +775,7 @@ impl DocumentCore {
             ));
         }
 
-        for para in &mut clip_paragraphs {
-            strip_structural_controls_for_text_clipboard(para);
-        }
-
-        let plain_text: String = clip_paragraphs
-            .iter()
-            .map(|p| p.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let escaped = super::super::helpers::json_escape(&plain_text);
-
-        self.clipboard = Some(ClipboardData {
-            paragraphs: clip_paragraphs,
-            plain_text: plain_text.clone(),
-            copied_table_text_reflowed: false,
-        });
-
-        Ok(super::super::helpers::json_ok_with(&format!(
-            "\"text\":\"{}\"",
-            escaped
-        )))
+        Ok(self.store_clipboard(clip_paragraphs))
     }
 
     /// 전체 cellPath가 가리키는 중첩 셀의 선택 영역을 내부 클립보드에 복사한다(#4272).
@@ -786,25 +816,7 @@ impl DocumentCore {
             clip_paragraphs.push(clip_paragraph_text_range_for_clipboard(para, start, end));
         }
 
-        for para in &mut clip_paragraphs {
-            strip_structural_controls_for_text_clipboard(para);
-        }
-        let plain_text = clip_paragraphs
-            .iter()
-            .map(|para| para.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let escaped = super::super::helpers::json_escape(&plain_text);
-        self.clipboard = Some(ClipboardData {
-            paragraphs: clip_paragraphs,
-            plain_text,
-            copied_table_text_reflowed: false,
-        });
-
-        Ok(super::super::helpers::json_ok_with(&format!(
-            "\"text\":\"{}\"",
-            escaped
-        )))
+        Ok(self.store_clipboard(clip_paragraphs))
     }
 
     /// cellPath가 가리키는 셀의 논리 캐럿(글자와 글자처럼 취급한 개체가 한 칸씩) 범위를 내부
@@ -1123,6 +1135,7 @@ impl DocumentCore {
             )));
         }
 
+        drop_unopened_field_ends(&mut clip_paras);
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         // Reidentify prunes memo fragments; report what actually remains.
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
@@ -1333,6 +1346,7 @@ impl DocumentCore {
             Some(c) if !c.paragraphs.is_empty() => c.paragraphs.clone(),
             _ => return Ok("{\"ok\":false,\"error\":\"clipboard empty\"}".to_string()),
         };
+        drop_unopened_field_ends(&mut clip_paras);
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
 
@@ -1442,6 +1456,7 @@ impl DocumentCore {
         if path.is_empty() {
             return Err(HwpError::RenderError("경로가 비어있습니다".to_string()));
         }
+        drop_unopened_field_ends(&mut clip_paras);
         super::clone_identity::reidentify_clipboard(&self.document, &mut clip_paras)?;
         let contains_field = clipboard_paragraphs_contain_field(&clip_paras);
 
