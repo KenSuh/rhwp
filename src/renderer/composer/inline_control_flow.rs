@@ -1,8 +1,9 @@
 //! 실제 텍스트 경계에 속한 인라인 개체의 흐름 메트릭 목록.
 
 use super::{
-    flow_inline_baseline_hwp, inline_control_size_hwp, inline_control_spacing_height_hwp, Control,
-    FlowInlineControl, LineBreakResult, Paragraph, ResolvedStyleSet,
+    flow_inline_baseline_hwp, inline_control_size_hwp, inline_control_spacing_height_hwp,
+    unoccupied_form_slot_hwp, Control, FlowInlineControl, LineBreakResult, Paragraph,
+    ResolvedStyleSet,
 };
 use crate::renderer::{hwpunit_to_px, px_to_hwpunit};
 
@@ -167,7 +168,8 @@ pub(super) fn measured_flow_controls<S: crate::storage::Storage>(
                             },
                         );
                     }
-                    let (width_hwp, height_hwp) = inline_control_size_hwp(control)?;
+                    let (width_hwp, height_hwp) = inline_control_size_hwp(control)
+                        .or_else(|| unoccupied_form_slot_hwp(control))?;
                     let baseline_distance_hwp = flow_inline_baseline_hwp(control, height_hwp);
                     // 마지막 scalar 뒤 개체도 마지막 물리 줄의 높이·기준선을 소유한다.
                     // 빈 텍스트의 퇴화 수식 배정은 기존 전용 경로에 남긴다.

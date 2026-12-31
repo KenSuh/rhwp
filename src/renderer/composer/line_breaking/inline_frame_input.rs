@@ -53,9 +53,8 @@ pub(crate) fn project_with_storage<S: crate::storage::Storage>(
                 // 기준 문자를 지우면 한/글이 남기는 다음 줄까지 사라진다.
                 Control::Header(_) | Control::Footer(_) => (0, 0),
                 _ => {
-                    let Some(size) = inline_control_occupied_size_hwp_with_storage(
-                        control, styles, dpi, storage,
-                    )?
+                    let Some(size) =
+                        inline_control_slot_size_hwp_with_storage(control, styles, dpi, storage)?
                     else {
                         continue;
                     };

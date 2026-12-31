@@ -887,7 +887,7 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
 }
 
 /// 글자처럼 취급하는 양식 개체가 있는 문단인가.
-fn has_inline_form(para: &Paragraph) -> bool {
+pub(crate) fn has_inline_form(para: &Paragraph) -> bool {
     para.controls
         .iter()
         .any(|control| matches!(control, Control::Form(form) if form.common.treat_as_char))

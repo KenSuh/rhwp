@@ -4871,6 +4871,225 @@ fn c16_wrapped_form_rows_take_only_their_own_forms() {
     }
 }
 
+/// "가" / 가운데 문단 / "나". 가운데 문단의 run 내용은 저장 줄이 없는 HWPX XML 로 직접 준다.
+fn c16_xml_document(middle: &str) -> rhwp::document_core::DocumentCore {
+    use std::io::{Cursor, Read, Write};
+
+    let paragraph = |content: &str| {
+        format!(
+            r#"<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">{content}</hp:run></hp:p>"#
+        )
+    };
+    let section = format!(
+        r#"<hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section">{}{}{}</hs:sec>"#,
+        paragraph("<hp:t>가</hp:t>"),
+        paragraph(middle),
+        paragraph("<hp:t>나</hp:t>"),
+    );
+    let fixture = include_bytes!("../../samples/hwpx/ref/ref_empty.hwpx");
+    let mut original = zip::ZipArchive::new(Cursor::new(fixture)).unwrap();
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..original.len() {
+        let mut entry = original.by_index(index).unwrap();
+        let name = entry.name().expect("fixture filename").to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "Contents/section0.xml" {
+            bytes = section.clone().into_bytes();
+        }
+        output
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        output.write_all(&bytes).unwrap();
+    }
+    rhwp::document_core::DocumentCore::from_bytes(&output.finish().unwrap().into_inner())
+        .expect("open form document")
+}
+
+/// 글자처럼 취급하는 양식 하나의 XML. 너비가 `None` 이면 너비 속성을 아예 쓰지 않는다.
+fn c16_form_xml(width: Option<u32>, height: u32) -> String {
+    let width = width.map_or(String::new(), |width| format!(r#"width="{width}" "#));
+    format!(
+        r#"<hp:btn name="B" caption="B"><hp:sz {width}height="{height}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE"/><hp:pos treatAsChar="1" affectLSpacing="0"/></hp:btn>"#
+    )
+}
+
+/// 열기·재열기 두 번·글자 넣기·넣은 채 재열기·지우기 여섯 상태를 차례로 검사한다.
+fn c16_each_state(
+    opened: rhwp::document_core::DocumentCore,
+    mut check: impl FnMut(&rhwp::document_core::DocumentCore, &str),
+) {
+    use rhwp::document_core::DocumentCore;
+
+    let reopen = |core: &DocumentCore| {
+        DocumentCore::from_bytes(&core.export_hwpx_native().expect("save")).expect("reopen")
+    };
+    check(&opened, "open");
+    let mut core = reopen(&opened);
+    check(&core, "reopen");
+    core = reopen(&core);
+    check(&core, "reopen2");
+    core.insert_text_native(0, 1, 0, "글").unwrap();
+    check(&core, "insert");
+    core = reopen(&core);
+    check(&core, "insert-reopen");
+    core.delete_text_native(0, 1, 0, 1).unwrap();
+    check(&core, "delete");
+}
+
+#[test]
+fn c16_form_without_a_width_stays_on_its_side_of_a_line_break() {
+    const BREAK: &str = "<hp:t><hp:lineBreak/></hp:t>";
+    let wide = |height| c16_form_xml(Some(27000), height);
+
+    // 줄마다 그 줄이 소유하는 (컨트롤 번호, 높이). 너비를 어떻게 적었든 개행이 정한 줄은 같다.
+    type Rows = &'static [&'static [(usize, u32)]];
+    type Middle<'a> = &'a dyn Fn(String) -> String;
+    let cases: &[(&str, Middle, Rows)] = &[
+        (
+            "개행 뒤 첫 양식",
+            &|form| wide(1000) + BREAK + &form + &wide(3900),
+            &[&[(0, 1000)], &[(1, 3900), (2, 3900)]],
+        ),
+        (
+            "문단 첫머리 개행",
+            &|form| BREAK.to_string() + &form + &wide(1000),
+            &[&[], &[(0, 3900), (1, 1000)]],
+        ),
+        (
+            "두 개행 사이",
+            &|form| wide(1000) + BREAK + &form + BREAK + &wide(1000),
+            &[&[(0, 1000)], &[(1, 3900)], &[(2, 1000)]],
+        ),
+        (
+            "개행 앞",
+            &|form| wide(1000) + &form + BREAK + &wide(1000),
+            &[&[(0, 1000), (1, 3900)], &[(2, 1000)]],
+        ),
+        (
+            "글자 사이 개행",
+            &|form| format!("<hp:t>앞</hp:t>{BREAK}{form}<hp:t>뒤</hp:t>"),
+            &[&[], &[(0, 3900)]],
+        ),
+    ];
+    for (name, middle, rows) in cases {
+        let mut distances: Vec<f64> = Vec::new();
+        for width in [Some(1000), Some(0), None] {
+            c16_each_state(
+                c16_xml_document(&middle(c16_form_xml(width, 3900))),
+                |core, state| {
+                    let context = format!("{name}, 너비 {width:?}, {state}");
+                    let painted = c16_painted_rows(core);
+                    assert_eq!(painted.len(), rows.len(), "{context}: {painted:?}");
+                    for ((line_height, drawn), owned) in painted.iter().zip(*rows) {
+                        let controls: Vec<_> = drawn.iter().map(|form| form.0).collect();
+                        let wanted: Vec<_> = owned.iter().map(|form| form.0).collect();
+                        assert_eq!(controls, wanted, "{context}: {painted:?}");
+                        // 양식 없는 줄은 10pt 글줄이다.
+                        let tallest = owned.iter().map(|form| form.1).max().unwrap_or(1000);
+                        assert!(
+                            (line_height - f64::from(tallest) / 75.0).abs() < 0.1,
+                            "{context}: {painted:?}"
+                        );
+                    }
+                    distances.push(c16_following_distance(core));
+                },
+            );
+        }
+        assert!(
+            distances
+                .iter()
+                .all(|distance| (distance - distances[0]).abs() < 0.01),
+            "{name}: 뒤 문단 거리 {distances:?}"
+        );
+    }
+}
+
+/// 단의 오른쪽 끝과, 가운데 문단의 줄마다 그 줄에 그린 양식의 오른쪽 끝(px).
+/// 글자 상자는 마지막 글자 뒤 배분 간격까지 담아 잉크 끝과 다르므로 재지 않는다.
+fn c18_right_edges(core: &rhwp::document_core::DocumentCore) -> (f64, Vec<Vec<f64>>) {
+    use rhwp::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn visit(node: &RenderNode, column: &mut f64, rows: &mut Vec<Vec<f64>>) {
+        let right = |node: &RenderNode| node.bbox.x + node.bbox.width;
+        match &node.node_type {
+            RenderNodeType::Column(_) => *column = right(node),
+            RenderNodeType::TextLine(line) if line.para_index == Some(1) => rows.push(
+                node.children
+                    .iter()
+                    .filter(|child| matches!(child.node_type, RenderNodeType::FormObject(_)))
+                    .map(right)
+                    .collect(),
+            ),
+            _ => {}
+        }
+        for child in &node.children {
+            visit(child, column, rows);
+        }
+    }
+    let page = core.build_page_render_tree(0).unwrap().root;
+    let (mut column, mut rows) = (0.0, Vec::new());
+    visit(&page, &mut column, &mut rows);
+    assert!(column > 0.0 && column <= page.bbox.width);
+    (column, rows)
+}
+
+#[test]
+fn c18_justified_text_before_a_form_never_pushes_it_past_the_column() {
+    let form = |width, height| c16_form_xml(Some(width), height);
+    for (name, middle) in [
+        (
+            "한 글자",
+            "<hp:t>앞</hp:t>".to_string() + &form(27000, 3900),
+        ),
+        (
+            "공백 없는 영문",
+            "<hp:t>ab</hp:t>".to_string() + &form(27000, 3900),
+        ),
+        (
+            "문장 부호",
+            "<hp:t>앞...</hp:t>".to_string() + &form(27000, 3900),
+        ),
+        (
+            "양식 앞 공백",
+            "<hp:t>앞 </hp:t>".to_string() + &form(27000, 3900),
+        ),
+        (
+            "낱말 공백",
+            "<hp:t>앞 뒤</hp:t>".to_string() + &form(27000, 3900),
+        ),
+        (
+            "줄 끝 양식 둘",
+            "<hp:t>앞</hp:t>".to_string() + &form(13500, 3900) + &form(13500, 1000),
+        ),
+        (
+            "너비 없는 끝 양식",
+            "<hp:t>앞</hp:t>".to_string() + &form(27000, 3900) + &c16_form_xml(None, 1000),
+        ),
+    ] {
+        // 마지막 양식은 다음 줄로 넘어가므로 앞줄은 양쪽 정렬 대상이다.
+        let document = c16_xml_document(&(middle + &form(27000, 1000)));
+        c16_each_state(document, |core, state| {
+            let (column, rows) = c18_right_edges(core);
+            assert_eq!(rows.len(), 2, "{name}, {state}: {rows:?}");
+            for right in rows.iter().flatten() {
+                assert!(
+                    *right <= column + 0.05,
+                    "{name}, {state}: 오른쪽 끝 {right} > 단 {column}: {rows:?}"
+                );
+            }
+            // 보이는 글자가 둘 이상이면 남는 폭을 다 써서 줄 끝이 단 끝에 닿는다.
+            if state.starts_with("insert") {
+                let end = rows[0].iter().copied().fold(0.0, f64::max);
+                assert!(
+                    (end - column).abs() < 0.1,
+                    "{name}, {state}: 줄 끝 {end} != 단 {column}: {rows:?}"
+                );
+            }
+        });
+    }
+}
+
 #[test]
 fn v330_form_attribute_whitespace_survives_two_native_saves() {
     use rhwp::document_core::DocumentCore;

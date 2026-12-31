@@ -3933,6 +3933,32 @@ pub(crate) fn inline_control_size_hwp_with_storage<S: crate::storage::Storage>(
     })
 }
 
+/// 너비나 높이가 없어 공간을 점유하지 않는 인라인 양식의 줄 안 자리.
+///
+/// 자리의 존재와 물리 점유는 다르다. 점유가 없다고 자리까지 버리면 강제 개행 뒤의 양식이
+/// 원시 위치가 앞선 줄, 곧 개행 앞줄에 속하게 된다. 있는 쪽 크기는 그대로 싣고 없는 쪽은 0이다.
+fn unoccupied_form_slot_hwp(control: &Control) -> Option<(i32, i32)> {
+    match control {
+        Control::Form(form) if form.common.treat_as_char => {
+            Some(((form.width as i32).max(0), (form.height as i32).max(0)))
+        }
+        _ => None,
+    }
+}
+
+/// 줄 나눔이 줄 경계와 소속을 정할 때 쓰는 인라인 자리의 크기. 점유하지 않는 양식도 자리를 갖는다.
+fn inline_control_slot_size_hwp_with_storage<S: crate::storage::Storage>(
+    control: &Control,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<Option<(i32, i32)>, S::Error> {
+    Ok(
+        inline_control_occupied_size_hwp_with_storage(control, styles, dpi, storage)?
+            .or_else(|| unoccupied_form_slot_hwp(control)),
+    )
+}
+
 /// 줄의 점유 상자는 표 본체와 바깥 여백을 함께 포함한다.
 /// 별도 줄의 너비 판정과 같은 줄의 높이 발행이 동일한 메트릭을 소비한다.
 fn inline_control_occupied_size_hwp(
@@ -7262,7 +7288,8 @@ fn try_reflow_line_segs_impl<S: Storage>(
                     Some((start, ctrl))
                 })
                 .filter_map(|(start, ctrl)| {
-                    let occupied = inline_control_occupied_size_hwp(ctrl, styles, dpi);
+                    let occupied = inline_control_occupied_size_hwp(ctrl, styles, dpi)
+                        .or_else(|| unoccupied_form_slot_hwp(ctrl));
                     // [#8684] 필드 시작 밖의 줄 내용 제어 문자는 첫 개체 앞에서만 센다.
                     // 개체 뒤 표식이 만드는 꼬리 줄은 이 이슈가 확인한 범위가 아니다.
                     let marker = matches!(ctrl, Control::Field(_))

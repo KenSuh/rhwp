@@ -430,14 +430,14 @@ fn form_row_owners<S: crate::storage::Storage>(
         return Ok(None);
     }
     let assigned = super::composed_tac_line_assignment_with_storage(para, composed, storage)?;
-    if assigned.is_some() {
-        return Ok(assigned);
-    }
     let mut owners = storage.vec(tac_offsets_px.len())?;
     for line in 0..composed.lines.len() {
-        for (_, _, control) in
-            crate::renderer::layout::unassigned_tac_offsets_for_line(composed, tac_offsets_px, line)
-        {
+        for (_, _, control) in crate::renderer::layout::tac_offsets_owned_by_line(
+            composed,
+            assigned.as_deref(),
+            tac_offsets_px,
+            line,
+        ) {
             storage.push(&mut owners, (control, line))?;
         }
     }

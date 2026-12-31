@@ -1794,9 +1794,28 @@ fn repeated_empty_tac_line_offset(
     }
 }
 
-/// 원시 슬롯 소속([`crate::renderer::composer::composed_tac_line_assignment`])을 정하지 못한
-/// 문단에서 한 줄이 소유하는 TAC 집합. 그리기와 줄 높이 발행이 함께 쓴다.
-pub(crate) fn unassigned_tac_offsets_for_line(
+/// 한 줄이 소유하는 TAC 집합. 그리기와 줄 높이 발행이 이 함수 하나로 소속을 정한다.
+///
+/// `assignment` 는 원시 슬롯 소속([`crate::renderer::composer::composed_tac_line_assignment`])이고,
+/// 정하지 못한 문단은 글자 위치 규칙을 쓴다.
+pub(crate) fn tac_offsets_owned_by_line(
+    comp: &ComposedParagraph,
+    assignment: Option<&[(usize, usize)]>,
+    tac_offsets_px: &[(usize, f64, usize)],
+    line_idx: usize,
+) -> Vec<(usize, f64, usize)> {
+    let Some(assignment) = assignment else {
+        return unassigned_tac_offsets_for_line(comp, tac_offsets_px, line_idx);
+    };
+    tac_offsets_px
+        .iter()
+        .copied()
+        .filter(|(_, _, control)| assignment.contains(&(*control, line_idx)))
+        .collect()
+}
+
+/// 원시 슬롯 소속을 정하지 못한 문단에서 한 줄이 소유하는 TAC 집합.
+fn unassigned_tac_offsets_for_line(
     comp: &ComposedParagraph,
     tac_offsets_px: &[(usize, f64, usize)],
     line_idx: usize,
@@ -3186,7 +3205,10 @@ fn compute_line_extra_spacing_with_dash_plan(
                     .skip(leading_spaces)
                     .filter(|(_, field)| !field)
                     .count();
-                let slots = spacing_chars[..visible_count.saturating_sub(1)]
+                // 줄 끝이 인라인 개체이면 마지막 글자 뒤에도 간격이 하나 더 있다. 배분
+                // 정렬과 같은 말미 소유를 써야 글자 전진의 합이 남는 폭을 넘지 않는다.
+                let terminal_text = usize::from(!leading_space_plan.terminal_inline_object);
+                let slots = spacing_chars[..visible_count.saturating_sub(terminal_text)]
                     .iter()
                     .skip(leading_spaces)
                     .filter(|(_, field)| !field)
@@ -6981,18 +7003,13 @@ impl LayoutEngine {
         let stored_tac_assignment =
             para.and_then(|p| crate::renderer::composer::composed_tac_line_assignment(p, composed));
         let tac_slots_for_line = |line_idx| {
-            if let Some(assignment) = stored_tac_assignment.as_ref() {
-                tac_offsets_px
-                    .iter()
-                    .filter(|(_, _, ci)| {
-                        assignment
-                            .iter()
-                            .any(|(control, owner)| control == ci && *owner == line_idx)
-                    })
-                    .count()
-            } else {
-                unassigned_tac_offsets_for_line(composed, &tac_offsets_px, line_idx).len()
-            }
+            tac_offsets_owned_by_line(
+                composed,
+                stored_tac_assignment.as_deref(),
+                &tac_offsets_px,
+                line_idx,
+            )
+            .len()
         };
         for li in 0..start_line.min(composed.lines.len()) {
             for run in &composed.lines[li].runs {
@@ -7292,16 +7309,17 @@ impl LayoutEngine {
                 y += band.height;
             }
             let source_line_tacs;
-            let tac_offsets_px = if let Some(assign) = stored_tac_assignment.as_ref() {
-                source_line_tacs = tac_offsets_px
-                    .iter()
-                    .copied()
-                    .filter(|(_, _, ci)| {
-                        assign
-                            .iter()
-                            .any(|(control, owner)| control == ci && *owner == line_idx)
-                    })
-                    .collect::<Vec<_>>();
+            // 줄 높이를 발행한 소속과 같은 집합만 그린다. 양식 문단은 원시 슬롯 소속이 없어도
+            // 글자 위치 규칙이 정한 줄의 양식만 넘겨 높이와 그리기가 갈라지지 않게 한다.
+            let row_owns_tacs = stored_tac_assignment.is_some()
+                || para.is_some_and(crate::renderer::composer::has_inline_form);
+            let tac_offsets_px = if row_owns_tacs {
+                source_line_tacs = tac_offsets_owned_by_line(
+                    composed,
+                    stored_tac_assignment.as_deref(),
+                    tac_offsets_px.as_slice(),
+                    line_idx,
+                );
                 &source_line_tacs
             } else {
                 &tac_offsets_px
@@ -7424,7 +7442,9 @@ impl LayoutEngine {
             {
                 line_tac_offsets = offsets;
             }
-            if stored_tac_assignment.is_some() {
+            // 이미 이 줄의 집합이면 위치 규칙을 다시 적용하지 않는다. 다시 거르면 글자 없는
+            // 둘째 줄이 자기 개체를 첫 줄 몫으로 보고 버린다.
+            if row_owns_tacs {
                 line_tac_offsets = tac_offsets_px.to_vec();
             }
             let runs_all_whitespace = comp_line.runs.iter().all(|r| r.text.trim().is_empty());
@@ -7432,7 +7452,7 @@ impl LayoutEngine {
             // 그림은 그리되 Center/Right 시작점이 그림 폭만큼 우측으로 밀린다 (#3257).
             let mut line_tac_offsets_for_width =
                 tac_offsets_for_line_width(composed, tac_offsets_px, line_idx);
-            if stored_tac_assignment.is_some() {
+            if row_owns_tacs {
                 line_tac_offsets_for_width = line_tac_offsets.clone();
             }
             // 표의 그리기 전진 폭(#3396)과 정렬 폭을 맞춘다. 공통 flow_width_hu에
