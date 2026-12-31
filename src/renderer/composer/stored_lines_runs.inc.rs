@@ -821,6 +821,9 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
         return Ok(None);
     };
     let computed_rows = first.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0;
+    // 인라인 양식이 든 재조판 줄의 높이는 이 소속으로 다시 발행한다. 그 높이를 조건으로
+    // 삼으면 발행 전후의 소속이 갈라진다. 줄 수·폭·시작 위치만으로 같은 줄인지 확인한다.
+    let republished_heights = computed_rows && has_inline_form(para);
     // 보이는 글자 없이 제어 슬롯만 완전히 보존된 문단도 서로 다른 저장 줄이
     // 같은 논리 문자 위치를 갖는다. 완전한 원시 슬롯을 증명할 수 있을 때만
     // 해당 슬롯으로 소유 줄을 구한다.
@@ -848,7 +851,7 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
             .enumerate()
             .any(|(i, (line, seg))| {
                 (seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0) != computed_rows
-                    || line.line_height != stored_line_box_height(seg)
+                    || (!republished_heights && line.line_height != stored_line_box_height(seg))
                     || line.segment_width != seg.segment_width
                     || line.char_start
                         != para
@@ -881,6 +884,13 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
     let computed_single_row =
         computed_rows && comp.lines.len() == 1 && !comp.tac_controls.is_empty();
     Ok((collapsed_boundary || empty_control_stream || computed_single_row).then_some(assignments))
+}
+
+/// 글자처럼 취급하는 양식 개체가 있는 문단인가.
+fn has_inline_form(para: &Paragraph) -> bool {
+    para.controls
+        .iter()
+        .any(|control| matches!(control, Control::Form(form) if form.common.treat_as_char))
 }
 
 /// 보이는 다음 글자와 확장 제어 슬롯이 같은 논리 위치여도 원시 줄 소속은 다를 수 있다.

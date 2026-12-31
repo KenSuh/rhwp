@@ -1794,6 +1794,17 @@ fn repeated_empty_tac_line_offset(
     }
 }
 
+/// 원시 슬롯 소속([`crate::renderer::composer::composed_tac_line_assignment`])을 정하지 못한
+/// 문단에서 한 줄이 소유하는 TAC 집합. 그리기와 줄 높이 발행이 함께 쓴다.
+pub(crate) fn unassigned_tac_offsets_for_line(
+    comp: &ComposedParagraph,
+    tac_offsets_px: &[(usize, f64, usize)],
+    line_idx: usize,
+) -> Vec<(usize, f64, usize)> {
+    repeated_empty_tac_line_offset(comp, tac_offsets_px, line_idx)
+        .unwrap_or_else(|| tac_offsets_for_line_width(comp, tac_offsets_px, line_idx))
+}
+
 pub(super) fn note_marker_from_control(
     ctrl: Option<&Control>,
     fallback_number: u16,
@@ -6980,11 +6991,7 @@ impl LayoutEngine {
                     })
                     .count()
             } else {
-                repeated_empty_tac_line_offset(composed, &tac_offsets_px, line_idx)
-                    .unwrap_or_else(|| {
-                        tac_offsets_for_line_width(composed, &tac_offsets_px, line_idx)
-                    })
-                    .len()
+                unassigned_tac_offsets_for_line(composed, &tac_offsets_px, line_idx).len()
             }
         };
         for li in 0..start_line.min(composed.lines.len()) {

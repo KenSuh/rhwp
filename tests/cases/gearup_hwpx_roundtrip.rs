@@ -1,7 +1,8 @@
 //! 관계형 검사 — GearUp 포크 회귀 계약을 v0.9.3 공개 API 로 옮겼다.
-//! 주석 갱신: 2026-12-30 21:11 KST. 원본 = GearUp 포크 `10e5ce8066` 의 `tests/hwpx_roundtrip_integration.rs`.
+//! 주석 갱신: 2026-12-31 13:56 KST (직전 파일 변경 2026-12-31 12:51 KST `ff33b7193e`). 원본 = GearUp 포크 `10e5ce8066` 의 `tests/hwpx_roundtrip_integration.rs`.
 //!
 //! Visual Sweep 측정 안 함 — 독립 한컴 Print PDF 와의 일치율 근거로 쓰지 않는다.
+//! `c16_` 검사는 합성 입력에서 줄과 양식의 소속·높이·뒤 문단 거리의 관계만 본다.
 //!
 //! HWPX 라운드트립 통합 테스트.
 //!
@@ -4654,6 +4655,12 @@ fn v330_form_002_caption_entities_stable_across_two_native_saves() {
 /// "가" / 양식 개체만 든 문단 / "나". `heights` 하나가 글자처럼 취급하는 양식 하나다.
 /// 비어 있으면 가운데 문단은 빈 글줄이다.
 fn c16_form_row_document(heights: &[u32]) -> rhwp::document_core::DocumentCore {
+    let forms: Vec<_> = heights.iter().map(|&height| (height * 2, height)).collect();
+    c16_sized_form_document(&forms)
+}
+
+/// [`c16_form_row_document`]와 같되 양식마다 (너비, 높이)를 준다. 너비가 줄을 넘으면 줄이 갈린다.
+fn c16_sized_form_document(forms: &[(u32, u32)]) -> rhwp::document_core::DocumentCore {
     use rhwp::model::control::{Control, FormObject, FormType};
 
     let mut core = rhwp::document_core::DocumentCore::new_empty();
@@ -4661,15 +4668,15 @@ fn c16_form_row_document(heights: &[u32]) -> rhwp::document_core::DocumentCore {
     core.insert_text_native(0, 0, 0, "가나").unwrap();
     core.split_paragraph_native(0, 0, 1, None).unwrap();
     core.split_paragraph_native(0, 1, 0, None).unwrap();
-    for _ in heights {
+    for _ in forms {
         core.insert_equation_native(0, 1, 0, "x", 1000, 0).unwrap();
     }
     let slots = &mut core.document_mut().sections[0].paragraphs[1].controls;
-    assert_eq!(slots.len(), heights.len());
-    for (index, (slot, &height)) in slots.iter_mut().zip(heights).enumerate() {
+    assert_eq!(slots.len(), forms.len());
+    for (index, (slot, &(width, height))) in slots.iter_mut().zip(forms).enumerate() {
         let mut form = FormObject {
             form_type: [FormType::PushButton, FormType::ComboBox][index % 2],
-            width: height * 2,
+            width,
             height,
             enabled: true,
             ..Default::default()
@@ -4729,6 +4736,137 @@ fn c16_form_row_without_a_size_keeps_the_host_line_after_reopen() {
         assert!(
             (actual - wanted).abs() < 0.01,
             "{forms:?} after edit: {actual} != {wanted}"
+        );
+    }
+}
+
+/// 가운데 문단의 줄마다 (줄 높이, 그 줄에 그린 양식의 컨트롤 번호와 높이) — 단위 px.
+fn c16_painted_rows(core: &rhwp::document_core::DocumentCore) -> Vec<(f64, Vec<(usize, f64)>)> {
+    use rhwp::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn visit(node: &RenderNode, rows: &mut Vec<(f64, Vec<(usize, f64)>)>) {
+        if matches!(&node.node_type, RenderNodeType::TextLine(line) if line.para_index == Some(1)) {
+            let forms = node
+                .children
+                .iter()
+                .filter_map(|child| match &child.node_type {
+                    RenderNodeType::FormObject(form) => {
+                        Some((form.control_index, child.bbox.height))
+                    }
+                    _ => None,
+                });
+            rows.push((node.bbox.height, forms.collect()));
+        }
+        for child in &node.children {
+            visit(child, rows);
+        }
+    }
+    let mut rows = Vec::new();
+    visit(&core.build_page_render_tree(0).unwrap().root, &mut rows);
+    rows
+}
+
+#[test]
+fn c16_wrapped_form_rows_take_only_their_own_forms() {
+    use rhwp::document_core::DocumentCore;
+
+    let reopen = |core: &DocumentCore| {
+        DocumentCore::from_bytes(&core.export_hwpx_native().expect("save")).expect("reopen")
+    };
+    let single = |height: u32| c16_following_distance(&reopen(&c16_form_row_document(&[height])));
+    let empty_row = c16_following_distance(&reopen(&c16_form_row_document(&[]))) / 2.0;
+
+    // 바깥 목록은 순서만 바꾼 같은 줄 묶음이다. 뒤 문단은 어느 순서에서도 같은 자리에 와야 한다.
+    // 안쪽 목록은 줄마다 그 줄에 놓이는 양식의 높이다.
+    for (width, orders) in [
+        // 줄마다 양식 하나.
+        (
+            27000,
+            vec![vec![vec![3900], vec![1000]], vec![vec![1000], vec![3900]]],
+        ),
+        (
+            27000,
+            vec![
+                vec![vec![1000], vec![3900], vec![1000]],
+                vec![vec![1000], vec![1000], vec![3900]],
+                vec![vec![3900], vec![1000], vec![1000]],
+            ],
+        ),
+        (
+            27000,
+            vec![
+                vec![vec![12000], vec![15000], vec![12000]],
+                vec![vec![12000], vec![12000], vec![15000]],
+            ],
+        ),
+        // 한 줄에 셋이 들고 넷째부터 다음 줄로 간다.
+        (
+            13500,
+            vec![
+                vec![vec![3900, 1000, 1000], vec![1000]],
+                vec![vec![1000, 1000, 1000], vec![3900]],
+            ],
+        ),
+    ] {
+        let mut distances: Vec<f64> = Vec::new();
+        for rows in &orders {
+            let forms: Vec<_> = rows
+                .iter()
+                .flatten()
+                .map(|&height| (width, height))
+                .collect();
+            // 줄 하나짜리 문서 여럿을 쌓은 거리. 앞 문단 한 줄은 한 번만 센다.
+            let wanted = rows
+                .iter()
+                .map(|row| single(*row.iter().max().unwrap()) - empty_row)
+                .sum::<f64>()
+                + empty_row;
+            let check = |core: &DocumentCore, state: &str| {
+                let painted = c16_painted_rows(core);
+                assert_eq!(painted.len(), rows.len(), "{forms:?} {state}: {painted:?}");
+                let mut control = 0;
+                for ((line_height, drawn), row) in painted.iter().zip(rows) {
+                    let owned: Vec<_> = row
+                        .iter()
+                        .map(|&height| {
+                            control += 1;
+                            (control - 1, f64::from(height) / 75.0)
+                        })
+                        .collect();
+                    assert_eq!(drawn.len(), owned.len(), "{forms:?} {state}: {painted:?}");
+                    for (drawn, owned) in drawn.iter().zip(&owned) {
+                        assert_eq!(drawn.0, owned.0, "{forms:?} {state}: {painted:?}");
+                        assert!((drawn.1 - owned.1).abs() < 0.1, "{forms:?} {state}");
+                    }
+                    let tallest = owned.iter().map(|form| form.1).fold(0.0, f64::max);
+                    assert!(
+                        (line_height - tallest).abs() < 0.1,
+                        "{forms:?} {state}: 줄 높이 {line_height} != 가장 큰 양식 {tallest}"
+                    );
+                }
+                let actual = c16_following_distance(core);
+                assert!(
+                    (actual - wanted).abs() < 0.2,
+                    "{forms:?} {state}: {actual} != {wanted}"
+                );
+                actual
+            };
+            let opened = reopen(&c16_sized_form_document(&forms));
+            distances.push(check(&opened, "open"));
+            let mut core = reopen(&opened);
+            distances.push(check(&core, "reopen 1"));
+            core = reopen(&core);
+            distances.push(check(&core, "reopen 2"));
+            core.insert_text_native(0, 1, 0, "글").unwrap();
+            distances.push(check(&core, "insert"));
+            core.delete_text_native(0, 1, 0, 1).unwrap();
+            distances.push(check(&core, "delete"));
+        }
+        assert!(
+            distances
+                .iter()
+                .all(|distance| (distance - distances[0]).abs() < 0.01),
+            "{orders:?}: {distances:?}"
         );
     }
 }

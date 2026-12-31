@@ -69,6 +69,7 @@ fn try_refresh_rows<S: crate::storage::Storage>(
             .map(|(line, (_, _, control))| (*control, line))
             .collect::<Vec<_>>()
         });
+    let form_row_owners = form_row_owners(para, composed, &tac_offsets_px, storage)?;
     let line_count = composed.lines.len();
     let saved_equation_owns_line = line_count == 1 && saved_single_equation_owns_line(para);
     for line_index in 0..composed.lines.len() {
@@ -96,15 +97,19 @@ fn try_refresh_rows<S: crate::storage::Storage>(
         let mut supported = true;
         for (control_index, (control, position)) in para.controls.iter().zip(&positions).enumerate()
         {
-            let belongs_to_line = if let Some(owners) = &equation_owners {
+            let owners = equation_owners.as_ref().or_else(|| {
+                form_row_owners.as_ref().filter(|_| {
+                    composed
+                        .tac_controls
+                        .iter()
+                        .any(|(_, _, control)| *control == control_index)
+                })
+            });
+            let belongs_to_line = if let Some(owners) = owners {
                 owners.contains(&(control_index, line_index))
             } else {
-                // 글자 없는 문단의 둘째 개체부터는 순번이 text 길이를 넘는다. 뒤에 줄이 없는
-                // 마지막 줄이 그 양식을 소유해야 가장 큰 양식의 높이를 잃지 않는다.
                 *position >= line.char_start
-                    && (*position < end
-                        || (line_index + 1 == line_count
-                            && (*position == end || matches!(control, Control::Form(_)))))
+                    && (*position < end || (line_index + 1 == line_count && *position == end))
             };
             if !belongs_to_line {
                 continue;
@@ -409,6 +414,34 @@ fn try_refresh_rows<S: crate::storage::Storage>(
         }
     }
     Ok(())
+}
+
+/// 인라인 양식이 든 문단에서 그리기가 쓰는 (컨트롤, 줄) 소속.
+///
+/// 글자 없는 문단이 여러 줄로 갈리면 모든 줄의 `char_start`가 0이라 글자 위치로는 양식의 줄을
+/// 가릴 수 없다. 줄 높이를 덮어쓰기 전에 그리기와 같은 소속을 한 번 정해 모든 줄이 함께 쓴다.
+fn form_row_owners<S: crate::storage::Storage>(
+    para: &Paragraph,
+    composed: &ComposedParagraph,
+    tac_offsets_px: &[(usize, f64, usize)],
+    storage: &S,
+) -> Result<Option<Vec<(usize, usize)>>, S::Error> {
+    if !super::has_inline_form(para) {
+        return Ok(None);
+    }
+    let assigned = super::composed_tac_line_assignment_with_storage(para, composed, storage)?;
+    if assigned.is_some() {
+        return Ok(assigned);
+    }
+    let mut owners = storage.vec(tac_offsets_px.len())?;
+    for line in 0..composed.lines.len() {
+        for (_, _, control) in
+            crate::renderer::layout::unassigned_tac_offsets_for_line(composed, tac_offsets_px, line)
+        {
+            storage.push(&mut owners, (control, line))?;
+        }
+    }
+    Ok(Some(owners))
 }
 
 /// 점유가 0인 인라인 개체만 든 줄을 원본 글자·문단 속성의 빈 글줄 상자로 되돌린다.
