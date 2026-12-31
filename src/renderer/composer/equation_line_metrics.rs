@@ -99,8 +99,12 @@ fn try_refresh_rows<S: crate::storage::Storage>(
             let belongs_to_line = if let Some(owners) = &equation_owners {
                 owners.contains(&(control_index, line_index))
             } else {
+                // 글자 없는 문단의 둘째 개체부터는 순번이 text 길이를 넘는다. 뒤에 줄이 없는
+                // 마지막 줄이 그 양식을 소유해야 가장 큰 양식의 높이를 잃지 않는다.
                 *position >= line.char_start
-                    && (*position < end || (*position == end && line_index + 1 == line_count))
+                    && (*position < end
+                        || (line_index + 1 == line_count
+                            && (*position == end || matches!(control, Control::Form(_)))))
             };
             if !belongs_to_line {
                 continue;
@@ -167,33 +171,7 @@ fn try_refresh_rows<S: crate::storage::Storage>(
                 source.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
             });
             if generated || regenerated || para.line_segs.is_empty() {
-                let fs = line
-                    .runs
-                    .iter()
-                    .filter_map(|run| styles.char_styles.get(run.char_style_id as usize))
-                    .map(|style| style.font_size)
-                    .reduce(f64::max)
-                    .or_else(|| {
-                        para.char_shapes
-                            .first()
-                            .and_then(|shape| styles.char_styles.get(shape.char_shape_id as usize))
-                            .map(|style| style.font_size)
-                    });
-                if let Some(fs) = fs.filter(|value| *value > 0.0) {
-                    let ps = styles.para_styles.get(para.para_shape_id as usize);
-                    let frame = super::frame_metrics_for_line(
-                        fs,
-                        fs,
-                        ps.map_or(crate::model::style::LineSpacingType::Percent, |style| {
-                            style.line_spacing_type
-                        }),
-                        ps.map_or(160.0, |style| style.line_spacing),
-                        dpi,
-                    );
-                    line.line_height = frame.line_height;
-                    line.baseline_distance = frame.baseline_distance;
-                    line.line_spacing = frame.line_spacing;
-                }
+                restore_empty_host_row(line, para, styles, dpi);
             }
             continue;
         }
@@ -297,6 +275,12 @@ fn try_refresh_rows<S: crate::storage::Storage>(
         // 소비한다. 본문 유무로 수식·양식의 점유·기준선을 제외하지 않는다.
         let owned_inline_row = (has_equation || has_form)
             && (generated_row || regenerated || para.line_segs.is_empty());
+        // 크기가 없는 양식(저장 sz 0×0)은 인라인이어도 줄을 점유하지 않는다. 글자·번호·
+        // 다른 개체까지 합쳐도 점유가 0이면 0 높이를 발행하지 않고 호스트 빈 글줄을 지킨다.
+        if owned_inline_row && new_logical_height <= 0 {
+            restore_empty_host_row(line, para, styles, dpi);
+            continue;
+        }
         if line_count == 1 && has_equation && (owned_inline_row || saved_equation_owns_line) {
             if let Some(frame) =
                 bordered_equation_host(para, styles, dpi, new_logical_height, new_ascent)
@@ -425,6 +409,42 @@ fn try_refresh_rows<S: crate::storage::Storage>(
         }
     }
     Ok(())
+}
+
+/// 점유가 0인 인라인 개체만 든 줄을 원본 글자·문단 속성의 빈 글줄 상자로 되돌린다.
+fn restore_empty_host_row(
+    line: &mut ComposedLine,
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) {
+    let fs = line
+        .runs
+        .iter()
+        .filter_map(|run| styles.char_styles.get(run.char_style_id as usize))
+        .map(|style| style.font_size)
+        .reduce(f64::max)
+        .or_else(|| {
+            para.char_shapes
+                .first()
+                .and_then(|shape| styles.char_styles.get(shape.char_shape_id as usize))
+                .map(|style| style.font_size)
+        });
+    if let Some(fs) = fs.filter(|value| *value > 0.0) {
+        let ps = styles.para_styles.get(para.para_shape_id as usize);
+        let frame = super::frame_metrics_for_line(
+            fs,
+            fs,
+            ps.map_or(crate::model::style::LineSpacingType::Percent, |style| {
+                style.line_spacing_type
+            }),
+            ps.map_or(160.0, |style| style.line_spacing),
+            dpi,
+        );
+        line.line_height = frame.line_height;
+        line.baseline_distance = frame.baseline_distance;
+        line.line_spacing = frame.line_spacing;
+    }
 }
 
 /// 한컴의 글자 없는 단일 수식 줄은 끝 표지 한쪽 두께만큼 줄 상자와 글자 간격

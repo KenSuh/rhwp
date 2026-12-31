@@ -4651,6 +4651,88 @@ fn v330_form_002_caption_entities_stable_across_two_native_saves() {
     );
 }
 
+/// "가" / 양식 개체만 든 문단 / "나". `heights` 하나가 글자처럼 취급하는 양식 하나다.
+/// 비어 있으면 가운데 문단은 빈 글줄이다.
+fn c16_form_row_document(heights: &[u32]) -> rhwp::document_core::DocumentCore {
+    use rhwp::model::control::{Control, FormObject, FormType};
+
+    let mut core = rhwp::document_core::DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "가나").unwrap();
+    core.split_paragraph_native(0, 0, 1, None).unwrap();
+    core.split_paragraph_native(0, 1, 0, None).unwrap();
+    for _ in heights {
+        core.insert_equation_native(0, 1, 0, "x", 1000, 0).unwrap();
+    }
+    let slots = &mut core.document_mut().sections[0].paragraphs[1].controls;
+    assert_eq!(slots.len(), heights.len());
+    for (index, (slot, &height)) in slots.iter_mut().zip(heights).enumerate() {
+        let mut form = FormObject {
+            form_type: [FormType::PushButton, FormType::ComboBox][index % 2],
+            width: height * 2,
+            height,
+            enabled: true,
+            ..Default::default()
+        };
+        form.common.treat_as_char = true;
+        form.common.width = form.width;
+        form.common.height = height;
+        *slot = Control::Form(Box::new(form));
+    }
+    core
+}
+
+/// 앞 문단에서 뒤 문단까지의 세로 거리(px). 가운데 양식 줄이 실제로 차지한 높이가 드러난다.
+fn c16_following_distance(core: &rhwp::document_core::DocumentCore) -> f64 {
+    let y = |para| c13_number(&core.get_cursor_rect_native(0, para, 0).unwrap(), "y");
+    y(2) - y(0)
+}
+
+#[test]
+fn c16_form_row_without_a_size_keeps_the_host_line_after_reopen() {
+    use rhwp::document_core::DocumentCore;
+
+    let reopen = |core: &DocumentCore| {
+        DocumentCore::from_bytes(&core.export_hwpx_native().expect("save")).expect("reopen")
+    };
+    // 크기가 0 인 양식은 줄을 차지하지 않으므로 같은 문단의 나머지가 줄 높이를 정한다.
+    // 기대값은 양식을 뺀 문서를 같은 경로로 저장하고 다시 연 결과다.
+    for (forms, without_unsized) in [
+        (&[0][..], &[][..]),
+        (&[0, 0], &[]),
+        (&[0, 1984], &[1984]),
+        (&[1984, 0], &[1984]),
+        // 글자 없는 줄의 둘째 양식도 줄 높이에 든다.
+        (&[1000, 1984], &[1984]),
+        (&[1984, 1000], &[1984]),
+    ] {
+        let wanted = c16_following_distance(&reopen(&c16_form_row_document(without_unsized)));
+        assert!(wanted > 0.0);
+        let once = reopen(&c16_form_row_document(forms));
+        let twice = reopen(&once);
+        for (pass, core) in [(1, &once), (2, &twice)] {
+            assert_eq!(
+                core.document().sections[0].paragraphs[1].controls.len(),
+                forms.len()
+            );
+            let actual = c16_following_distance(core);
+            assert!(
+                (actual - wanted).abs() < 0.01,
+                "{forms:?} reopen {pass}: {actual} != {wanted}"
+            );
+        }
+        // 다시 연 줄에 글을 넣었다 지워 다시 짠 줄도 같은 높이를 지킨다.
+        let mut edited = twice;
+        edited.insert_text_native(0, 1, 0, "글").unwrap();
+        edited.delete_text_native(0, 1, 0, 1).unwrap();
+        let actual = c16_following_distance(&edited);
+        assert!(
+            (actual - wanted).abs() < 0.01,
+            "{forms:?} after edit: {actual} != {wanted}"
+        );
+    }
+}
+
 #[test]
 fn v330_form_attribute_whitespace_survives_two_native_saves() {
     use rhwp::document_core::DocumentCore;
