@@ -310,3 +310,58 @@ for (const [place, at, wrap, outer] of [
     }
   });
 }
+
+/** 문단은 `/`, 필드 표지는 `[`·`]` 로 적은 저장본. 끝 표지는 저마다 열린 필드 하나를 닫아야 한다. */
+function pairedMarks(xml: string): string {
+  const open: string[] = [];
+  let sequence = '';
+  for (const [token, id, reference, value] of xml.matchAll(
+    /<hp:fieldBegin [^>]*?\bid="(\d+)"[^>]*>|<hp:fieldEnd [^>]*?\bbeginIDRef="(\d+)"[^>]*>|<\/hp:p>|<hp:t>([^<]*)/g,
+  )) {
+    if (id) { open.push(id); sequence += '['; }
+    else if (reference) {
+      const at = open.lastIndexOf(reference);
+      assert.notEqual(at, -1, `fieldEnd without its fieldBegin ${reference}: ${sequence}`);
+      open.splice(at, 1);
+      sequence += ']';
+    } else sequence += token === '</hp:p>' ? '/' : value;
+  }
+  assert.deepEqual(open, [], `fieldBegin without its fieldEnd: ${sequence}`);
+  return sequence;
+}
+
+const secretTable = /<hp:tbl .*<\/hp:tbl>/.exec(cell(para(text('SECRET'))))![0];
+const lines = (...source: string[]): string => source.map((line) => para(line)).join('');
+for (const [place, at, wrap, emptied] of [
+  ['document', {}, (inner: string) => inner, '/'],
+  ['cell', inCell, (inner: string) => cell(inner), '//'],
+] as const) {
+  for (const [name, content] of [
+    ['Z[ABC/DEF]Y/ZZ{T}', lines(text('Z') + begin + text('ABC'), text('DEF') + end + text('Y'), text('ZZ') + secretTable)],
+    ['HEAD/Z[ABC/DEF]ZZ{T}', lines(text('HEAD'), text('Z') + begin + text('ABC'), text('DEF') + end + text('ZZ') + secretTable)],
+    ['Z[ABC/MID/DEF]ZZ{T}', lines(text('Z') + begin + text('ABC'), text('MID'), text('DEF') + end + text('ZZ') + secretTable)],
+    ['[F]ZZ{T}', lines(field(1, text('F')) + text('ZZ') + secretTable)],
+    ['[]ZZ{T}', lines(field(1, '') + text('ZZ') + secretTable)],
+    ['[A[B/C]D]{T}/[]', lines(
+      begin + text('A') + begin.replace('id="1"', 'id="2"') + text('B'),
+      text('C') + end.replace('"1"', '"2"') + text('D') + end + secretTable, field(3, ''))],
+  ] as const) {
+    test(`Select All and cut in a ${place} takes both markers of every field in ${name}`, () => {
+      const cut = editor(wrap(content), at);
+      const before = cut.xml();
+      const original = pairedMarks(before);
+      cut.selectAll();
+      const moved = cut.cut();
+      const cleared = cut.xml();
+      assert.equal(pairedMarks(cleared), emptied, 'cut');
+      cut.undo();
+      assert.equal(cut.xml(), before, 'undo');
+      cut.redo();
+      assert.equal(cut.xml(), cleared, 'redo');
+      cut.paste(moved);
+      // 본문의 개체 붙여넣기는 필드가 없어도 뒤에 빈 문단을 하나 둔다. 필드 소속은 그 앞까지로 본다.
+      const written = (sequence: string) => sequence.replace(/\/+$/, '');
+      assert.equal(written(pairedMarks(cut.xml())), written(original), 'paste back');
+    });
+  }
+}

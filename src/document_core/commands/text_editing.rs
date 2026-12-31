@@ -17,7 +17,7 @@ use crate::model::control::{Control, FieldType};
 use crate::model::document::Document;
 use crate::model::event::DocumentEvent;
 use crate::model::page::{ColumnDef, PageAreas};
-use crate::model::paragraph::{normalize_text_newlines, LineSeg, ParaMeta, Paragraph};
+use crate::model::paragraph::{normalize_text_newlines, FieldRange, LineSeg, ParaMeta, Paragraph};
 use crate::model::shape::{ShapeObject, TextWrap, VertRelTo};
 use crate::model::style::Alignment;
 use crate::renderer::composer::{
@@ -191,13 +191,61 @@ fn cell_boundary_has_objects(
 /// 전체 선택처럼 문단을 처음부터 끝까지 고른 삭제. 글과 함께 복사가 담는 개체를 모두 지운다.
 ///
 /// 남길 개체가 없으므로 경계 삭제가 거절하는 조합(필드가 있는 문단, 같은 자리의 여러 개체, 셀 안
-/// 도형)도 그대로 지운다. 구역·단 정의와 글을 잃은 필드의 처리는 글자 삭제와 같다.
+/// 도형)도 그대로 지운다. 구역·단 정의는 남는다. 필드 표지는 짝이 다른 문단에 있을 수 있어
+/// 범위 전체를 아는 [`remove_enclosed_fields`]가 먼저 걷는다.
 fn clear_paragraph(paragraph: &mut Paragraph) {
     let length = paragraph.text.chars().count();
     crate::document_core::queries::memo_query::delete_text_at_keeping_memos(paragraph, 0, length);
     for index in (0..paragraph.controls.len()).rev() {
         if Paragraph::is_split_movable_control(&paragraph.controls[index]) {
             paragraph.remove_control(index);
+        }
+    }
+}
+
+/// 전체 선택이 시작과 끝을 모두 담은 필드의 두 표지를 양 끝 문단에서 함께 걷는다.
+///
+/// 문단마다 따로 비우면 가운데 문단과 함께 버린 표지의 짝이 양 끝 문단에 홀로 남는다. 그래서
+/// 문단을 비우거나 버리기 전에 범위 전체에서 짝을 찾는다. 가운데 문단은 통째로 버리므로 고치지
+/// 않는다. 짝이 범위 밖에 있는 표지는 남긴다. 글자 삭제는 IME 조합 중 잠시 빈 필드를 지켜야 하므로
+/// 이 함수를 쓰지 않는다.
+fn remove_enclosed_fields(paragraphs: &mut [Paragraph]) {
+    let mut begins = Vec::new();
+    let mut ends = Vec::new();
+    let mut open: Vec<(usize, usize, u32)> = Vec::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        // 고아 끝 표지는 앞 문단에서 열린 필드를 닫으므로 이 문단의 시작보다 먼저 짝짓는다.
+        for (mark, end) in paragraph.orphan_field_ends.iter().enumerate() {
+            if let Some(at) = open.iter().rposition(|&(_, _, id)| id == end.begin_id_ref) {
+                let (owner, control, _) = open.remove(at);
+                begins.push((owner, control));
+                ends.push((index, mark));
+            }
+        }
+        for (control, field) in paragraph.controls.iter().enumerate() {
+            let Control::Field(field) = field else {
+                continue;
+            };
+            let closed_here = |range: &FieldRange| range.control_idx == control;
+            if paragraph.field_ranges.iter().any(closed_here) {
+                begins.push((index, control));
+            } else {
+                open.push((index, control, field.field_id));
+            }
+        }
+    }
+    // 뒤 번호부터 걷어야 앞 번호가 그대로다.
+    begins.sort_unstable();
+    ends.sort_unstable();
+    let last = paragraphs.len().saturating_sub(1);
+    let at_edge = |index: usize| index == 0 || index == last;
+    for (index, mark) in ends.into_iter().rev().filter(|&(index, _)| at_edge(index)) {
+        paragraphs[index].remove_orphan_field_end(mark);
+    }
+    for (index, control) in begins.into_iter().rev().filter(|&(at, _)| at_edge(at)) {
+        let paragraph = &mut paragraphs[index];
+        if !paragraph.unwrap_field_control(control) {
+            paragraph.remove_unclosed_field_begin(control);
         }
     }
 }
@@ -382,6 +430,7 @@ fn delete_cell_range_logical(
         .get(end_para)
         .ok_or_else(|| HwpError::RenderError("끝 셀 문단 범위 초과".into()))?;
     if start_offset == 0 && is_past_paragraph_end(end_offset) {
+        remove_enclosed_fields(&mut paragraphs[start_para..=end_para]);
         clear_paragraph(&mut paragraphs[start_para]);
         if start_para != end_para {
             paragraphs.drain(start_para + 1..end_para);
@@ -4632,6 +4681,11 @@ impl DocumentCore {
             let retained_origin = self.terminal_float_edit_origin(section_idx, start_para);
             let mut reflowed_split_float = None;
             self.document.sections[section_idx].raw_stream = None;
+            if whole {
+                remove_enclosed_fields(
+                    &mut self.document.sections[section_idx].paragraphs[start_para..=end_para],
+                );
+            }
             // ─── 본문 deleteRange ───
             if start_para == end_para {
                 // 같은 문단 내 삭제

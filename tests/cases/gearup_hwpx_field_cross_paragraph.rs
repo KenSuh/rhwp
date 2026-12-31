@@ -2061,3 +2061,35 @@ fn c8_whole_range_takes_every_object_and_an_ordinary_range_does_not() {
         }
     }
 }
+
+#[test]
+fn c8_whole_range_removes_both_markers_of_every_enclosed_field() {
+    const PAST_END: usize = u32::MAX as usize;
+    for source in [
+        "Z[ABC/DEF]Y/ZZ",
+        "HEAD/Z[ABC/DEF]ZZ",
+        "Z[ABC/MID/DEF]ZZ",
+        "[F]ZZ",
+        "[]ZZ",
+        "[A[B/C]D]/[]",
+        "[A]/B[C/D/E]/[F]",
+    ] {
+        let whole = ((0, 0), (source.matches('/').count(), PAST_END));
+        each_editor(&marked(source), |mut editor, label| {
+            editor.logical = false;
+            editor.copy(whole);
+            editor.logical = true;
+            editor.delete(whole);
+            // 셀 깊이만큼 바깥 문단은 남고 안쪽 표지와 글은 모두 사라진다.
+            assert_eq!(editor.saved(), "", "{label}: {source} 삭제");
+            editor.paste((0, 0));
+            assert_eq!(editor.saved(), source, "{label}: {source} 되붙이기");
+        });
+    }
+    // 짝이 범위 밖에 있는 표지는 남아 저장본의 짝이 맞는다.
+    each_editor(&marked("Z[ABC/DEF]Y"), |mut editor, label| {
+        editor.logical = true;
+        editor.delete(((1, 0), (1, PAST_END)));
+        assert_eq!(editor.saved(), "Z[ABC/]", "{label}: 앞 문단에서 열린 필드");
+    });
+}
