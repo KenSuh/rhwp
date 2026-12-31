@@ -1,2 +1,0 @@
-# Preserve original submitted TSV bytes.
-original.tsv -text -whitespace

@@ -1,2 +1,0 @@
-    Checking rhwp v0.9.1 (/home/tsjang/rhwp-worktrees/task-7754-rebase-5665)
-    Finished `dev` profile [unoptimized] target(s) in 2m 08s
