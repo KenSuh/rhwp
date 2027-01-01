@@ -1,11 +1,1545 @@
+mod exam_fixtures {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/exam_fixtures.rs"
+    ));
+}
+
+mod issue_7813_deferred_pagination;
+
 use super::*;
 use crate::model::document::{Document, Section};
 use crate::model::paragraph::{LineSeg, Paragraph};
+use crate::paint::{RenderProfile, LAYER_TREE_SCHEMA};
+use crate::parser::control::parse_common_obj_attr;
+use serde_json::Value;
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/deferred_exam_scope.rs"
+));
 
 #[test]
 fn test_create_empty_document() {
     let doc = HwpDocument::create_empty();
     assert_eq!(doc.page_count(), 1);
+}
+
+/// [#1386] createEmpty는 구역 1개 + 빈 문단 1개를 포함해 생성 직후
+/// 편집/조회/내보내기가 가능해야 한다 (구역 0개 → 모든 API 실패 회귀 방지).
+#[test]
+fn test_create_empty_document_is_editable() {
+    let mut doc = HwpDocument::create_empty();
+    assert_eq!(doc.get_section_count(), 1, "기본 구역 1개");
+
+    // 편집: 구역 0 / 문단 0에 텍스트 삽입이 성공해야 한다
+    doc.insert_text_native(0, 0, 0, "새 문서 첫 문단")
+        .expect("createEmpty 문서에 insertText가 동작해야 한다 (#1386)");
+
+    // 조회: 삽입한 텍스트가 읽혀야 한다
+    let text = doc
+        .get_text_range_native(0, 0, 0, 8)
+        .expect("getTextRange가 동작해야 한다");
+    assert!(
+        text.contains("새 문서"),
+        "삽입 텍스트가 조회되어야 한다: {text}"
+    );
+
+    // 내보내기: HWP/HWPX 직렬화가 모두 성공해야 한다
+    let hwp = doc
+        .export_hwp_with_adapter()
+        .expect("createEmpty 문서 exportHwp");
+    assert!(!hwp.is_empty());
+    let hwpx = doc
+        .export_hwpx_native()
+        .expect("createEmpty 문서 exportHwpx");
+    assert!(!hwpx.is_empty());
+
+    // 재파싱: 내보낸 HWP가 다시 열리고 텍스트가 보존되어야 한다
+    let reparsed =
+        crate::document_core::DocumentCore::from_bytes(&hwp).expect("exportHwp 결과 재파싱");
+    assert!(
+        reparsed.document().sections[0]
+            .paragraphs
+            .iter()
+            .any(|p| p.text.contains("새 문서")),
+        "재파싱 문서에 삽입 텍스트가 보존되어야 한다"
+    );
+}
+
+fn issue_1481_json_usize(json: &str, key: &str) -> usize {
+    let parsed: Value = serde_json::from_str(json).expect("JSON 파싱");
+    parsed[key].as_u64().expect("usize 값") as usize
+}
+
+fn issue_1481_table<'a>(doc: &'a HwpDocument, para_idx: usize) -> &'a crate::model::table::Table {
+    use crate::model::control::Control;
+
+    doc.document.sections[0].paragraphs[para_idx]
+        .controls
+        .iter()
+        .find_map(|control| match control {
+            Control::Table(table) => Some(table.as_ref()),
+            _ => None,
+        })
+        .expect("표 컨트롤")
+}
+
+fn issue_1481_first_page_render_tree(
+    doc: &HwpDocument,
+) -> crate::renderer::render_tree::PageRenderTree {
+    let dpi = 96.0;
+    let styles = crate::renderer::style_resolver::resolve_styles(&doc.document.doc_info, dpi);
+    let engine = crate::renderer::layout::LayoutEngine::new(dpi);
+    let section = &doc.document.sections[0];
+    let composed: Vec<_> = section
+        .paragraphs
+        .iter()
+        .map(crate::renderer::composer::compose_paragraph)
+        .collect();
+    let sec_mt = doc
+        .measured_tables
+        .first()
+        .map(|tables| tables.as_slice())
+        .unwrap_or(&[]);
+    let page = &doc.pagination[0].pages[0];
+
+    engine.build_render_tree(
+        page,
+        &section.paragraphs,
+        &section.paragraphs,
+        &section.paragraphs,
+        &composed,
+        &styles,
+        &section.section_def.footnote_shape,
+        &doc.document.bin_data_content,
+        None,
+        sec_mt,
+        Some(&section.section_def.page_border_fill),
+        section.section_def.outline_numbering_id,
+        &[],
+    )
+}
+
+fn issue_1481_find_table_and_host_mark_y(
+    node: &crate::renderer::render_tree::RenderNode,
+    para_idx: usize,
+    table_y: &mut Option<f64>,
+    mark_y: &mut Option<f64>,
+) {
+    use crate::renderer::render_tree::RenderNodeType;
+
+    match &node.node_type {
+        RenderNodeType::Table(table) if table.para_index == Some(para_idx) => {
+            *table_y = Some(node.bbox.y);
+        }
+        RenderNodeType::TextRun(run)
+            if run.para_index == Some(para_idx)
+                && run.cell_context.is_none()
+                && run.text.is_empty()
+                && run.is_para_end =>
+        {
+            *mark_y = Some(node.bbox.y);
+        }
+        _ => {}
+    }
+
+    for child in &node.children {
+        issue_1481_find_table_and_host_mark_y(child, para_idx, table_y, mark_y);
+    }
+}
+
+fn issue_1481_collect_outside_empty_para_marks(
+    node: &crate::renderer::render_tree::RenderNode,
+    marks: &mut Vec<(usize, f64)>,
+) {
+    use crate::renderer::render_tree::RenderNodeType;
+
+    if let RenderNodeType::TextRun(run) = &node.node_type {
+        if let Some(para_idx) = run.para_index {
+            if run.cell_context.is_none() && run.text.is_empty() && run.is_para_end {
+                marks.push((para_idx, node.bbox.y));
+            }
+        }
+    }
+
+    for child in &node.children {
+        issue_1481_collect_outside_empty_para_marks(child, marks);
+    }
+}
+
+fn issue_1481_collect_layer_control_mark_y(value: &Value, marks: &mut Vec<f64>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("textControlMark")
+                && map.get("isParaEnd").and_then(Value::as_bool) == Some(true)
+            {
+                if let Some(y) = map
+                    .get("bbox")
+                    .and_then(|bbox| bbox.get("y"))
+                    .and_then(Value::as_f64)
+                {
+                    marks.push(y);
+                }
+            }
+            for child in map.values() {
+                issue_1481_collect_layer_control_mark_y(child, marks);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                issue_1481_collect_layer_control_mark_y(item, marks);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn issue_1481_layer_control_mark_y(doc: &HwpDocument) -> Vec<f64> {
+    let json = doc
+        .get_page_layer_tree_native(0)
+        .expect("PageLayerTree JSON");
+    let parsed: Value = serde_json::from_str(&json).expect("PageLayerTree JSON 파싱");
+    let mut marks = Vec::new();
+    issue_1481_collect_layer_control_mark_y(&parsed, &mut marks);
+    marks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    marks
+}
+
+#[test]
+fn issue_1470_style_update_reflows_and_keeps_margin_unit() {
+    use crate::model::style::{CharShape, ParaShape, Style};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.char_shapes.push(CharShape::default());
+    doc.document.doc_info.para_shapes.push(ParaShape::default());
+    doc.document.doc_info.styles.push(Style {
+        local_name: "바탕글".to_string(),
+        english_name: "Normal".to_string(),
+        lang_id: 1042,
+        para_shape_id: 0,
+        char_shape_id: 0,
+        ..Default::default()
+    });
+    doc.insert_text_native(0, 0, 0, "스타일 줄간격 검증")
+        .expect("텍스트 입력");
+
+    let style_id = doc.create_style(
+        r#"{"name":"검증 스타일","englishName":"Issue1470","type":0,"nextStyleId":0,"baseParaShapeId":0,"baseCharShapeId":0}"#,
+    );
+    assert!(style_id >= 0, "스타일 생성");
+    doc.apply_style_native(0, 0, style_id as usize)
+        .expect("스타일 적용");
+
+    let before_spacing = doc.document.sections[0].paragraphs[0]
+        .line_segs
+        .first()
+        .map(|ls| ls.line_spacing)
+        .unwrap_or_default();
+
+    assert!(
+        doc.update_style_shapes(
+            style_id as u32,
+            "{}",
+            r#"{"marginLeft":3000,"lineSpacing":300,"lineSpacingType":"Percent"}"#,
+        ),
+        "스타일 문단 모양 수정"
+    );
+
+    let para = &doc.document.sections[0].paragraphs[0];
+    let ps = &doc.document.doc_info.para_shapes[para.para_shape_id as usize];
+    assert_eq!(para.style_id, style_id as u8);
+    assert_eq!(
+        ps.margin_left, 3000,
+        "15pt raw(2x) 여백이 30pt로 중복 변환되면 안 됨"
+    );
+    assert_eq!(ps.line_spacing, 300);
+    let after_spacing = para
+        .line_segs
+        .first()
+        .map(|ls| ls.line_spacing)
+        .unwrap_or_default();
+    assert_ne!(
+        after_spacing, before_spacing,
+        "스타일 줄간격 변경 후 LineSeg가 즉시 재계산되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1470_style_apply_preserves_direct_char_shape() {
+    use crate::model::paragraph::CharShapeRef;
+    use crate::model::style::{CharShape, ParaShape, Style};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.char_shapes = vec![
+        CharShape {
+            base_size: 1000,
+            ..Default::default()
+        },
+        CharShape {
+            base_size: 1200,
+            ..Default::default()
+        },
+        CharShape {
+            bold: true,
+            ..Default::default()
+        },
+    ];
+    doc.document.doc_info.para_shapes = vec![
+        ParaShape::default(),
+        ParaShape {
+            margin_left: 1000,
+            ..Default::default()
+        },
+    ];
+    doc.document.doc_info.styles = vec![
+        Style {
+            local_name: "바탕글".to_string(),
+            english_name: "Normal".to_string(),
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            ..Default::default()
+        },
+        Style {
+            local_name: "새 문단 스타일".to_string(),
+            english_name: "Issue1470Apply".to_string(),
+            lang_id: 1042,
+            para_shape_id: 1,
+            char_shape_id: 1,
+            ..Default::default()
+        },
+    ];
+    doc.insert_text_native(0, 0, 0, "가나다라")
+        .expect("텍스트 입력");
+
+    let para = &mut doc.document.sections[0].paragraphs[0];
+    para.style_id = 0;
+    para.para_shape_id = 0;
+    para.char_shapes = vec![CharShapeRef {
+        start_pos: 0,
+        char_shape_id: 0,
+    }];
+    para.apply_char_shape_range(1, 3, 2);
+
+    doc.apply_style_native(0, 0, 1).expect("문단 스타일 적용");
+
+    let para = &doc.document.sections[0].paragraphs[0];
+    assert_eq!(para.style_id, 1);
+    assert_eq!(para.para_shape_id, 1);
+    let refs: Vec<(u32, u32)> = para
+        .char_shapes
+        .iter()
+        .map(|cs| (cs.start_pos, cs.char_shape_id))
+        .collect();
+    assert_eq!(
+        refs,
+        vec![(0, 1), (1, 2), (3, 1)],
+        "스타일 기본 글자 모양만 새 스타일로 바뀌고 직접 글자 모양 range는 유지되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1470_style_update_preserves_direct_char_shape() {
+    use crate::model::paragraph::CharShapeRef;
+    use crate::model::style::{CharShape, ParaShape, Style};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.char_shapes = vec![
+        CharShape {
+            base_size: 1000,
+            ..Default::default()
+        },
+        CharShape {
+            base_size: 1200,
+            ..Default::default()
+        },
+        CharShape {
+            bold: true,
+            ..Default::default()
+        },
+    ];
+    doc.document.doc_info.para_shapes = vec![
+        ParaShape::default(),
+        ParaShape {
+            margin_left: 1000,
+            ..Default::default()
+        },
+    ];
+    doc.document.doc_info.styles = vec![
+        Style {
+            local_name: "바탕글".to_string(),
+            english_name: "Normal".to_string(),
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            ..Default::default()
+        },
+        Style {
+            local_name: "편집 대상 스타일".to_string(),
+            english_name: "Issue1470Update".to_string(),
+            lang_id: 1042,
+            para_shape_id: 1,
+            char_shape_id: 1,
+            ..Default::default()
+        },
+    ];
+    doc.insert_text_native(0, 0, 0, "가나다라")
+        .expect("텍스트 입력");
+
+    let para = &mut doc.document.sections[0].paragraphs[0];
+    para.style_id = 1;
+    para.para_shape_id = 1;
+    para.char_shapes = vec![CharShapeRef {
+        start_pos: 0,
+        char_shape_id: 1,
+    }];
+    para.apply_char_shape_range(1, 3, 2);
+
+    assert!(
+        doc.update_style_shapes(1, r#"{"fontSize":1400}"#, "{}"),
+        "스타일 글자 모양 수정"
+    );
+
+    let updated_csid = doc.document.doc_info.styles[1].char_shape_id as u32;
+    assert_ne!(
+        updated_csid, 1,
+        "스타일 CharShape가 새 ID로 갱신되어야 한다"
+    );
+
+    let para = &doc.document.sections[0].paragraphs[0];
+    let refs: Vec<(u32, u32)> = para
+        .char_shapes
+        .iter()
+        .map(|cs| (cs.start_pos, cs.char_shape_id))
+        .collect();
+    assert_eq!(
+        refs,
+        vec![(0, updated_csid), (1, 2), (3, updated_csid)],
+        "스타일 편집 전파 시 직접 글자 모양 range는 유지되어야 한다"
+    );
+}
+
+/// [#4325] `table.dirty`가 문서 범위로 지워지고 구역 범위로 소비되는 스코프 불일치 회귀.
+///
+/// `updateStyleShapes`는 스타일을 쓰는 모든 구역의 표를 `mark_cell_control_dirty`로
+/// dirty 마킹한 뒤, `0..num_sections`을 돌며 구역별로 `rebuild_section`을 호출한다.
+/// `rebuild_section(0)`이 유발하는 `paginate()` 패스는 아직 `dirty_sections[1]`이
+/// false라 구역 1을 건너뛰지만, 그 패스 끝에서 표 dirty 플래그를 지우는 루프가
+/// 문서 전체 범위였다 — 건너뛴 구역 1의 표까지 dirty가 사라졌다. 이후
+/// `rebuild_section(1)`이 구역 1을 실제로 재측정할 차례가 오면 `table.dirty`가
+/// 이미 false라 `measure_section_incremental`이 변경 전 `MeasuredTable`을 그대로
+/// clone해 구역 1의 표 높이가 영구히 stale로 남았다(원본 편집 전까지 복구 안 됨).
+#[test]
+fn issue_4325_style_update_second_section_table_not_left_stale() {
+    use crate::model::style::{CharShape, ParaShape, Style};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.char_shapes.push(CharShape {
+        base_size: 1000, // 10pt
+        ..Default::default()
+    });
+    doc.document.doc_info.para_shapes.push(ParaShape::default());
+    doc.document.doc_info.styles.push(Style {
+        local_name: "바탕글".to_string(),
+        english_name: "Normal".to_string(),
+        lang_id: 1042,
+        para_shape_id: 0,
+        char_shape_id: 0,
+        ..Default::default()
+    });
+
+    // 구역 0에 2x2 표 삽입 + 줄바꿈되는 셀 텍스트 (이슈 실측: "같은 표 + 줄바꿈되는 텍스트")
+    doc.create_table_native(0, 0, 0, 2, 2)
+        .expect("표 삽입 (구역0)");
+    let wrap_text = "가".repeat(120);
+    doc.insert_text_in_cell_native(0, 0, 0, 0, 0, 0, &wrap_text)
+        .expect("셀 텍스트 삽입 (구역0)");
+
+    // 구역 1: 구역 0과 완전히 같은 표+텍스트를 가진 구역을 추가한다 (이슈 실측: 2구역 문서).
+    let mut two_section_doc = doc.document.clone();
+    let section0 = two_section_doc.sections[0].clone();
+    two_section_doc.sections.push(section0);
+    doc.set_document(two_section_doc);
+
+    assert_eq!(doc.document.sections.len(), 2, "구역 2개 문서 준비");
+    assert_eq!(doc.measured_tables.len(), 2);
+    assert_eq!(
+        doc.measured_tables[0][0].total_height, doc.measured_tables[1][0].total_height,
+        "복제 직후 두 구역의 표 높이는 같아야 한다 (기준선)"
+    );
+    assert!(
+        doc.dirty_sections.iter().all(|d| !d),
+        "set_document 직후 paginate가 두 구역을 모두 처리해야 한다"
+    );
+    let before_height = doc.measured_tables[0][0].total_height;
+
+    // 스타일 글자모양을 36pt로 일괄 변경 (이슈 실측 시나리오)
+    assert!(
+        doc.update_style_shapes(0, r#"{"fontSize":3600}"#, "{}"),
+        "스타일 글자모양 수정 (36pt)"
+    );
+
+    let after0 = doc.measured_tables[0][0].total_height;
+    let after1 = doc.measured_tables[1][0].total_height;
+
+    assert!(
+        after0 > before_height,
+        "구역0 표 높이는 36pt 반영으로 커져야 한다 (before={before_height}, after0={after0})"
+    );
+    assert_eq!(
+        after0, after1,
+        "issue #4325 회귀: 구역1 표가 구역0과 동일한 표/텍스트인데도 stale MeasuredTable로 \
+         남았다 (before={before_height}, after0={after0}, after1={after1})"
+    );
+    assert_eq!(
+        doc.measured_tables[0][0].row_heights, doc.measured_tables[1][0].row_heights,
+        "issue #4325 회귀: 구역1 표의 행 높이가 구역0과 달라지면 안 된다"
+    );
+}
+
+#[test]
+fn issue_1470_character_style_does_not_replace_para_style() {
+    use crate::model::paragraph::CharShapeRef;
+    use crate::model::style::{CharShape, ParaShape, Style};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.char_shapes = vec![
+        CharShape {
+            base_size: 1000,
+            ..Default::default()
+        },
+        CharShape {
+            italic: true,
+            ..Default::default()
+        },
+    ];
+    doc.document.doc_info.para_shapes = vec![ParaShape::default()];
+    doc.document.doc_info.styles = vec![
+        Style {
+            local_name: "바탕글".to_string(),
+            english_name: "Normal".to_string(),
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 0,
+            ..Default::default()
+        },
+        Style {
+            local_name: "글자 스타일".to_string(),
+            english_name: "Issue1470Char".to_string(),
+            style_type: 1,
+            lang_id: 1042,
+            para_shape_id: 0,
+            char_shape_id: 1,
+            ..Default::default()
+        },
+    ];
+    doc.insert_text_native(0, 0, 0, "글자스타일")
+        .expect("텍스트 입력");
+
+    let para = &mut doc.document.sections[0].paragraphs[0];
+    para.style_id = 0;
+    para.para_shape_id = 0;
+    para.char_shapes = vec![CharShapeRef {
+        start_pos: 0,
+        char_shape_id: 0,
+    }];
+
+    doc.apply_style_native(0, 0, 1).expect("글자 스타일 적용");
+
+    let para = &doc.document.sections[0].paragraphs[0];
+    assert_eq!(
+        para.style_id, 0,
+        "글자 스타일은 문단 스타일 ID를 바꾸지 않는다"
+    );
+    assert_eq!(
+        para.para_shape_id, 0,
+        "글자 스타일은 문단 모양 ID를 바꾸지 않는다"
+    );
+    assert_eq!(
+        para.char_shape_id_at(0),
+        Some(1),
+        "글자 스타일 CharShape는 글자 모양에 적용되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1470_create_table_ex_applies_size_options() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    let col_widths = [4000, 6000];
+    let row_heights = [3000, 5000];
+    doc.create_table_ex_native(0, 0, 0, 2, 2, true, Some(&col_widths), Some(&row_heights))
+        .expect("확장 표 생성");
+
+    let table = doc.document.sections[0].paragraphs[0]
+        .controls
+        .iter()
+        .find_map(|c| match c {
+            Control::Table(t) => Some(t),
+            _ => None,
+        })
+        .expect("표 컨트롤");
+    assert!(
+        table.common.treat_as_char,
+        "상세 옵션의 글자처럼 취급이 반영되어야 한다"
+    );
+    assert_eq!(table.common.width, 10000);
+    assert_eq!(table.common.height, 8000);
+    assert_eq!(table.cells[0].width, 4000);
+    assert_eq!(table.cells[1].width, 6000);
+    assert_eq!(table.cells[0].height, 3000);
+    assert_eq!(table.cells[2].height, 5000);
+}
+
+#[test]
+fn issue_1481_create_table_keeps_first_line_mark_for_escape() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_ex_native(0, 0, 1, 3, 5, false, None, None)
+        .expect("상세 대화상자 경로의 일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+    let section = &doc.document.sections[0];
+
+    assert_eq!(table_para_idx, 0, "새 문서 첫 표는 첫 줄에 만들어져야 한다");
+    assert!(
+        section.paragraphs.len() >= 2,
+        "표 뒤 빈 문단은 유지되어야 한다"
+    );
+    assert!(section.paragraphs[0].text.is_empty());
+    assert_eq!(section.paragraphs[0].char_count, 9);
+    assert!(section.paragraphs[0].has_para_text);
+    assert!(!section.paragraphs[0].line_segs.is_empty());
+    assert!(matches!(
+        section.paragraphs[table_para_idx].controls.first(),
+        Some(Control::Table(_))
+    ));
+    assert!(section.paragraphs[table_para_idx + 1].text.is_empty());
+    assert!(section.paragraphs[table_para_idx + 1].controls.is_empty());
+    assert_eq!(section.paragraphs[table_para_idx + 1].char_count, 1);
+    assert!(!section.paragraphs[table_para_idx + 1].line_segs.is_empty());
+
+    let moved = doc
+        .move_vertical(0, 0, 0, -1, 0.0, table_para_idx as u32, 0, 0, 0)
+        .expect("첫 셀에서 위쪽 이동");
+    let moved: Value = serde_json::from_str(&moved).expect("moveVertical JSON");
+    assert_eq!(
+        moved["paragraphIndex"].as_u64(),
+        Some(table_para_idx as u64)
+    );
+    assert_eq!(moved["charOffset"].as_u64(), Some(0));
+    assert!(
+        moved.get("parentParaIndex").is_none(),
+        "첫 셀 위쪽 이동은 같은 첫 줄의 표 밖 조판부호 위치로 나가야 한다"
+    );
+
+    let tree = issue_1481_first_page_render_tree(&doc);
+    let mut table_y = None;
+    let mut host_mark_y = None;
+    issue_1481_find_table_and_host_mark_y(
+        &tree.root,
+        table_para_idx,
+        &mut table_y,
+        &mut host_mark_y,
+    );
+    let table_y = table_y.expect("표 렌더 노드 y");
+    let host_mark_y = host_mark_y.expect("표 host 문단부호 y");
+    assert!(
+        (table_y - host_mark_y).abs() < 1.0,
+        "기본 자리차지 표의 첫 조판부호는 빈 줄이 아니라 표 상단과 겹쳐야 한다: table_y={table_y}, mark_y={host_mark_y}"
+    );
+    doc.set_show_paragraph_marks(true);
+    let layer_marks = issue_1481_layer_control_mark_y(&doc);
+    let layer_marks_above_table = layer_marks
+        .iter()
+        .filter(|y| **y < table_y - 1.0)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        layer_marks_above_table.is_empty(),
+        "새 문서 빈 문단 끝에서 표를 만들 때 생성 경로가 빈 줄을 남기면 안 된다: table_y={table_y}, layer_marks_above={layer_marks_above_table:?}, all={layer_marks:?}"
+    );
+    doc.set_show_paragraph_marks(false);
+
+    let mut outside_marks = Vec::new();
+    issue_1481_collect_outside_empty_para_marks(&tree.root, &mut outside_marks);
+    let marks_above_table = outside_marks
+        .iter()
+        .filter(|(_, y)| *y < table_y - 1.0)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        marks_above_table.is_empty(),
+        "표 생성 직후 표 위에 별도 빈 줄 조판부호가 있으면 안 된다: table_y={table_y}, marks={marks_above_table:?}, all={outside_marks:?}"
+    );
+
+    let enter_result = doc
+        .split_paragraph_native(0, table_para_idx, 0, None)
+        .expect("표 앞 조판부호 위치 Enter");
+    let enter_para_idx = issue_1481_json_usize(&enter_result, "paraIdx");
+    assert_eq!(
+        enter_para_idx,
+        table_para_idx + 1,
+        "자리차지 표 앞 Enter는 표 아래 문단으로 커서를 보내야 한다"
+    );
+    let section_after_enter = &doc.document.sections[0];
+    assert!(matches!(
+        section_after_enter.paragraphs[table_para_idx]
+            .controls
+            .first(),
+        Some(Control::Table(_))
+    ));
+    assert_eq!(
+        section_after_enter.paragraphs[table_para_idx].char_count, 9,
+        "Enter 후에도 표 host 문단은 빈 문단으로 분리되면 안 된다"
+    );
+    assert!(section_after_enter.paragraphs[enter_para_idx]
+        .text
+        .is_empty());
+    assert!(section_after_enter.paragraphs[enter_para_idx]
+        .controls
+        .is_empty());
+    assert_eq!(section_after_enter.paragraphs[enter_para_idx].char_count, 1);
+    assert!(section_after_enter
+        .paragraphs
+        .get(enter_para_idx + 1)
+        .map(|p| p.text.is_empty() && p.controls.is_empty())
+        .unwrap_or(false));
+
+    let tree_after_enter = issue_1481_first_page_render_tree(&doc);
+    let mut table_y_after = None;
+    let mut host_mark_y_after = None;
+    issue_1481_find_table_and_host_mark_y(
+        &tree_after_enter.root,
+        table_para_idx,
+        &mut table_y_after,
+        &mut host_mark_y_after,
+    );
+    let table_y_after = table_y_after.expect("Enter 후 표 렌더 노드 y");
+    let host_mark_y_after = host_mark_y_after.expect("Enter 후 표 host 문단부호 y");
+    assert!(
+        (table_y_after - host_mark_y_after).abs() < 1.0,
+        "Enter 후에도 표 host 조판부호는 표 상단과 겹쳐야 한다: table_y={table_y_after}, mark_y={host_mark_y_after}"
+    );
+    let mut outside_marks_after = Vec::new();
+    issue_1481_collect_outside_empty_para_marks(&tree_after_enter.root, &mut outside_marks_after);
+    let marks_above_table_after = outside_marks_after
+        .iter()
+        .filter(|(_, y)| *y < table_y_after - 1.0)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        marks_above_table_after.is_empty(),
+        "Enter 후에도 표 위에 별도 빈 줄 조판부호가 있으면 안 된다: table_y={table_y_after}, marks={marks_above_table_after:?}, all={outside_marks_after:?}"
+    );
+}
+
+#[test]
+fn issue_1481_create_table_preserves_user_blank_line_above() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    doc.split_paragraph_native(0, 0, 0, None)
+        .expect("사용자가 만든 빈 줄");
+    let table_result = doc
+        .create_table_ex_native(0, 1, 1, 3, 5, false, None, None)
+        .expect("두 번째 빈 문단에 일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+    let section = &doc.document.sections[0];
+
+    assert_eq!(
+        table_para_idx, 1,
+        "사용자가 표 위에 만든 빈 문단은 삭제하지 않고 현재 빈 문단만 표 host로 교체해야 한다"
+    );
+    assert!(section.paragraphs[0].text.is_empty());
+    assert!(section.paragraphs[0].controls.is_empty());
+    assert_eq!(section.paragraphs[0].char_count, 1);
+    assert!(matches!(
+        section.paragraphs[table_para_idx].controls.first(),
+        Some(Control::Table(_))
+    ));
+}
+
+#[test]
+fn issue_1481_create_table_empty_para_ignores_stale_offset() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_ex_native(0, 0, 2, 3, 5, false, None, None)
+        .expect("빈 문단의 초과 offset에서 일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+    let section = &doc.document.sections[0];
+
+    assert_eq!(
+        table_para_idx, 0,
+        "빈 문단 offset이 초과되어도 표 위에 생성 경로의 빈 줄을 남기면 안 된다"
+    );
+    assert!(matches!(
+        section.paragraphs[table_para_idx].controls.first(),
+        Some(Control::Table(_))
+    ));
+
+    let tree = issue_1481_first_page_render_tree(&doc);
+    let mut table_y = None;
+    let mut host_mark_y = None;
+    issue_1481_find_table_and_host_mark_y(
+        &tree.root,
+        table_para_idx,
+        &mut table_y,
+        &mut host_mark_y,
+    );
+    let table_y = table_y.expect("표 렌더 노드 y");
+    let host_mark_y = host_mark_y.expect("표 host 문단부호 y");
+    assert!(
+        (table_y - host_mark_y).abs() < 1.0,
+        "빈 문단 초과 offset에서도 첫 조판부호는 표 상단과 겹쳐야 한다: table_y={table_y}, mark_y={host_mark_y}"
+    );
+}
+
+#[test]
+fn issue_1481_blank_template_create_table_has_no_generated_blank_above() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    doc.create_blank_document_native()
+        .expect("Studio 새 문서 템플릿 생성");
+    let table_result = doc
+        .create_table_ex_native(0, 0, 2, 3, 5, false, None, None)
+        .expect("blank2010 기반 빈 문단 초과 offset에서 일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+    let table_control_idx = issue_1481_json_usize(&table_result, "controlIdx");
+    let section = &doc.document.sections[0];
+
+    assert_eq!(
+        table_para_idx, 0,
+        "Studio 새 문서 템플릿에서도 첫 표는 첫 줄에 만들어져야 한다"
+    );
+    assert_eq!(
+        table_control_idx, 2,
+        "blank2010의 SectionDef/ColumnDef 구조 컨트롤 뒤에 표 컨트롤이 보존되어야 한다"
+    );
+    assert!(matches!(
+        section.paragraphs[table_para_idx]
+            .controls
+            .get(table_control_idx),
+        Some(Control::Table(_))
+    ));
+
+    let tree = issue_1481_first_page_render_tree(&doc);
+    let mut table_y = None;
+    let mut host_mark_y = None;
+    issue_1481_find_table_and_host_mark_y(
+        &tree.root,
+        table_para_idx,
+        &mut table_y,
+        &mut host_mark_y,
+    );
+    let table_y = table_y.expect("표 렌더 노드 y");
+    let host_mark_y = host_mark_y.expect("표 host 문단부호 y");
+    assert!(
+        (table_y - host_mark_y).abs() < 1.0,
+        "blank2010 경로에서도 첫 조판부호는 표 상단과 겹쳐야 한다: table_y={table_y}, mark_y={host_mark_y}"
+    );
+
+    doc.set_show_paragraph_marks(true);
+    let layer_marks = issue_1481_layer_control_mark_y(&doc);
+    let layer_marks_above_table = layer_marks
+        .iter()
+        .filter(|y| **y < table_y - 1.0)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        layer_marks_above_table.is_empty(),
+        "blank2010 경로에서도 표 위에 생성 경로 빈 줄을 남기면 안 된다: table_y={table_y}, layer_marks_above={layer_marks_above_table:?}, all={layer_marks:?}"
+    );
+    doc.set_show_paragraph_marks(false);
+}
+
+#[test]
+fn issue_1481_insert_column_keeps_create_table_height() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_native(0, 0, 0, 3, 5)
+        .expect("일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+
+    let (original_width, original_height, original_raw_height, row_height_sum) = {
+        let table = issue_1481_table(&doc, table_para_idx);
+        let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+        (
+            table.common.width,
+            table.common.height,
+            raw_common.height,
+            table.get_row_heights().iter().sum::<u32>(),
+        )
+    };
+
+    assert!(
+        original_height > row_height_sum,
+        "일반 표는 셀 저장 height 합보다 큰 외곽 height를 가진다"
+    );
+
+    doc.insert_table_column_native(0, table_para_idx, 0, 0, false)
+        .expect("왼쪽 열 추가");
+
+    let table = issue_1481_table(&doc, table_para_idx);
+    let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+
+    assert_eq!(table.col_count, 6);
+    assert!(
+        table.common.width > original_width,
+        "열 추가 후 표 폭은 기준 열 폭만큼 증가해야 한다"
+    );
+    assert_eq!(
+        table.common.height, original_height,
+        "열 추가는 행 수를 바꾸지 않으므로 표 외곽 height를 보존해야 한다"
+    );
+    assert_eq!(
+        raw_common.height, original_raw_height,
+        "직렬화 원본 raw height도 표 외곽 height와 함께 보존해야 한다"
+    );
+    assert_eq!(
+        raw_common.height, table.common.height,
+        "raw height와 in-memory common height는 동기화되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1481_insert_row_keeps_create_table_display_height() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_native(0, 0, 0, 3, 5)
+        .expect("일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+
+    let (original_height, original_raw_height, original_row_height_sum) = {
+        let table = issue_1481_table(&doc, table_para_idx);
+        let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+        (
+            table.common.height,
+            raw_common.height,
+            table.get_row_heights().iter().sum::<u32>(),
+        )
+    };
+
+    assert!(
+        original_height > original_row_height_sum,
+        "일반 표는 셀 저장 height 합보다 큰 외곽 height를 가진다"
+    );
+
+    doc.insert_table_row_native(0, table_para_idx, 0, 0, false)
+        .expect("위쪽 줄 추가");
+
+    let table = issue_1481_table(&doc, table_para_idx);
+    let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+    let expected_height = original_height + (original_height / 3);
+
+    assert_eq!(table.row_count, 4);
+    assert_eq!(
+        table.common.height, expected_height,
+        "줄 추가는 한 행의 표시 높이만큼 표 외곽 height를 늘려야 한다"
+    );
+    assert!(
+        table.common.height > original_raw_height,
+        "줄 추가 후 표 높이는 기존 외곽 height보다 커야 한다"
+    );
+    assert_eq!(
+        raw_common.height, table.common.height,
+        "raw height와 in-memory common height는 동기화되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1481_delete_row_keeps_create_table_display_height() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_native(0, 0, 0, 3, 5)
+        .expect("일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+
+    let (original_height, original_row_height_sum) = {
+        let table = issue_1481_table(&doc, table_para_idx);
+        (
+            table.common.height,
+            table.get_row_heights().iter().sum::<u32>(),
+        )
+    };
+
+    assert!(
+        original_height > original_row_height_sum,
+        "일반 표는 셀 저장 height 합보다 큰 외곽 height를 가진다"
+    );
+
+    doc.delete_table_row_native(0, table_para_idx, 0, 0)
+        .expect("줄 지우기");
+
+    let table = issue_1481_table(&doc, table_para_idx);
+    let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+    let expected_height = original_height - (original_height / 3);
+
+    assert_eq!(table.row_count, 2);
+    assert_eq!(
+        table.common.height, expected_height,
+        "줄 삭제는 삭제 행의 표시 높이만큼 표 외곽 height를 줄여야 한다"
+    );
+    assert!(
+        table.common.height > table.get_row_heights().iter().sum::<u32>(),
+        "삭제 후에도 일반 표의 표시 height가 셀 저장 height 합으로 붕괴하면 안 된다"
+    );
+    assert_eq!(
+        raw_common.height, table.common.height,
+        "raw height와 in-memory common height는 동기화되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1481_delete_column_keeps_create_table_height() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_native(0, 0, 0, 3, 5)
+        .expect("일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+
+    let (original_width, original_height, original_raw_height, row_height_sum) = {
+        let table = issue_1481_table(&doc, table_para_idx);
+        let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+        (
+            table.common.width,
+            table.common.height,
+            raw_common.height,
+            table.get_row_heights().iter().sum::<u32>(),
+        )
+    };
+
+    assert!(
+        original_height > row_height_sum,
+        "일반 표는 셀 저장 height 합보다 큰 외곽 height를 가진다"
+    );
+
+    doc.delete_table_column_native(0, table_para_idx, 0, 0)
+        .expect("칸 지우기");
+
+    let table = issue_1481_table(&doc, table_para_idx);
+    let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+
+    assert_eq!(table.col_count, 4);
+    assert!(
+        table.common.width < original_width,
+        "열 삭제 후 표 폭은 삭제 열 폭만큼 줄어야 한다"
+    );
+    assert_eq!(
+        table.common.height, original_height,
+        "열 삭제는 행 수를 바꾸지 않으므로 표 외곽 height를 보존해야 한다"
+    );
+    assert_eq!(
+        raw_common.height, original_raw_height,
+        "직렬화 원본 raw height도 표 외곽 height와 함께 보존해야 한다"
+    );
+    assert_eq!(
+        raw_common.height, table.common.height,
+        "raw height와 in-memory common height는 동기화되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1481_resize_bottom_row_keeps_create_table_display_height() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc
+        .create_table_native(0, 0, 0, 3, 5)
+        .expect("일반 표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+
+    let (original_height, original_raw_height, original_row_height_sum, last_row_cells) = {
+        let table = issue_1481_table(&doc, table_para_idx);
+        let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+        let last_row = table.row_count - 1;
+        (
+            table.common.height,
+            raw_common.height,
+            table.get_row_heights().iter().sum::<u32>(),
+            table
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cell)| (cell.row == last_row).then_some(idx))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    assert!(
+        original_height > original_row_height_sum,
+        "일반 표는 셀 저장 height 합보다 큰 외곽 height를 가진다"
+    );
+    assert_eq!(original_height, original_raw_height);
+    assert_eq!(last_row_cells.len(), 5);
+
+    let updates = last_row_cells
+        .iter()
+        .map(|cell_idx| format!(r#"{{"cellIdx":{},"heightDelta":300}}"#, cell_idx))
+        .collect::<Vec<_>>()
+        .join(",");
+    doc.resize_table_cells_native(0, table_para_idx, 0, &format!("[{}]", updates))
+        .expect("하단 행 resize");
+
+    let table = issue_1481_table(&doc, table_para_idx);
+    let raw_common = parse_common_obj_attr(&table.raw_ctrl_data);
+    let row_height_sum = table.get_row_heights().iter().sum::<u32>();
+
+    assert_eq!(
+        table.common.height,
+        original_height + 300,
+        "하단선 resize는 기존 표시 height에 실제 행 높이 변화량만 반영해야 한다"
+    );
+    assert!(
+        table.common.height > row_height_sum,
+        "resize 후에도 생성 직후 표의 표시 height가 셀 저장 height 합으로 붕괴하면 안 된다"
+    );
+    assert_eq!(
+        raw_common.height, table.common.height,
+        "raw height와 in-memory common height는 동기화되어야 한다"
+    );
+}
+
+fn issue_1470_count_rendered_tables(
+    doc: &HwpDocument,
+    para_idx: usize,
+    control_idx: usize,
+) -> usize {
+    let layout = doc
+        .get_page_control_layout_native(0)
+        .expect("페이지 컨트롤 레이아웃");
+    let parsed: Value = serde_json::from_str(&layout).expect("레이아웃 JSON");
+    parsed["controls"]
+        .as_array()
+        .expect("controls 배열")
+        .iter()
+        .filter(|control| {
+            control["type"] == "table"
+                && control["paraIdx"].as_u64() == Some(para_idx as u64)
+                && control["controlIdx"].as_u64() == Some(control_idx as u64)
+        })
+        .count()
+}
+
+fn issue_1470_table_caption_number(doc: &HwpDocument, control_idx: usize) -> Option<(u16, u16)> {
+    use crate::model::control::Control;
+
+    let table = match doc.document.sections[0].paragraphs[0]
+        .controls
+        .get(control_idx)?
+    {
+        Control::Table(t) => t,
+        _ => return None,
+    };
+    table
+        .caption
+        .as_ref()?
+        .paragraphs
+        .first()?
+        .controls
+        .iter()
+        .find_map(|c| match c {
+            Control::AutoNumber(an) => Some((an.assigned_number, an.number)),
+            _ => None,
+        })
+}
+
+fn issue_1470_picture_caption_number(doc: &HwpDocument, control_idx: usize) -> Option<(u16, u16)> {
+    use crate::model::control::Control;
+
+    let picture = match doc.document.sections[0].paragraphs[0]
+        .controls
+        .get(control_idx)?
+    {
+        Control::Picture(p) => p,
+        _ => return None,
+    };
+    picture
+        .caption
+        .as_ref()?
+        .paragraphs
+        .first()?
+        .controls
+        .iter()
+        .find_map(|c| match c {
+            Control::AutoNumber(an) => Some((an.assigned_number, an.number)),
+            _ => None,
+        })
+}
+
+#[test]
+fn issue_1470_create_table_ex_tac_renders_once() {
+    let mut doc = HwpDocument::create_empty();
+    doc.insert_text_native(0, 0, 0, "본문 앞")
+        .expect("본문 텍스트 입력");
+    let insert_at = doc
+        .get_paragraph_length_native(0, 0)
+        .expect("문단 길이 조회");
+    let created = doc
+        .create_table_ex_native(
+            0,
+            0,
+            insert_at,
+            2,
+            2,
+            true,
+            Some(&[4000, 6000]),
+            Some(&[3000, 5000]),
+        )
+        .expect("TAC 표 생성");
+    let created: Value = serde_json::from_str(&created).expect("생성 결과 JSON");
+    let control_idx = created["controlIdx"].as_u64().expect("controlIdx") as usize;
+
+    assert_eq!(
+        issue_1470_count_rendered_tables(&doc, 0, control_idx),
+        1,
+        "문단 레이아웃에서 이미 그린 TAC 표를 PageItem 경로가 다시 그리면 안 된다"
+    );
+}
+
+#[test]
+fn issue_1470_create_table_ex_tac_caption_renders_once() {
+    let mut doc = HwpDocument::create_empty();
+    doc.insert_text_native(0, 0, 0, "캡션 표")
+        .expect("본문 텍스트 입력");
+    let insert_at = doc
+        .get_paragraph_length_native(0, 0)
+        .expect("문단 길이 조회");
+    let created = doc
+        .create_table_ex_native(0, 0, insert_at, 1, 1, true, None, None)
+        .expect("TAC 표 생성");
+    let created: Value = serde_json::from_str(&created).expect("생성 결과 JSON");
+    let control_idx = created["controlIdx"].as_u64().expect("controlIdx") as usize;
+    doc.set_table_properties_native(0, 0, control_idx, r#"{"hasCaption":true}"#)
+        .expect("캡션 생성");
+
+    assert_eq!(
+        issue_1470_count_rendered_tables(&doc, 0, control_idx),
+        1,
+        "캡션이 있는 TAC 표도 같은 컨트롤이 한 번만 렌더되어야 한다"
+    );
+}
+
+#[test]
+fn issue_1470_picture_caption_removal_keeps_the_remaining_object_number() {
+    use crate::model::control::Control;
+
+    fn minimal_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    let mut doc = HwpDocument::create_empty();
+    let image = minimal_png();
+    let first = doc
+        .insert_picture_native(
+            0,
+            0,
+            0,
+            &[],
+            &image,
+            5000,
+            5000,
+            1,
+            1,
+            "png",
+            "first",
+            None,
+            None,
+        )
+        .expect("첫 번째 그림 삽입");
+    let first_idx = issue_1481_json_usize(&first, "controlIdx");
+    let second = doc
+        .insert_picture_native(
+            0,
+            0,
+            0,
+            &[],
+            &image,
+            5000,
+            5000,
+            1,
+            1,
+            "png",
+            "second",
+            None,
+            None,
+        )
+        .expect("두 번째 그림 삽입");
+    let second_idx = issue_1481_json_usize(&second, "controlIdx");
+
+    for control_idx in [first_idx, second_idx] {
+        doc.set_picture_properties_native(0, 0, control_idx, r#"{"hasCaption":true}"#)
+            .expect("그림 캡션 생성");
+    }
+
+    assert_eq!(
+        issue_1470_picture_caption_number(&doc, first_idx).map(|n| n.0),
+        Some(1)
+    );
+    assert_eq!(
+        issue_1470_picture_caption_number(&doc, second_idx).map(|n| n.0),
+        Some(2)
+    );
+
+    let stored_number = issue_1470_picture_caption_number(&doc, second_idx)
+        .unwrap()
+        .1;
+    doc.set_picture_properties_native(0, 0, first_idx, r#"{"hasCaption":false}"#)
+        .expect("그림 캡션 삭제");
+
+    let first_picture = match &doc.document.sections[0].paragraphs[0].controls[first_idx] {
+        Control::Picture(p) => p,
+        other => panic!("첫 번째 컨트롤이 그림이 아님: {other:?}"),
+    };
+    assert!(
+        first_picture.caption.is_none(),
+        "hasCaption=false는 그림 캡션 슬롯을 삭제해야 한다"
+    );
+    assert_eq!(
+        first_picture.common.attr & (1 << 29),
+        0,
+        "그림 캡션 attr bit도 내려야 한다"
+    );
+    let props: Value = serde_json::from_str(
+        &doc.get_picture_properties_native(0, 0, first_idx)
+            .expect("그림 속성 조회"),
+    )
+    .expect("그림 속성 JSON");
+    assert_eq!(
+        props["hasCaption"], false,
+        "그림 속성창의 중앙 캡션 없음 선택은 hasCaption=false로 되돌아와야 한다"
+    );
+    assert_eq!(
+        issue_1470_picture_caption_number(&doc, second_idx),
+        Some((2, stored_number)),
+        "캡션만 지운 앞 그림도 번호 범주를 유지하며, 뒤 그림의 표시2와 원본 캐시를 보존한다"
+    );
+}
+
+#[test]
+fn issue_1470_picture_caption_path_cursor_and_control_paste() {
+    use crate::model::control::Control;
+
+    fn minimal_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    let mut doc = HwpDocument::create_empty();
+    let image = minimal_png();
+    let inserted = doc
+        .insert_picture_native(
+            0,
+            0,
+            0,
+            &[],
+            &image,
+            5000,
+            5000,
+            1,
+            1,
+            "png",
+            "caption-path",
+            None,
+            None,
+        )
+        .expect("그림 삽입");
+    let pic_idx = issue_1481_json_usize(&inserted, "controlIdx");
+    doc.set_picture_properties_native(0, 0, pic_idx, r#"{"hasCaption":true}"#)
+        .expect("그림 캡션 생성");
+
+    let path = [(pic_idx, 0usize, 0usize)];
+    let path_json = format!(
+        r#"[{{"controlIndex":{},"cellIndex":0,"cellParaIndex":0}}]"#,
+        pic_idx
+    );
+    let rect = doc.get_cursor_rect_by_path_native(0, 0, &path_json, 0);
+    assert!(
+        rect.is_ok(),
+        "그림 캡션 cellPath도 커서 좌표를 찾아야 한다: {:?}",
+        rect.err()
+    );
+
+    doc.copy_control_native(0, 0, &[], pic_idx)
+        .expect("그림 개체 복사");
+    let pasted = doc.paste_internal_in_cell_by_path_native(0, 0, &path, 0);
+    assert!(
+        pasted.is_ok(),
+        "그림 캡션 위치에도 내부 그림 클립보드를 붙여넣을 수 있어야 한다: {:?}",
+        pasted.err()
+    );
+    let picture = match &doc.document.sections[0].paragraphs[0].controls[pic_idx] {
+        Control::Picture(p) => p,
+        other => panic!("그림 컨트롤이 아님: {other:?}"),
+    };
+    let caption = picture.caption.as_ref().expect("그림 캡션 존재");
+    assert!(
+        caption.paragraphs[0]
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Picture(_))),
+        "그림 caption path 붙여넣기는 캡션 문단 안에 그림 컨트롤을 보존해야 한다"
+    );
+}
+
+#[test]
+fn issue_1470_table_caption_keeps_autonumber_and_can_be_removed() {
+    use crate::model::control::Control;
+
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_ex_native(0, 0, 0, 1, 1, true, None, None)
+        .expect("표 생성");
+
+    doc.set_table_properties_native(0, 0, 0, r#"{"hasCaption":true}"#)
+        .expect("캡션 생성");
+    let table = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    let caption = table.caption.as_ref().expect("캡션 존재");
+    let cap_para = caption.paragraphs.first().expect("캡션 문단");
+    assert_eq!(cap_para.text, "표  ");
+    // 접두어 2유닛 + 자동번호 8유닛 + 문단 끝 1유닛이다.
+    assert_eq!(cap_para.char_count, 11);
+    assert_eq!(cap_para.char_offsets, vec![0, 1, 2]);
+    assert_eq!(cap_para.control_text_positions(), vec![2]);
+    assert!(
+        cap_para
+            .controls
+            .iter()
+            .any(|c| matches!(c, Control::AutoNumber(_))),
+        "표 캡션 번호는 literal 텍스트가 아니라 AutoNumber 컨트롤로 유지되어야 한다"
+    );
+
+    doc.set_table_properties_native(0, 0, 0, r#"{"hasCaption":false}"#)
+        .expect("캡션 삭제");
+    let table = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    assert!(
+        table.caption.is_none(),
+        "hasCaption=false가 기존 캡션을 삭제해야 한다"
+    );
+    assert_eq!(table.attr & (1 << 29), 0, "캡션 attr bit도 내려야 한다");
+}
+
+#[test]
+fn issue_1470_table_caption_removal_keeps_object_numbers() {
+    let mut doc = HwpDocument::create_empty();
+    for _ in 0..3 {
+        doc.create_table_ex_native(0, 0, 0, 1, 1, true, None, None)
+            .expect("표 생성");
+    }
+    for control_idx in 0..3 {
+        doc.set_table_properties_native(0, 0, control_idx, r#"{"hasCaption":true}"#)
+            .expect("캡션 생성");
+    }
+
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 0).map(|n| n.0),
+        Some(1)
+    );
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 1).map(|n| n.0),
+        Some(2)
+    );
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 2).map(|n| n.0),
+        Some(3)
+    );
+
+    let stored_numbers: Vec<_> = (0..3)
+        .map(|i| issue_1470_table_caption_number(&doc, i).unwrap().1)
+        .collect();
+    doc.set_table_properties_native(0, 0, 1, r#"{"hasCaption":false}"#)
+        .expect("중간 캡션 삭제");
+    doc.set_table_properties_native(
+        0,
+        0,
+        2,
+        r#"{"captionDirection":0,"captionVertAlign":1,"captionWidth":2400,"captionSpacing":600}"#,
+    )
+    .expect("뒤 캡션 속성 수정");
+
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 0),
+        Some((1, stored_numbers[0])),
+        "앞 표 캡션 번호는 1을 유지해야 한다"
+    );
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 1),
+        None,
+        "삭제한 중간 표 캡션은 없어야 한다"
+    );
+    assert_eq!(
+        issue_1470_table_caption_number(&doc, 2),
+        Some((3, stored_numbers[2])),
+        "중간 표는 남아 있으므로 뒤 표의 표시3과 원본 캐시를 보존한다"
+    );
+
+    let svg = doc.render_page_svg_native(0).expect("SVG 렌더링");
+    assert!(
+        svg.contains(">표<") && svg.contains(">1<") && svg.contains(">3<") && !svg.contains(">2<"),
+        "독립 Print처럼 중간 캡션 삭제 후 표1·표3만 표시하며 표2 캡션은 남기지 않는다"
+    );
+}
+
+#[test]
+fn issue_1470_table_caption_edit_keeps_autonumber() {
+    use crate::model::control::Control;
+    use crate::model::shape::{CaptionDirection, CaptionVertAlign};
+
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_ex_native(0, 0, 0, 1, 1, true, None, None)
+        .expect("표 생성");
+    doc.set_table_properties_native(0, 0, 0, r#"{"hasCaption":true}"#)
+        .expect("캡션 생성");
+    let stored_number = issue_1470_table_caption_number(&doc, 0).unwrap().1;
+
+    doc.set_table_properties_native(
+        0,
+        0,
+        0,
+        r#"{"captionDirection":0,"captionVertAlign":1,"captionWidth":2400,"captionSpacing":600}"#,
+    )
+    .expect("캡션 속성 수정");
+
+    let table = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    let caption = table.caption.as_ref().expect("캡션 존재");
+    assert_eq!(caption.direction, CaptionDirection::Left);
+    assert_eq!(caption.vert_align, CaptionVertAlign::Center);
+    assert_eq!(caption.width, 2400);
+    assert_eq!(caption.spacing, 600);
+
+    let cap_para = caption.paragraphs.first().expect("캡션 문단");
+    assert_eq!(cap_para.text, "표  ");
+    assert_eq!(cap_para.char_offsets, vec![0, 1, 2]);
+    assert_eq!(cap_para.control_text_positions(), vec![2]);
+    assert!(
+        cap_para.controls.iter().any(
+            |c| matches!(c, Control::AutoNumber(an) if an.assigned_number == 1 && an.number == stored_number)
+        ),
+        "캡션 속성 수정 후에도 AutoNumber 컨트롤과 번호가 유지되어야 한다"
+    );
 }
 
 #[test]
@@ -14,6 +1548,27 @@ fn test_empty_document_info() {
     let info = doc.get_document_info();
     assert!(info.contains("\"pageCount\":1"));
     assert!(info.contains("\"encrypted\":false"));
+}
+
+#[test]
+fn test_document_info_exposes_non_embedded_font_substitutions() {
+    let mut doc = HwpDocument::create_empty();
+    doc.document.doc_info.font_faces = vec![vec![crate::model::style::Font {
+        name: "정부상징 부처명_16040911".to_string(),
+        alt_type: 1,
+        subst_font: Some(crate::model::style::SubstFont {
+            face: "한컴바탕".to_string(),
+            font_type: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }]];
+
+    let info: Value = serde_json::from_str(&doc.get_document_info()).expect("document info JSON");
+    assert_eq!(
+        info["fontSubstitutions"],
+        serde_json::json!([["정부상징 부처명_16040911", "한컴바탕"]])
+    );
 }
 
 #[test]
@@ -47,6 +1602,198 @@ fn test_page_out_of_range() {
 }
 
 #[test]
+fn test_page_layer_tree_export_uses_schema_contract() {
+    let doc = HwpDocument::create_empty();
+    let json = doc
+        .get_page_layer_tree_native(0)
+        .expect("empty document layer tree should export");
+    let parsed: Value = serde_json::from_str(&json).expect("PageLayerTree JSON");
+
+    assert_eq!(
+        parsed["schemaVersion"].as_u64(),
+        Some(LAYER_TREE_SCHEMA.schema_version as u64)
+    );
+    assert_eq!(
+        parsed["resourceTableVersion"].as_u64(),
+        Some(LAYER_TREE_SCHEMA.resource_table_version as u64)
+    );
+    assert_eq!(parsed["unit"].as_str(), Some(LAYER_TREE_SCHEMA.unit));
+    assert_eq!(
+        parsed["coordinateSystem"].as_str(),
+        Some(LAYER_TREE_SCHEMA.coordinate_system)
+    );
+    assert_eq!(parsed["profile"].as_str(), Some("screen"));
+    assert!(parsed["buildOptions"].is_object());
+    assert!(parsed["debugOptions"].is_object());
+    assert!(parsed["outputOptions"].is_object());
+}
+
+#[test]
+fn test_page_layer_tree_export_uses_requested_profile() {
+    let doc = HwpDocument::create_empty();
+    for (profile, expected) in [
+        (RenderProfile::FastPreview, "fastPreview"),
+        (RenderProfile::Screen, "screen"),
+        (RenderProfile::Print, "print"),
+        (RenderProfile::HighQuality, "highQuality"),
+    ] {
+        let json = doc
+            .get_page_layer_tree_with_profile_native(0, profile)
+            .expect("profiled layer tree should export");
+        let parsed: Value = serde_json::from_str(&json).expect("PageLayerTree JSON");
+        assert_eq!(parsed["profile"].as_str(), Some(expected));
+    }
+}
+
+#[test]
+fn test_page_layer_tree_export_preserves_output_options() {
+    let mut doc = HwpDocument::create_empty();
+    doc.set_show_paragraph_marks(true);
+    doc.set_show_control_codes(true);
+    doc.set_show_transparent_borders(true);
+    doc.set_clip_enabled(false);
+    doc.set_debug_overlay(true);
+
+    let json = doc
+        .get_page_layer_tree_native(0)
+        .expect("layer tree should export output options");
+    let parsed: Value = serde_json::from_str(&json).expect("PageLayerTree JSON");
+
+    assert_eq!(
+        parsed["buildOptions"]["showTransparentBorders"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(parsed["buildOptions"]["clipEnabled"].as_bool(), Some(false));
+    assert_eq!(parsed["debugOptions"]["debugOverlay"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["outputOptions"]["showParagraphMarks"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        parsed["outputOptions"]["showControlCodes"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        parsed["outputOptions"]["showTransparentBorders"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        parsed["outputOptions"]["clipEnabled"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        parsed["outputOptions"]["debugOverlay"].as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn test_canvaskit_replay_plan_export_uses_mode_policy() {
+    let doc = HwpDocument::create_empty();
+
+    let default_json = doc
+        .get_canvaskit_replay_plan_native(0, "default")
+        .expect("empty document CanvasKit plan should export");
+    assert!(default_json.contains("\"mode\":\"default\""));
+    assert!(default_json.contains("\"hiddenCanvas2dOverlayAllowed\":false"));
+    assert!(default_json.contains("\"directReplayRequired\":true"));
+    assert!(default_json.contains("\"requiredFontFamilies\""));
+    assert!(default_json.contains("\"requiredFontFamiliesComplete\":true"));
+
+    let compat_json = doc
+        .get_canvaskit_replay_plan_native(0, "compat")
+        .expect("compat CanvasKit plan should export");
+    assert!(compat_json.contains("\"mode\":\"compat\""));
+    assert!(compat_json.contains("\"hiddenCanvas2dOverlayAllowed\":false"));
+    assert!(compat_json.contains("\"directReplayRequired\":true"));
+
+    let invalid = doc.get_canvaskit_replay_plan_native(0, "canvas2d");
+    let error = invalid.expect_err("unsupported CanvasKit replay mode should fail");
+    let message = error.to_string();
+    assert!(message.contains("canvas2d"));
+    assert!(message.contains("allowed modes: default, compat"));
+}
+
+#[test]
+fn test_empty_document_canvaskit_preflight_api_schema() {
+    let doc = HwpDocument::create_empty();
+
+    let json = doc
+        .get_canvaskit_document_preflight("default", "screen")
+        .expect("empty document CanvasKit preflight should export");
+    let parsed: Value = serde_json::from_str(&json).expect("CanvasKit preflight JSON");
+
+    assert_eq!(parsed["schemaVersion"].as_u64(), Some(1));
+    assert_eq!(parsed["mode"].as_str(), Some("default"));
+    assert_eq!(parsed["profile"].as_str(), Some("screen"));
+    assert!(matches!(
+        parsed["status"].as_str(),
+        Some("eligible" | "ineligible" | "incomplete")
+    ));
+    assert!(parsed["eligible"].is_boolean());
+    assert!(parsed["complete"].is_boolean());
+    assert_eq!(parsed["pageCount"].as_u64(), Some(1));
+    assert!(parsed["scannedPages"].is_u64());
+    assert!(parsed["scannedWorkUnits"].is_u64());
+    assert_eq!(parsed["limits"]["maxPages"].as_u64(), Some(1_000));
+    assert_eq!(parsed["limits"]["maxWorkUnits"].as_u64(), Some(200_000));
+    assert_eq!(parsed["limits"]["maxBlockers"].as_u64(), Some(32));
+    assert_eq!(
+        parsed["limits"]["maxRequiredFontFamilies"].as_u64(),
+        Some(256)
+    );
+    assert!(parsed["summary"]["totalItems"].is_u64());
+    assert!(parsed["blockers"].is_array());
+    assert!(parsed["requiredFontFamilies"].is_array());
+    assert!(parsed["capabilityDigest"]
+        .as_str()
+        .is_some_and(|digest| digest.len() == 71 && digest.starts_with("blake3:")));
+    assert!(parsed.get("root").is_none());
+    assert!(parsed.get("resources").is_none());
+}
+
+#[test]
+fn test_normalize_canvas_scale_rejects_invalid_page_dimensions() {
+    for (width, height) in [
+        (0.0, 100.0),
+        (100.0, 0.0),
+        (-1.0, 100.0),
+        (100.0, -1.0),
+        (f64::NAN, 100.0),
+        (100.0, f64::NAN),
+        (f64::INFINITY, 100.0),
+        (100.0, f64::INFINITY),
+    ] {
+        assert!(
+            normalize_canvas_scale(width, height, 1.0).is_err(),
+            "invalid page dimensions must fail: {width} x {height}"
+        );
+    }
+}
+
+#[test]
+fn test_normalize_canvas_scale_clamps_request_and_canvas_extent() {
+    assert_eq!(normalize_canvas_scale(100.0, 100.0, 0.0), Ok(1.0));
+    assert_eq!(normalize_canvas_scale(100.0, 100.0, f64::NAN), Ok(1.0));
+    assert_eq!(normalize_canvas_scale(100.0, 100.0, f64::INFINITY), Ok(1.0));
+    assert_eq!(normalize_canvas_scale(100.0, 100.0, 0.1), Ok(0.25));
+    assert_eq!(normalize_canvas_scale(100.0, 100.0, 20.0), Ok(12.0));
+
+    let scale = normalize_canvas_scale(20_000.0, 10_000.0, 1.0)
+        .expect("large finite page should be scaled down");
+    assert!((scale - (16_384.0 / 20_000.0)).abs() < f64::EPSILON);
+}
+
+#[test]
+fn test_scaled_canvas_extent_keeps_fractional_a4_edge() {
+    // A4를 CSS 96dpi 좌표로 환산한 뒤 144dpi(1.5x) bitmap으로 옮기는 경계값이다.
+    // `as u32` 절사 회귀 시 각각 1190 × 1683이 되어 마지막 물리 픽셀이 사라진다.
+    assert_eq!(scaled_canvas_extent(793.700_787, 1.5), 1191);
+    assert_eq!(scaled_canvas_extent(1_122.519_685, 1.5), 1684);
+    assert_eq!(scaled_canvas_extent(16_384.25, 1.0), 16_384);
+}
+
+#[test]
 fn test_document_with_paragraphs() {
     use crate::model::document::SectionDef;
     use crate::model::page::PageDef;
@@ -73,30 +1820,28 @@ fn test_document_with_paragraphs() {
             ..Default::default()
         },
         paragraphs: vec![
-            {
-                let mut paragraph_value =
-                    Paragraph::with_text("첫 번째 문단".to_string(), Vec::new(), Vec::new());
-
-                paragraph_value.line_segs = vec![LineSeg {
+            Paragraph {
+                text: "첫 번째 문단".to_string(),
+                line_segs: vec![LineSeg {
                     line_height: 400,
                     baseline_distance: 320,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             },
-            {
-                let mut paragraph_value =
-                    Paragraph::with_text("두 번째 문단".to_string(), Vec::new(), Vec::new());
-
-                paragraph_value.line_segs = vec![LineSeg {
+            Paragraph {
+                text: "두 번째 문단".to_string(),
+                line_segs: vec![LineSeg {
                     line_height: 400,
                     baseline_distance: 320,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             },
         ],
+        trailing_lists: None,
         raw_stream: None,
+        raw_provenance: None,
     });
     doc.set_document(document);
 
@@ -193,7 +1938,7 @@ fn create_doc_with_table() -> HwpDocument {
         ..Default::default()
     };
 
-    let table = Table {
+    let mut table = Table {
         row_count: 2,
         col_count: 2,
         padding: Padding {
@@ -210,18 +1955,16 @@ fn create_doc_with_table() -> HwpDocument {
                 row_span: 1,
                 width: 21000,
                 height: 3000,
-                paragraphs: vec![{
-                    let mut paragraph_value =
-                        Paragraph::with_text("셀A".to_string(), make_char_offsets("셀A"), Vec::new());
-
-                    paragraph_value.char_count = 2;
-
-                    paragraph_value.line_segs = vec![LineSeg {
+                paragraphs: vec![Paragraph {
+                    text: "셀A".to_string(),
+                    char_count: 2,
+                    char_offsets: make_char_offsets("셀A"),
+                    line_segs: vec![LineSeg {
                         line_height: 400,
                         baseline_distance: 320,
                         ..Default::default()
-                    }];
-                    paragraph_value
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -232,18 +1975,16 @@ fn create_doc_with_table() -> HwpDocument {
                 row_span: 1,
                 width: 21000,
                 height: 3000,
-                paragraphs: vec![{
-                    let mut paragraph_value =
-                        Paragraph::with_text("셀B".to_string(), make_char_offsets("셀B"), Vec::new());
-
-                    paragraph_value.char_count = 2;
-
-                    paragraph_value.line_segs = vec![LineSeg {
+                paragraphs: vec![Paragraph {
+                    text: "셀B".to_string(),
+                    char_count: 2,
+                    char_offsets: make_char_offsets("셀B"),
+                    line_segs: vec![LineSeg {
                         line_height: 400,
                         baseline_distance: 320,
                         ..Default::default()
-                    }];
-                    paragraph_value
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -254,18 +1995,16 @@ fn create_doc_with_table() -> HwpDocument {
                 row_span: 1,
                 width: 21000,
                 height: 3000,
-                paragraphs: vec![{
-                    let mut paragraph_value =
-                        Paragraph::with_text("셀C".to_string(), make_char_offsets("셀C"), Vec::new());
-
-                    paragraph_value.char_count = 2;
-
-                    paragraph_value.line_segs = vec![LineSeg {
+                paragraphs: vec![Paragraph {
+                    text: "셀C".to_string(),
+                    char_count: 2,
+                    char_offsets: make_char_offsets("셀C"),
+                    line_segs: vec![LineSeg {
                         line_height: 400,
                         baseline_distance: 320,
                         ..Default::default()
-                    }];
-                    paragraph_value
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -276,36 +2015,33 @@ fn create_doc_with_table() -> HwpDocument {
                 row_span: 1,
                 width: 21000,
                 height: 3000,
-                paragraphs: vec![{
-                    let mut paragraph_value =
-                        Paragraph::with_text("셀D".to_string(), make_char_offsets("셀D"), Vec::new());
-
-                    paragraph_value.char_count = 2;
-
-                    paragraph_value.line_segs = vec![LineSeg {
+                paragraphs: vec![Paragraph {
+                    text: "셀D".to_string(),
+                    char_count: 2,
+                    char_offsets: make_char_offsets("셀D"),
+                    line_segs: vec![LineSeg {
                         line_height: 400,
                         baseline_distance: 320,
                         ..Default::default()
-                    }];
-                    paragraph_value
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
         ],
         ..Default::default()
     };
+    table.rebuild_grid();
 
-    let parent_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.controls = vec![Control::Table(Box::new(table))];
-
-        paragraph_value.line_segs = vec![LineSeg {
+    let parent_para = Paragraph {
+        text: String::new(),
+        controls: vec![Control::Table(Box::new(table))],
+        line_segs: vec![LineSeg {
             line_height: 400,
             baseline_distance: 320,
             ..Default::default()
-        }];
-        paragraph_value
+        }],
+        ..Default::default()
     };
 
     document.sections.push(Section {
@@ -314,7 +2050,97 @@ fn create_doc_with_table() -> HwpDocument {
             ..Default::default()
         },
         paragraphs: vec![parent_para],
+        trailing_lists: None,
         raw_stream: None,
+        raw_provenance: None,
+    });
+    doc.set_document(document);
+    doc
+}
+
+/// #2424 page-count commit 검증용: 한 쪽에 거의 차는 1열 RowBreak 표.
+/// 마지막 cell의 줄 수만 늘리면 표 continuation이 한 쪽 더 필요해진다.
+fn create_doc_with_page_count_boundary_table() -> HwpDocument {
+    use crate::model::control::Control;
+    use crate::model::document::SectionDef;
+    use crate::model::page::PageDef;
+    use crate::model::table::{Cell, Table, TablePageBreak};
+    use crate::model::Padding;
+
+    let mut doc = HwpDocument::create_empty();
+    let mut document = Document::default();
+    let page_def = PageDef {
+        width: 59528,
+        height: 84188,
+        margin_left: 8504,
+        margin_right: 8504,
+        margin_top: 5669,
+        margin_bottom: 4252,
+        margin_header: 4252,
+        margin_footer: 4252,
+        ..Default::default()
+    };
+    let row_count = 13u16;
+    let mut cells = Vec::with_capacity(row_count as usize);
+    for row in 0..row_count {
+        let text = if row + 1 == row_count {
+            "가"
+        } else {
+            "고정"
+        };
+        cells.push(Cell {
+            row,
+            col: 0,
+            row_span: 1,
+            col_span: 1,
+            width: if row + 1 == row_count { 2_200 } else { 42_000 },
+            height: if row + 1 == row_count { 600 } else { 5_250 },
+            paragraphs: vec![Paragraph {
+                text: text.to_string(),
+                char_count: text.chars().count() as u32,
+                char_offsets: make_char_offsets(text),
+                line_segs: vec![LineSeg {
+                    line_height: 400,
+                    baseline_distance: 320,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let mut table = Table {
+        row_count,
+        col_count: 1,
+        page_break: TablePageBreak::RowBreak,
+        padding: Padding {
+            left: 100,
+            right: 100,
+            top: 100,
+            bottom: 100,
+        },
+        cells,
+        ..Default::default()
+    };
+    table.rebuild_grid();
+    let parent_para = Paragraph {
+        controls: vec![Control::Table(Box::new(table))],
+        line_segs: vec![LineSeg {
+            line_height: 400,
+            baseline_distance: 320,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    document.sections.push(Section {
+        section_def: SectionDef {
+            page_def,
+            ..Default::default()
+        },
+        paragraphs: vec![parent_para],
+        trailing_lists: None,
+        raw_stream: None,
+        raw_provenance: None,
     });
     doc.set_document(document);
     doc
@@ -328,12 +2154,661 @@ fn test_insert_text_in_cell() {
     let json = result.unwrap();
     assert!(json.contains("\"ok\":true"));
     assert!(json.contains("\"charOffset\":3"));
+    assert!(
+        !json.contains("cellFlowChanged"),
+        "immediate insert response schema must remain unchanged"
+    );
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
-        assert_eq!(table.cells[0].paragraphs[0].text(), "셀추가A");
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[0].paragraphs[0].text, "셀추가A");
     } else {
         panic!("표 컨트롤을 찾을 수 없음");
     }
+}
+
+#[test]
+fn issue2424_deferred_delete_preserves_immediate_schema_and_tracks_ime_revision() {
+    let mut immediate = create_doc_with_table();
+    let immediate_raw = immediate
+        .delete_text_in_cell_native(0, 0, 0, 0, 0, 1, 1)
+        .expect("immediate cell delete");
+    let immediate_result: Value =
+        serde_json::from_str(&immediate_raw).expect("immediate delete json");
+    assert_eq!(immediate_result["charOffset"], 1);
+    assert!(
+        immediate_result.get("cellFlowChanged").is_none(),
+        "existing immediate response schema must remain unchanged"
+    );
+
+    let mut doc = create_doc_with_table();
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 1, "ㅎ")
+        .expect("first IME insert");
+    let first_revision = doc
+        .deferred_pagination_descriptor
+        .as_ref()
+        .expect("first IME descriptor")
+        .revision;
+
+    let delete_raw = doc
+        .delete_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 1, 1)
+        .expect("IME replacement delete");
+    let delete_result: Value = serde_json::from_str(&delete_raw).expect("deferred delete json");
+    assert_eq!(delete_result["charOffset"], 1);
+    assert!(delete_result["cellFlowChanged"].is_boolean());
+    let delete_revision = doc
+        .deferred_pagination_descriptor
+        .as_ref()
+        .expect("delete descriptor")
+        .revision;
+    assert!(delete_revision > first_revision);
+
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 1, "하")
+        .expect("second IME insert");
+    let final_descriptor = doc
+        .deferred_pagination_descriptor
+        .as_ref()
+        .expect("latest IME descriptor");
+    assert!(final_descriptor.revision > delete_revision);
+    assert_eq!(
+        (
+            final_descriptor.section_index,
+            final_descriptor.para_index,
+            final_descriptor.control_index,
+            final_descriptor.cell_index,
+            final_descriptor.cell_para_index,
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => assert_eq!(table.cells[0].paragraphs[0].text, "셀하A"),
+        other => panic!("table control expected: {other:?}"),
+    }
+
+    doc.flush_deferred_pagination().expect("IME output barrier");
+    assert!(doc.deferred_pagination_descriptor.is_none());
+}
+
+#[test]
+fn issue2424_page_count_is_held_until_shadow_layout_commits() {
+    let mut doc = create_doc_with_page_count_boundary_table();
+    let initial_page_count = doc.page_count();
+    assert_eq!(initial_page_count, 1, "fixture must begin on one page");
+
+    let inserted = "가".repeat(48);
+    let edit_raw = doc
+        .insert_text_in_cell_native_deferred_pagination(0, 0, 0, 12, 0, 1, &inserted)
+        .expect("deferred boundary insert");
+    let edit: Value = serde_json::from_str(&edit_raw).expect("edit json");
+    assert_eq!(edit["cellFlowChanged"], true, "fixture must add cell lines");
+    assert_eq!(
+        doc.page_count(),
+        initial_page_count,
+        "deferred edit must keep the public page count"
+    );
+
+    let begin = doc.core.begin_deferred_pagination(1);
+    assert_eq!(begin.state, DeferredPaginationJobState::Pending);
+    assert_eq!(begin.page_count, initial_page_count);
+
+    let completed = loop {
+        let step = doc.core.step_deferred_pagination(1);
+        match step.state {
+            DeferredPaginationJobState::Pending => {
+                assert_eq!(
+                    step.page_count, initial_page_count,
+                    "incomplete shadow fragments must not publish a page count"
+                );
+            }
+            DeferredPaginationJobState::Complete => break step,
+            state => panic!("unexpected shadow status: {state:?}"),
+        }
+    };
+    assert!(
+        completed.page_count > initial_page_count,
+        "final shadow commit must publish the added page: {completed:?}"
+    );
+    assert_eq!(doc.page_count(), completed.page_count);
+}
+
+#[test]
+fn deferred_cell_replace_applies_ime_atomically() {
+    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn contains_text(node: &RenderNode, needle: &str) -> bool {
+        if let RenderNodeType::TextRun(run) = &node.node_type {
+            if run.text.contains(needle) {
+                return true;
+            }
+        }
+        node.children
+            .iter()
+            .any(|child| contains_text(child, needle))
+    }
+
+    let mut doc = create_doc_with_table();
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, "ㅎ")
+        .expect("seed composition");
+    doc.build_page_render_tree(0).expect("warm page tree");
+
+    let raw = doc
+        .replace_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, 1, "하")
+        .expect("atomic composition replace");
+    let result: Value = serde_json::from_str(&raw).expect("replace result json");
+
+    assert_eq!(result["charOffset"].as_u64(), Some(3));
+    assert_eq!(result["cellFlowChanged"].as_bool(), Some(false));
+    match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => {
+            let para = &table.cells[0].paragraphs[0];
+            assert_eq!(para.text, "셀A하");
+            assert_eq!(para.char_count, 3);
+            assert_eq!(para.char_offsets, make_char_offsets("셀A하"));
+        }
+        other => panic!("table control expected: {other:?}"),
+    }
+
+    let transient_tree = doc.build_page_render_tree(0).expect("transient page tree");
+    assert!(
+        contains_text(&transient_tree.root, "하"),
+        "warm page tree must expose the final composition before pagination"
+    );
+    assert_eq!(doc.event_log.len(), 2, "seed insert + atomic replace");
+    assert!(matches!(
+        doc.event_log.last(),
+        Some(crate::model::event::DocumentEvent::CellTextChanged {
+            section: 0,
+            para: 0,
+            ctrl: 0,
+            cell: 0,
+        })
+    ));
+}
+
+#[test]
+fn deferred_cell_replace_reports_real_flow_boundary() {
+    use crate::model::shape::{Caption, CaptionDirection};
+
+    let mut doc = create_doc_with_table();
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => {
+            table.caption = Some(Caption {
+                direction: CaptionDirection::Bottom,
+                width: 2_000,
+                max_width: 2_000,
+                paragraphs: vec![Paragraph {
+                    text: "가".to_string(),
+                    char_count: 1,
+                    char_offsets: make_char_offsets("가"),
+                    line_segs: vec![LineSeg {
+                        line_height: 400,
+                        baseline_distance: 320,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        other => panic!("table control expected: {other:?}"),
+    }
+    doc.reflow_cell_paragraph(0, 0, 0, 65534, 0);
+
+    let raw = doc
+        .replace_text_in_cell_native_deferred_pagination(
+            0,
+            0,
+            0,
+            65534,
+            0,
+            0,
+            1,
+            "가나다라마바사아",
+        )
+        .expect("caption boundary replace");
+    let result: Value = serde_json::from_str(&raw).expect("boundary result json");
+    assert_eq!(result["cellFlowChanged"].as_bool(), Some(true));
+    match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => assert!(
+            table.caption.as_ref().expect("table caption").paragraphs[0]
+                .line_segs
+                .len()
+                > 1,
+            "replacement must cross a line-flow boundary"
+        ),
+        other => panic!("table control expected: {other:?}"),
+    }
+}
+
+#[test]
+fn deferred_cell_replace_preserves_clickhere_range_and_offsets() {
+    let mut doc = create_doc_with_table();
+    let mut legacy = create_doc_with_table();
+    doc.insert_click_here_field_at_in_cell(0, 0, 0, 0, 0, 2, false, "안내", "메모", "이름", true)
+        .expect("insert empty ClickHere");
+    legacy
+        .insert_click_here_field_at_in_cell(0, 0, 0, 0, 0, 2, false, "안내", "메모", "이름", true)
+        .expect("insert legacy empty ClickHere");
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, "ㅎ")
+        .expect("seed field composition");
+    legacy
+        .insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, "ㅎ")
+        .expect("seed legacy field composition");
+    doc.event_log.clear();
+    legacy.event_log.clear();
+
+    doc.replace_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, 1, "하")
+        .expect("replace field composition");
+    legacy
+        .delete_text_in_cell_native(0, 0, 0, 0, 0, 2, 1)
+        .expect("legacy field composition delete");
+    legacy
+        .insert_text_in_cell_native(0, 0, 0, 0, 0, 2, "하")
+        .expect("legacy field composition insert");
+
+    let para = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => &table.cells[0].paragraphs[0],
+        other => panic!("table control expected: {other:?}"),
+    };
+    let legacy_para = match &legacy.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => &table.cells[0].paragraphs[0],
+        other => panic!("legacy table control expected: {other:?}"),
+    };
+    assert_eq!(para.text, "셀A하");
+    assert_eq!(para.char_offsets, legacy_para.char_offsets);
+    assert_eq!(para.field_ranges.len(), 1);
+    assert_eq!(
+        para.field_ranges[0].control_idx,
+        legacy_para.field_ranges[0].control_idx
+    );
+    assert_eq!(
+        para.field_ranges[0].start_char_idx,
+        legacy_para.field_ranges[0].start_char_idx
+    );
+    assert_eq!(
+        para.field_ranges[0].end_char_idx,
+        legacy_para.field_ranges[0].end_char_idx
+    );
+    assert_eq!(para.field_ranges[0].start_char_idx, 2);
+    assert_eq!(para.field_ranges[0].end_char_idx, 3);
+    assert_eq!(
+        doc.event_log.len(),
+        1,
+        "replace emits only final cell state"
+    );
+    assert_eq!(
+        legacy.event_log.len(),
+        2,
+        "legacy delete+insert exposes two intermediate events"
+    );
+}
+
+#[test]
+fn deferred_cell_replace_rejects_invalid_input_before_mutation() {
+    let mut doc = create_doc_with_table();
+    let before = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.cells[0].paragraphs[0].text.clone(),
+        other => panic!("table control expected: {other:?}"),
+    };
+
+    let result = doc.replace_text_in_cell_native_deferred_pagination(
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        1,
+        "가나다라마바사아자",
+    );
+
+    assert!(
+        result.is_err(),
+        "more than eight replacement chars must fail"
+    );
+    match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => assert_eq!(table.cells[0].paragraphs[0].text, before),
+        other => panic!("table control expected: {other:?}"),
+    }
+}
+
+#[test]
+fn issue2214_deferred_table_caption_reports_flow_change() {
+    use crate::model::shape::{Caption, CaptionDirection};
+
+    fn caption_paragraph(doc: &HwpDocument) -> &Paragraph {
+        match &doc.document.sections[0].paragraphs[0].controls[0] {
+            Control::Table(table) => &table.caption.as_ref().expect("table caption").paragraphs[0],
+            other => panic!("table control expected: {other:?}"),
+        }
+    }
+
+    fn relative_flow(paragraph: &Paragraph) -> Option<i64> {
+        let first = paragraph.line_segs.first()?;
+        let last = paragraph.line_segs.last()?;
+        Some(
+            i64::from(last.vertical_pos)
+                + i64::from(last.line_height)
+                + i64::from(last.line_spacing)
+                - i64::from(first.vertical_pos),
+        )
+    }
+
+    let mut doc = create_doc_with_table();
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => {
+            table.caption = Some(Caption {
+                direction: CaptionDirection::Bottom,
+                width: 2_000,
+                max_width: 2_000,
+                paragraphs: vec![Paragraph {
+                    text: "가".to_string(),
+                    char_count: 1,
+                    char_offsets: make_char_offsets("가"),
+                    line_segs: vec![LineSeg {
+                        line_height: 400,
+                        baseline_distance: 320,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        other => panic!("table control expected: {other:?}"),
+    }
+    doc.reflow_cell_paragraph(0, 0, 0, 65534, 0);
+
+    let mut saw_boundary = false;
+    for inserted in 0..32 {
+        let before = relative_flow(caption_paragraph(&doc));
+        let raw = doc
+            .insert_text_in_cell_native_deferred_pagination(0, 0, 0, 65534, 0, 1 + inserted, "가")
+            .expect("deferred caption insert");
+        let after = relative_flow(caption_paragraph(&doc));
+        let result: Value = serde_json::from_str(&raw).expect("caption edit result json");
+        let reported = result["cellFlowChanged"]
+            .as_bool()
+            .expect("caption flow result");
+        assert_eq!(
+            reported,
+            before != after,
+            "caption input {} flow signal",
+            inserted + 1
+        );
+        if reported {
+            saw_boundary = true;
+            assert!(
+                caption_paragraph(&doc).line_segs.len() > 1,
+                "caption flow boundary must add a line"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_boundary,
+        "caption deferred input must report a wrapping flow boundary"
+    );
+}
+
+#[test]
+fn issue2424_deferred_pagination_descriptor_tracks_latest_edit_until_flush() {
+    let mut doc = create_doc_with_table();
+    assert!(doc.deferred_pagination_descriptor.is_none());
+
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 1, "x")
+        .expect("first deferred insert");
+    let first = doc
+        .deferred_pagination_descriptor
+        .clone()
+        .expect("first target descriptor");
+    assert_eq!(first.revision, 1);
+    assert_eq!(
+        (
+            first.section_index,
+            first.para_index,
+            first.control_index,
+            first.cell_index,
+            first.cell_para_index,
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(first.target_first_page, Some(0));
+    assert_ne!(first.table_structure_fingerprint, 0);
+    assert_eq!(
+        doc.deferred_pagination_target_status(&first),
+        crate::document_core::DeferredPaginationTargetStatus::Current
+    );
+
+    // 앞선 입력에서 이미 flow boundary가 있었다고 가정하면 같은 target의 후속 stable
+    // 입력이 descriptor의 pending boundary를 지우면 안 된다.
+    doc.deferred_pagination_descriptor
+        .as_mut()
+        .expect("pending descriptor")
+        .cell_flow_changed = true;
+
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 2, "y")
+        .expect("replacement deferred insert");
+    let second = doc
+        .deferred_pagination_descriptor
+        .as_ref()
+        .expect("replacement target descriptor");
+    assert_eq!(second.revision, 2);
+    assert!(second.cell_flow_changed);
+    assert_eq!(
+        second.table_structure_fingerprint, first.table_structure_fingerprint,
+        "text-only edit must preserve the target table structure"
+    );
+    assert_eq!(
+        doc.deferred_pagination_target_status(&first),
+        crate::document_core::DeferredPaginationTargetStatus::Superseded,
+        "a newer deferred edit must invalidate an older job revision"
+    );
+    let second = second.clone();
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::Current
+    );
+
+    let removed_paragraph = match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.cells[0]
+            .paragraphs
+            .pop()
+            .expect("target cell paragraph"),
+        _ => panic!("target table"),
+    };
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::TargetMissing
+    );
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.cells[0].paragraphs.push(removed_paragraph),
+        _ => panic!("target table"),
+    }
+
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.row_count = table.row_count.saturating_add(1),
+        _ => panic!("target table"),
+    }
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::StructureChanged
+    );
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.row_count = table.row_count.saturating_sub(1),
+        _ => panic!("target table"),
+    }
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::Current
+    );
+
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => table.cells[0].paragraphs[0]
+            .controls
+            .push(Control::Bookmark(Default::default())),
+        _ => panic!("target table"),
+    }
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::StructureChanged,
+        "cell paragraph control structure changes must invalidate the descriptor"
+    );
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Table(table) => {
+            table.cells[0].paragraphs[0].controls.pop();
+        }
+        _ => panic!("target table"),
+    }
+    assert_eq!(
+        doc.deferred_pagination_target_status(&second),
+        crate::document_core::DeferredPaginationTargetStatus::Current
+    );
+
+    let third_raw = doc
+        .insert_text_in_cell_native_deferred_pagination(0, 0, 0, 1, 0, 0, "z")
+        .expect("different target deferred insert");
+    let third_result: Value = serde_json::from_str(&third_raw).expect("different target result");
+    let third = doc
+        .deferred_pagination_descriptor
+        .as_ref()
+        .expect("different target descriptor");
+    assert_eq!(third.revision, 3);
+    assert_eq!(third.cell_index, 1);
+    assert_eq!(
+        third.cell_flow_changed,
+        third_result["cellFlowChanged"].as_bool().unwrap(),
+        "a different target must not inherit the previous flow signal"
+    );
+
+    doc.flush_deferred_pagination().expect("full flush");
+    assert!(
+        doc.deferred_pagination_descriptor.is_none(),
+        "successful full pagination must consume the pending descriptor"
+    );
+}
+
+#[test]
+fn issue2308_deferred_cell_edit_uses_path_revision_without_section_invalidation() {
+    use crate::renderer::render_normalization::RenderPathEntry;
+
+    let mut doc = create_doc_with_table();
+    let section_revision_before = doc.render_normalization.section_revisions[0];
+
+    doc.insert_text_in_cell_native_deferred_pagination(0, 0, 0, 0, 0, 1, "가")
+        .expect("deferred table-cell insert");
+
+    assert_eq!(
+        doc.render_normalization.section_revisions[0], section_revision_before,
+        "a structure-stable cell edit must not invalidate the section projection"
+    );
+    let revision = doc
+        .render_normalization
+        .path_revisions
+        .iter()
+        .find_map(|(path, revision)| match path.entries.as_slice() {
+            [RenderPathEntry::TableCell {
+                control_index: 0,
+                cell_index: 0,
+                paragraph_index: 0,
+            }] => Some(*revision),
+            _ => None,
+        });
+    assert_eq!(revision, Some(1), "the edited logical path revision");
+}
+
+#[test]
+fn issue2308_immediate_edit_rederives_existing_compat_projection() {
+    use crate::model::image::Picture;
+    use crate::model::shape::{CommonObjAttr, TextWrap};
+
+    fn floating_picture() -> Control {
+        Control::Picture(Box::new(Picture {
+            common: CommonObjAttr {
+                width: 20_000,
+                height: 50_000,
+                text_wrap: TextWrap::Square,
+                allow_overlap: false,
+                treat_as_char: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+    }
+
+    let mut doc = create_doc_with_table();
+    let Control::Table(table) = &mut doc.document.sections[0].paragraphs[0].controls[0] else {
+        panic!("table control");
+    };
+    table.cells[0].paragraphs[0] = Paragraph {
+        controls: vec![floating_picture(), floating_picture()],
+        line_segs: vec![LineSeg {
+            line_height: 400,
+            baseline_distance: 320,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let document = doc.document.clone();
+    doc.set_document(document);
+    assert!(
+        doc.render_normalization.sections[0].is_some(),
+        "the synthetic cell image stack must create a #2004 compatibility projection"
+    );
+    let revision_before = doc.render_normalization.section_revisions[0];
+
+    doc.insert_text_in_cell_native(0, 0, 0, 0, 0, 0, "x")
+        .expect("immediate edit in a projected cell");
+
+    assert_ne!(
+        doc.render_normalization.section_revisions[0], revision_before,
+        "an existing compatibility projection must be invalidated"
+    );
+    assert!(
+        doc.render_normalization.sections[0].is_none(),
+        "visible source text removes the stack gate, so no stale projection may survive"
+    );
+}
+
+#[test]
+fn issue2214_invalid_shape_cell_index_does_not_mutate_text() {
+    let mut doc = HwpDocument::create_empty();
+    let inserted = doc
+        .create_shape_control_native(
+            0,
+            0,
+            0,
+            21_600,
+            7_200,
+            0,
+            0,
+            true,
+            "TopAndBottom",
+            "textbox",
+            false,
+            false,
+            &[],
+        )
+        .expect("create textbox shape");
+    let inserted: Value = serde_json::from_str(&inserted).expect("shape result json");
+    let para_idx = inserted["paraIdx"].as_u64().expect("shape paraIdx") as usize;
+    let control_idx = inserted["controlIdx"].as_u64().expect("shape controlIdx") as usize;
+    let before = doc
+        .get_cell_paragraph_ref(0, para_idx, control_idx, 0, 0)
+        .expect("textbox paragraph")
+        .text
+        .clone();
+
+    let result =
+        doc.insert_text_in_cell_native_deferred_pagination(0, para_idx, control_idx, 1, 0, 0, "x");
+
+    assert!(result.is_err(), "nonzero Shape cell index must fail");
+    assert_eq!(
+        doc.get_cell_paragraph_ref(0, para_idx, control_idx, 0, 0)
+            .expect("textbox paragraph after invalid call")
+            .text,
+        before,
+        "invalid Shape cell index must fail before mutation"
+    );
 }
 
 #[test]
@@ -344,449 +2819,117 @@ fn test_delete_text_in_cell() {
     let json = result.unwrap();
     assert!(json.contains("\"ok\":true"));
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
-        assert_eq!(table.cells[1].paragraphs[0].text(), "B");
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[1].paragraphs[0].text, "B");
     } else {
         panic!("표 컨트롤을 찾을 수 없음");
     }
 }
 
 #[test]
-fn test_tac_1x1_cell_growth_recomposes_parent_line_height() {
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
+fn test_table_transpose_clipboard_native_api() {
+    let mut doc = create_doc_with_table();
+    assert!(!doc.has_table_transpose_clipboard_native());
 
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-
-    doc.insert_text_native(0, 0, 0, "A").unwrap();
-    let result = doc
-        .create_table_ex_native(0, 0, 1, 1, 1, true, Some(&[20000]))
+    let copy = doc
+        .copy_table_cells_transposed_native(0, 0, 0, 0, 0, 1, 1)
         .unwrap();
-    let control_idx = {
-        let pattern = "\"controlIdx\":";
-        let start = result.find(pattern).unwrap() + pattern.len();
-        let end = result[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(result.len());
-        result[start..end].parse::<usize>().unwrap()
-    };
+    let copy_json: Value = serde_json::from_str(&copy).unwrap();
+    assert_eq!(copy_json["ok"], true);
+    assert_eq!(copy_json["sourceRows"], 2);
+    assert_eq!(copy_json["sourceCols"], 2);
+    assert!(doc.has_table_transpose_clipboard_native());
 
-    let before_height = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
-    {
-        Some(Control::Table(table)) => table.common.height,
-        _ => panic!("1x1 TAC 표를 찾을 수 없음"),
-    };
-
-    doc.split_paragraph_in_cell_native(0, 0, control_idx, 0, 0, 0)
+    let paste = doc
+        .paste_table_cells_transposed_native(0, 0, 0, 0, 0)
         .unwrap();
+    let paste_json: Value = serde_json::from_str(&paste).unwrap();
+    assert_eq!(paste_json["ok"], true);
+    assert_eq!(paste_json["targetRows"], 2);
+    assert_eq!(paste_json["targetCols"], 2);
 
-    let after_height = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
-    {
-        Some(Control::Table(table)) => table.common.height,
-        _ => panic!("1x1 TAC 표를 찾을 수 없음"),
-    };
-    assert!(
-        after_height > before_height,
-        "셀 내부 문단 증가 시 1x1 표 높이가 늘어나야 함: before={}, after={}",
-        before_height,
-        after_height,
-    );
-
-    let recomposed_line_height = doc.composed[0][0]
-        .lines
-        .first()
-        .map(|line| line.line_height)
-        .unwrap_or_default();
-    assert!(
-        recomposed_line_height >= after_height as i32,
-        "TAC 표 높이 증가 후 부모 문단 line_height가 갱신되어야 함: line={}, table={}",
-        recomposed_line_height,
-        after_height,
-    );
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[0].paragraphs[0].text, "셀A");
+        assert_eq!(table.cells[1].paragraphs[0].text, "셀C");
+        assert_eq!(table.cells[2].paragraphs[0].text, "셀B");
+        assert_eq!(table.cells[3].paragraphs[0].text, "셀D");
+    } else {
+        panic!("표 컨트롤을 찾을 수 없음");
+    }
+    assert!(matches!(
+        doc.event_log.last(),
+        Some(crate::model::event::DocumentEvent::TableCellsTransposed {
+            section: 0,
+            para: 0,
+            ctrl: 0,
+        })
+    ));
 }
 
 #[test]
-fn test_tac_1x1_cell_resize_reflows_parent_line_height() {
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
+fn test_table_transpose_in_place_native_api() {
+    let mut doc = create_doc_with_table();
 
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
+    let result = doc.transpose_table_cells_in_place_native(0, 0, 0).unwrap();
+    let json: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["sourceRows"], 2);
+    assert_eq!(json["sourceCols"], 2);
+    assert_eq!(json["targetRows"], 2);
+    assert_eq!(json["targetCols"], 2);
 
-    doc.insert_text_native(0, 0, 0, "A").unwrap();
-    let result = doc
-        .create_table_ex_native(0, 0, 1, 1, 1, true, Some(&[20000]))
-        .unwrap();
-    let control_idx = {
-        let pattern = "\"controlIdx\":";
-        let start = result.find(pattern).unwrap() + pattern.len();
-        let end = result[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(result.len());
-        result[start..end].parse::<usize>().unwrap()
-    };
-
-    let before_height = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
-    {
-        Some(Control::Table(table)) => table.common.height,
-        _ => panic!("1x1 TAC 표를 찾을 수 없음"),
-    };
-
-    doc.resize_table_cells_native(0, 0, control_idx, r#"[{"cellIdx":0,"heightDelta":3000}]"#)
-        .unwrap();
-
-    let after_height = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
-    {
-        Some(Control::Table(table)) => table.common.height,
-        _ => panic!("1x1 TAC 표를 찾을 수 없음"),
-    };
-    assert!(
-        after_height > before_height,
-        "셀 높이 resize 후 표 높이가 늘어나야 함: before={}, after={}",
-        before_height,
-        after_height,
-    );
-
-    let recomposed_line_height = doc.composed[0][0]
-        .lines
-        .first()
-        .map(|line| line.line_height)
-        .unwrap_or_default();
-    assert!(
-        recomposed_line_height >= after_height as i32,
-        "TAC 표 height resize 후 부모 문단 line_height가 갱신되어야 함: line={}, table={}",
-        recomposed_line_height,
-        after_height,
-    );
+    assert_eq!(doc.document.sections[0].paragraphs.len(), 1);
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.row_count, 2);
+        assert_eq!(table.col_count, 2);
+        assert_eq!(table.cells[0].paragraphs[0].text, "셀A");
+        assert_eq!(table.cells[1].paragraphs[0].text, "셀C");
+        assert_eq!(table.cells[2].paragraphs[0].text, "셀B");
+        assert_eq!(table.cells[3].paragraphs[0].text, "셀D");
+    } else {
+        panic!("행/열이 바뀐 기존 표 컨트롤을 찾을 수 없음");
+    }
 }
 
 #[test]
-fn test_tac_table_reflow_uses_row_height_when_common_height_is_stale() {
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-
-    doc.insert_text_native(0, 0, 0, "A").unwrap();
-    let result = doc
-        .create_table_ex_native(0, 0, 1, 1, 1, true, Some(&[20000]))
+fn test_table_transpose_paste_as_new_table_native_api() {
+    let mut doc = create_doc_with_table();
+    doc.copy_table_cells_transposed_native(0, 0, 0, 0, 0, 1, 1)
         .unwrap();
-    let control_idx = {
-        let pattern = "\"controlIdx\":";
-        let start = result.find(pattern).unwrap() + pattern.len();
-        let end = result[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(result.len());
-        result[start..end].parse::<usize>().unwrap()
-    };
 
-    let row_height_sum = {
-        let table = match doc.mutate_document().sections[0].paragraphs[0]
-            .controls
-            .get_mut(control_idx)
-        {
-            Some(Control::Table(table)) => table,
-            _ => panic!("TAC 표를 찾을 수 없음"),
-        };
-        table.cells[0].height = 20_000;
-        let row_height_sum = table.get_row_heights().iter().sum::<u32>();
-        assert!(row_height_sum > 400, "테스트 표는 높은 행을 가져야 함");
-        table.common.height = 400;
-        if table.raw_ctrl_data.len() >= 16 {
-            table.raw_ctrl_data[12..16].copy_from_slice(&400u32.to_le_bytes());
-        }
-        row_height_sum
-    };
-
-    doc.insert_text_native(0, 0, 0, "B").unwrap();
-
-    let recomposed_line_height = doc.composed[0][0]
-        .lines
-        .first()
-        .map(|line| line.line_height)
-        .unwrap_or_default();
-    assert!(
-        recomposed_line_height >= row_height_sum as i32,
-        "common.height가 낮아도 TAC 표 reflow는 row height 합산을 반영해야 함: line={}, rows={}",
-        recomposed_line_height,
-        row_height_sum,
-    );
-}
-
-#[test]
-fn test_resize_table_cells_batch_updates_multiple_cells_and_reflows() {
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-
-    doc.insert_text_native(0, 0, 0, "A").unwrap();
-    let result = doc
-        .create_table_ex_native(0, 0, 1, 2, 2, true, Some(&[9000, 11000]))
+    let paste = doc
+        .paste_table_cells_transposed_as_new_table_native(0, 0, 0)
         .unwrap();
-    let control_idx = {
-        let pattern = "\"controlIdx\":";
-        let start = result.find(pattern).unwrap() + pattern.len();
-        let end = result[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(result.len());
-        result[start..end].parse::<usize>().unwrap()
-    };
+    let paste_json: Value = serde_json::from_str(&paste).unwrap();
+    assert_eq!(paste_json["ok"], true);
+    assert_eq!(paste_json["paraIdx"], 1);
+    assert_eq!(paste_json["controlIdx"], 0);
+    assert_eq!(paste_json["targetRows"], 2);
+    assert_eq!(paste_json["targetCols"], 2);
 
-    let (
-        before_cell0_width,
-        before_cell3_width,
-        before_cell0_height,
-        before_cell3_height,
-        before_table_height,
-    ) = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
+    if let Some(Control::Table(source_table)) =
+        doc.document.sections[0].paragraphs[0].controls.first()
     {
-        Some(Control::Table(table)) => (
-            table.cells[0].width,
-            table.cells[3].width,
-            table.cells[0].height,
-            table.cells[3].height,
-            table.common.height,
-        ),
-        _ => panic!("2x2 TAC 표를 찾을 수 없음"),
-    };
+        assert_eq!(source_table.cells[0].paragraphs[0].text, "셀A");
+        assert_eq!(source_table.cells[1].paragraphs[0].text, "셀B");
+        assert_eq!(source_table.cells[2].paragraphs[0].text, "셀C");
+        assert_eq!(source_table.cells[3].paragraphs[0].text, "셀D");
+    } else {
+        panic!("원본 표 컨트롤을 찾을 수 없음");
+    }
 
-    doc.resize_table_cells_native(
-        0,
-        0,
-        control_idx,
-        r#"[{"cellIdx":0,"widthDelta":1500,"heightDelta":2500},{"cellIdx":3,"widthDelta":2000,"heightDelta":3500}]"#,
-    )
-    .unwrap();
-
-    let (
-        after_cell0_width,
-        after_cell3_width,
-        after_cell0_height,
-        after_cell3_height,
-        after_table_height,
-    ) = match doc.document().sections[0].paragraphs[0]
-        .controls
-        .get(control_idx)
+    if let Some(Control::Table(target_table)) =
+        doc.document.sections[0].paragraphs[1].controls.first()
     {
-        Some(Control::Table(table)) => (
-            table.cells[0].width,
-            table.cells[3].width,
-            table.cells[0].height,
-            table.cells[3].height,
-            table.common.height,
-        ),
-        _ => panic!("2x2 TAC 표를 찾을 수 없음"),
-    };
-
-    assert_eq!(after_cell0_width, before_cell0_width + 1500);
-    assert_eq!(after_cell3_width, before_cell3_width + 2000);
-    assert!(after_cell0_height >= before_cell0_height + 2500);
-    assert!(after_cell3_height >= before_cell3_height + 3500);
-    assert!(
-        after_table_height > before_table_height,
-        "여러 셀 높이 resize 후 표 높이가 늘어나야 함: before={}, after={}",
-        before_table_height,
-        after_table_height,
-    );
-
-    let recomposed_line_height = doc.composed[0][0]
-        .lines
-        .first()
-        .map(|line| line.line_height)
-        .unwrap_or_default();
-    assert!(
-        recomposed_line_height >= after_table_height as i32,
-        "여러 셀 batch resize 후 부모 문단 line_height가 갱신되어야 함: line={}, table={}",
-        recomposed_line_height,
-        after_table_height,
-    );
-}
-
-#[test]
-fn test_inline_picture_merge_reflows_parent_line_height() {
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-    let picture_height = 9000;
-
-    doc.insert_picture_native(
-        0,
-        0,
-        0,
-        b"fake-png-bytes",
-        16000,
-        picture_height,
-        100,
-        60,
-        "png",
-        "inline picture",
-    )
-    .unwrap();
-    doc.insert_text_native(0, 1, 0, "어떤 설비를 말하시는지?")
-        .unwrap();
-    doc.merge_paragraph_native(0, 1).unwrap();
-
-    let para = &doc.document().sections[0].paragraphs[0];
-    assert!(
-        matches!(para.controls.first(), Some(Control::Picture(pic)) if pic.common.treat_as_char),
-        "병합된 문단에 글자처럼 취급되는 그림이 남아 있어야 함",
-    );
-    let line_height = para
-        .line_segs
-        .first()
-        .map(|seg| seg.line_height)
-        .unwrap_or_default();
-    assert!(
-        line_height >= picture_height as i32,
-        "그림 문단과 다음 문단 병합 후 line_height가 그림 높이 이상이어야 함: line={}, picture={}",
-        line_height,
-        picture_height,
-    );
+        assert_eq!(target_table.row_count, 2);
+        assert_eq!(target_table.col_count, 2);
+        assert_eq!(target_table.cells[0].paragraphs[0].text, "셀A");
+        assert_eq!(target_table.cells[1].paragraphs[0].text, "셀C");
+        assert_eq!(target_table.cells[2].paragraphs[0].text, "셀B");
+        assert_eq!(target_table.cells[3].paragraphs[0].text, "셀D");
+    } else {
+        panic!("행/열 바꿈 붙여넣기 표 컨트롤을 찾을 수 없음");
+    }
 }
 
 #[test]
@@ -817,254 +2960,21 @@ fn test_cell_text_layout_contains_cell_info() {
 }
 
 #[test]
-fn test_nested_wrapper_table_text_layout_preserves_full_cell_path() {
-    fn json_usize(json: &str, key: &str) -> usize {
-        let pattern = format!("\"{}\":", key);
-        let start = json.find(&pattern).expect("key exists") + pattern.len();
-        let end = json[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(json.len());
-        json[start..end].parse().expect("number")
-    }
-    fn make_path_json(path: &[(usize, usize, usize)]) -> String {
-        format!(
-            "[{}]",
-            path.iter()
-                .map(|(ci, cei, cpi)| {
-                    format!(
-                        "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
-                        ci, cei, cpi
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-    }
-
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 1000,
-                baseline_distance: 850,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-    let outer_json = doc.create_table_native(0, 0, 0, 1, 1).unwrap();
-    let parent_para = json_usize(&outer_json, "paraIdx");
-    let outer_ctrl = json_usize(&outer_json, "controlIdx");
-    let outer_path = vec![(outer_ctrl, 0, 0)];
-    let outer_path_json = make_path_json(&outer_path);
-
-    let inner_json = doc
-        .create_table_in_cell_by_path_native(0, parent_para, &outer_path_json, 0, 1, 1)
-        .unwrap();
-    let inner_ctrl = json_usize(&inner_json, "controlIdx");
-    let inner_path = vec![(outer_ctrl, 0, 0), (inner_ctrl, 0, 0)];
-    let inner_path_json = make_path_json(&inner_path);
-
-    doc.insert_text_in_cell_by_path(0, parent_para, &inner_path, 0, "중첩셀AI결과")
-        .unwrap();
-
-    let layout = doc.get_page_text_layout_native(0).unwrap();
-    assert!(
-        layout.contains("\"text\":\"중첩셀\"") || layout.contains("\"text\":\"중첩셀AI결과\""),
-        "중첩 표 셀 텍스트가 렌더 레이아웃에 있어야 함: {}",
-        layout,
-    );
-    assert!(
-            layout.contains("\"cellPath\":[{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0},{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0}]"),
-            "1x1 래퍼 표를 건너뛰더라도 중첩 cellPath depth=2가 보존되어야 함: {}",
-            layout,
-        );
-
-    let bboxes = doc.get_table_cell_bboxes_by_path_native(0, parent_para, &inner_path_json);
-    assert!(
-        bboxes.is_ok(),
-        "중첩 표 bbox 조회가 full cellPath로 가능해야 함: {:?}",
-        bboxes.err(),
-    );
-}
-
-#[test]
-fn test_hit_test_nested_table_uses_innermost_cell_after_split_cell_paragraph() {
-    fn json_usize(json: &str, key: &str) -> usize {
-        let pattern = format!("\"{}\":", key);
-        let start = json.find(&pattern).expect("key exists") + pattern.len();
-        let end = json[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(json.len());
-        json[start..end].parse().expect("number")
-    }
-    fn json_f64(json: &str, key: &str) -> f64 {
-        let pattern = format!("\"{}\":", key);
-        let start = json.find(&pattern).expect("key exists") + pattern.len();
-        let end = json[start..]
-            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
-            .map(|idx| start + idx)
-            .unwrap_or(json.len());
-        json[start..end].parse().expect("number")
-    }
-    fn make_path_json(path: &[(usize, usize, usize)]) -> String {
-        format!(
-            "[{}]",
-            path.iter()
-                .map(|(ci, cei, cpi)| {
-                    format!(
-                        "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
-                        ci, cei, cpi
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-    }
-    fn nth_cell_bbox_json(cells_json: &str, nth: usize) -> &str {
-        let mut index = 0usize;
-        let mut start = None;
-        for (pos, ch) in cells_json.char_indices() {
-            if ch == '{' {
-                if index == nth {
-                    start = Some(pos);
-                    break;
-                }
-                index += 1;
-            }
-        }
-        let start = start.expect("bbox object exists");
-        let end = cells_json[start..]
-            .find('}')
-            .map(|i| start + i + 1)
-            .unwrap();
-        &cells_json[start..end]
-    }
-
-    let mut doc = HwpDocument::create_empty();
-    let mut document = Document::default();
-    document.sections.push(Section {
-        section_def: crate::model::document::SectionDef {
-            page_def: crate::model::page::PageDef {
-                width: 59528,
-                height: 84188,
-                margin_left: 8504,
-                margin_right: 8504,
-                margin_top: 5669,
-                margin_bottom: 4252,
-                margin_header: 4252,
-                margin_footer: 4252,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 1000,
-                baseline_distance: 850,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        raw_stream: None,
-    });
-    doc.set_document(document);
-
-    doc.insert_text_native(0, 0, 0, "본문 앞").unwrap();
-    let outer_json = doc.create_table_native(0, 0, 4, 1, 1).unwrap();
-    let parent_para = json_usize(&outer_json, "paraIdx");
-    let outer_ctrl = json_usize(&outer_json, "controlIdx");
-    let outer_path = vec![(outer_ctrl, 0, 0)];
-    doc.insert_text_in_cell_by_path(0, parent_para, &outer_path, 0, "첫 문단 텍스트")
-        .unwrap();
-    let split_json = doc
-        .split_paragraph_in_cell_by_path(
-            0,
-            parent_para,
-            &outer_path,
-            "첫 문단 텍스트".chars().count(),
-        )
-        .unwrap();
-    let split_cell_para_idx = json_usize(&split_json, "cellParaIndex");
-    let outer_second_para_path = vec![(outer_ctrl, 0, split_cell_para_idx)];
-    let outer_second_para_path_json = make_path_json(&outer_second_para_path);
-
-    let nested_json = doc
-        .create_table_in_cell_by_path_native(0, parent_para, &outer_second_para_path_json, 0, 1, 2)
-        .unwrap();
-    let nested_ctrl = json_usize(&nested_json, "controlIdx");
-    let first_inner_path = vec![(outer_ctrl, 0, split_cell_para_idx), (nested_ctrl, 0, 0)];
-    let second_inner_path = vec![(outer_ctrl, 0, split_cell_para_idx), (nested_ctrl, 1, 0)];
-    let first_inner_path_json = make_path_json(&first_inner_path);
-    doc.insert_text_in_cell_by_path(0, parent_para, &first_inner_path, 0, "A")
-        .unwrap();
-    doc.insert_text_in_cell_by_path(0, parent_para, &second_inner_path, 0, "B")
-        .unwrap();
-
-    let bboxes = doc
-        .get_table_cell_bboxes_by_path_native(0, parent_para, &first_inner_path_json)
-        .unwrap();
-    let first_box = nth_cell_bbox_json(&bboxes, 0);
-    let second_box = nth_cell_bbox_json(&bboxes, 1);
-    let first_hit_x = json_f64(first_box, "x") + json_f64(first_box, "w") / 2.0;
-    let first_hit_y = json_f64(first_box, "y") + json_f64(first_box, "h") / 2.0;
-    let second_hit_x = json_f64(second_box, "x") + json_f64(second_box, "w") / 2.0;
-    let second_hit_y = json_f64(second_box, "y") + json_f64(second_box, "h") / 2.0;
-
-    let first_hit = doc.hit_test_native(0, first_hit_x, first_hit_y).unwrap();
-    assert!(
-        first_hit.contains("\"cellPath\":[{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":1},{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0}]"),
-        "첫 번째 안쪽 셀 중앙 클릭은 형제 셀이 아니라 첫 번째 안쪽 셀을 반환해야 함: {}",
-        first_hit,
-    );
-
-    let second_hit = doc.hit_test_native(0, second_hit_x, second_hit_y).unwrap();
-    assert!(
-        second_hit.contains("\"cellPath\":[{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":1},{\"controlIndex\":0,\"cellIndex\":1,\"cellParaIndex\":0}]"),
-        "두 번째 안쪽 셀 중앙 클릭은 두 번째 안쪽 셀을 반환해야 함: {}",
-        second_hit,
-    );
-}
-
-#[test]
 fn test_insert_and_delete_roundtrip_in_cell() {
     let mut doc = create_doc_with_table();
 
     let result = doc.insert_text_in_cell_native(0, 0, 0, 2, 0, 2, "테스트");
     assert!(result.is_ok());
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
-        assert_eq!(table.cells[2].paragraphs[0].text(), "셀C테스트");
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[2].paragraphs[0].text, "셀C테스트");
     }
 
     let result = doc.delete_text_in_cell_native(0, 0, 0, 2, 0, 2, 3);
     assert!(result.is_ok());
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
-        assert_eq!(table.cells[2].paragraphs[0].text(), "셀C");
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[2].paragraphs[0].text, "셀C");
     }
 }
 
@@ -1075,8 +2985,8 @@ fn test_svg_render_with_table_after_cell_edit() {
     doc.insert_text_in_cell_native(0, 0, 0, 3, 0, 2, "수정됨")
         .unwrap();
     // 삽입 후 셀 텍스트 확인
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
-        assert_eq!(table.cells[3].paragraphs[0].text(), "셀D수정됨");
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
+        assert_eq!(table.cells[3].paragraphs[0].text, "셀D수정됨");
     }
     let svg = doc.render_page_svg_native(0);
     assert!(svg.is_ok());
@@ -1138,15 +3048,15 @@ fn test_insert_table_row_below() {
     assert!(json.contains("\"rowCount\":3"));
     assert!(json.contains("\"colCount\":2"));
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
         assert_eq!(table.row_count, 3);
         assert_eq!(table.cells.len(), 6);
         // 원래 첫 행의 셀A는 여전히 행 0
         assert_eq!(table.cells[0].row, 0);
-        assert_eq!(table.cells[0].paragraphs[0].text(), "셀A");
+        assert_eq!(table.cells[0].paragraphs[0].text, "셀A");
         // 새 행은 행 1 (빈 문단)
         assert_eq!(table.cells[2].row, 1);
-        assert!(table.cells[2].paragraphs[0].text().is_empty());
+        assert!(table.cells[2].paragraphs[0].text.is_empty());
     } else {
         panic!("표 컨트롤을 찾을 수 없음");
     }
@@ -1161,7 +3071,7 @@ fn test_insert_table_column_right() {
     assert!(json.contains("\"rowCount\":2"));
     assert!(json.contains("\"colCount\":3"));
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
         assert_eq!(table.col_count, 3);
         assert_eq!(table.cells.len(), 6);
     } else {
@@ -1178,7 +3088,7 @@ fn test_merge_table_cells() {
     let json = result.unwrap();
     assert!(json.contains("\"cellCount\":3")); // 비주 셀 1개 제거
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
         assert_eq!(table.cells.len(), 3); // 비주 셀 제거됨
         let merged = &table.cells[0];
         assert_eq!(merged.col_span, 2);
@@ -1193,7 +3103,7 @@ fn test_split_table_cell() {
     let mut doc = create_doc_with_table();
     // 먼저 병합
     doc.merge_table_cells_native(0, 0, 0, 0, 0, 0, 1).unwrap();
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
         assert_eq!(table.cells.len(), 3);
     }
 
@@ -1203,7 +3113,7 @@ fn test_split_table_cell() {
     let json = result.unwrap();
     assert!(json.contains("\"cellCount\":4"));
 
-    if let Some(Control::Table(table)) = doc.document().sections[0].paragraphs[0].controls.first() {
+    if let Some(Control::Table(table)) = doc.document.sections[0].paragraphs[0].controls.first() {
         assert_eq!(table.cells.len(), 4);
         let cell = &table.cells[0];
         assert_eq!(cell.col_span, 1);
@@ -1213,8 +3123,10 @@ fn test_split_table_cell() {
     }
 }
 
+/// [delete_table_column/split_table_cell stale local-resize] #2832/#2843/#2853과
+/// 동일한 버그 클래스의 마지막 두 인스턴스. Table::delete_column()/split_cell()이
 #[test]
-fn test_merge_then_control_layout_has_colSpan() {
+fn test_merge_then_control_layout_has_col_span() {
     let mut doc = create_doc_with_table();
     // 병합 전: colSpan=1
     let layout_before = doc.get_page_control_layout_native(0).unwrap();
@@ -1455,7 +3367,7 @@ fn test_merge_cells_roundtrip_real_hwp() {
     let orig_data = std::fs::read(orig_path).unwrap();
 
     // 1) 원본 → 수정 없이 라운드트립 (기준선)
-    let mut baseline_doc = HwpDocument::from_bytes(&orig_data).unwrap();
+    let baseline_doc = HwpDocument::from_bytes(&orig_data).unwrap();
     let baseline_exported = baseline_doc.export_hwp_native().unwrap();
 
     // 2) 원본 → 병합 후 내보내기
@@ -1786,7 +3698,7 @@ fn test_compare_user_saved_vs_programmatic() {
     }
 
     // 전체 CFB 파일 비교 (원본 라운드트립 vs 사용자 저장)
-    let mut baseline_doc = HwpDocument::from_bytes(&orig_data).unwrap();
+    let baseline_doc = HwpDocument::from_bytes(&orig_data).unwrap();
     let baseline_data = baseline_doc.export_hwp_native().unwrap();
     eprintln!(
         "\n원본 라운드트립: {}B, 사용자 저장: {}B",
@@ -2027,7 +3939,7 @@ fn test_distribution_reserialization_without_raw_stream() {
 
     // 편집 시나리오 시뮬레이션: raw_stream 제거
     let orig_para_count = doc.document().sections[0].paragraphs.len();
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
     eprintln!("raw_stream 제거 후 재직렬화 테스트");
 
     // raw_stream 보존 경로 (기준)
@@ -2183,7 +4095,7 @@ fn test_web_saved_vs_original_detailed() {
 
     // 현재 코드로 재직렬화 (raw_stream 제거 = 편집 시나리오)
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
     let saved_data = doc.export_hwp_native().unwrap();
     eprintln!(
         "원본: {} bytes, 재직렬화: {} bytes",
@@ -2372,7 +4284,7 @@ fn test_web_saved_vs_original_detailed() {
         let saved_bc = saved_doc.bin_data_content.iter().find(|c| c.id == bc.id);
         match saved_bc {
             Some(sbc) => {
-                if bc.data.len() == sbc.data.len() && bc.data == sbc.data {
+                if bc.data.len() == sbc.data.len() && bc.data.load() == sbc.data.load() {
                     eprintln!(
                         "  ID {}: 동일 ({}B, ext={})",
                         bc.id,
@@ -2404,15 +4316,14 @@ fn test_clipboard_copy_paste_single_paragraph() {
     let mut doc = HwpDocument::create_empty();
     let mut document = Document::default();
     let mut para = Paragraph::default();
-    para.replace_text("Hello World 안녕하세요".to_string());
-    para.char_count = para.text().chars().count() as u32 + 1;
-    para.set_char_offsets(
-        para.text()
-            .chars()
-            .enumerate()
-            .map(|(i, _)| i as u32)
-            .collect(),
-    );
+    para.text = "Hello World 안녕하세요".to_string();
+    para.char_count = para.text.chars().count() as u32 + 1;
+    para.char_offsets = para
+        .text
+        .chars()
+        .enumerate()
+        .map(|(i, _)| i as u32)
+        .collect();
     para.char_shapes = vec![crate::model::paragraph::CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -2443,17 +4354,14 @@ fn test_clipboard_copy_paste_single_paragraph() {
     assert_eq!(doc.get_clipboard_text_native(), "World");
 
     // 문단 끝에 붙여넣기
-    let text_len = doc.document().sections[0].paragraphs[0]
-        .text()
-        .chars()
-        .count();
+    let text_len = doc.document.sections[0].paragraphs[0].text.chars().count();
     let result = doc.paste_internal_native(0, 0, text_len);
     assert!(result.is_ok());
     let json = result.unwrap();
     assert!(json.contains("\"ok\":true"));
 
     // 텍스트 확인
-    let text = &doc.document().sections[0].paragraphs[0].text();
+    let text = &doc.document.sections[0].paragraphs[0].text;
     assert!(text.contains("Hello World 안녕하세요World"));
 }
 
@@ -2464,9 +4372,9 @@ fn test_clipboard_copy_paste_multi_paragraph() {
 
     let make_para = |text: &str| {
         let mut p = Paragraph::default();
-        p.replace_text(text.to_string());
+        p.text = text.to_string();
         p.char_count = text.chars().count() as u32 + 1;
-        p.set_char_offsets(text.chars().enumerate().map(|(i, _)| i as u32).collect());
+        p.char_offsets = text.chars().enumerate().map(|(i, _)| i as u32).collect();
         p.char_shapes = vec![crate::model::paragraph::CharShapeRef {
             start_pos: 0,
             char_shape_id: 0,
@@ -2502,17 +4410,14 @@ fn test_clipboard_copy_paste_multi_paragraph() {
     assert_eq!(clip.paragraphs.len(), 2);
 
     // 세 번째 문단 끝에 붙여넣기
-    let text_len = doc.document().sections[0].paragraphs[2]
-        .text()
-        .chars()
-        .count();
+    let text_len = doc.document.sections[0].paragraphs[2].text.chars().count();
     let result = doc.paste_internal_native(0, 2, text_len);
     assert!(result.is_ok());
     let json = result.unwrap();
     assert!(json.contains("\"ok\":true"));
 
     // 문단 수 증가 확인 (3 → 4: 분할 + 삽입)
-    assert_eq!(doc.document().sections[0].paragraphs.len(), 4);
+    assert_eq!(doc.document.sections[0].paragraphs.len(), 4);
 }
 
 #[test]
@@ -2520,7 +4425,7 @@ fn test_clipboard_copy_control() {
     let mut doc = create_doc_with_table();
 
     // 표 컨트롤 복사
-    let result = doc.copy_control_native(0, 0, 0);
+    let result = doc.copy_control_native(0, 0, &[], 0);
     assert!(result.is_ok());
     let json = result.unwrap();
     assert!(json.contains("[표]"));
@@ -2534,151 +4439,469 @@ fn test_clipboard_copy_control() {
 }
 
 #[test]
-fn test_clipboard_paste_control_uses_requested_target_paragraph() {
+fn test_clipboard_copy_control_cell_path_json_arg() {
+    // [Task #1161] copyControl 래퍼의 cell_path_json 인자: 빈 문자열/"[]" 는 본문.
+    // (에러 경로는 JsValue 를 구성하므로 native 테스트에서 호출 불가 → OK 경로만 검증.
+    //  cell 경로 자체는 tests/issue_1161_copy_picture_in_cell.rs 의 native 테스트로 가드.)
+    let mut doc = create_doc_with_table();
+
+    // 빈 문자열 = 본문 → 표 복사
+    let r_empty = doc.copy_control(0, 0, "", 0);
+    assert!(r_empty.is_ok(), "빈 cell_path_json 본문 복사 실패");
+    assert!(r_empty.unwrap().contains("[표]"));
+
+    // "[]" 도 본문
+    let r_arr = doc.copy_control(0, 0, "[]", 0);
+    assert!(r_arr.is_ok(), "[] cell_path_json 본문 복사 실패");
+    assert!(r_arr.unwrap().contains("[표]"));
+}
+
+/// [Task #1161] 떠 있는 그림(tac=false)을 반복 붙여넣으면 cascade 오프셋이 누적된다.
+fn create_doc_with_floating_picture(tac: bool, voff: u32, hoff: u32) -> HwpDocument {
     use crate::model::control::Control;
+    use crate::model::document::{Section, SectionDef};
+    use crate::model::image::Picture;
+    use crate::model::page::PageDef;
+    use crate::model::shape::CommonObjAttr;
 
-    fn text_para(text: &str) -> Paragraph {
-        {
-            let mut paragraph_value =
-                Paragraph::with_text(text.to_string(), make_char_offsets(text), Vec::new());
+    let mut doc = HwpDocument::create_empty();
+    let mut document = Document::default();
+    let page_def = PageDef {
+        width: 59528,
+        height: 84188,
+        margin_left: 8504,
+        margin_right: 8504,
+        margin_top: 5669,
+        margin_bottom: 4252,
+        margin_header: 4252,
+        margin_footer: 4252,
+        ..Default::default()
+    };
+    let pic = Control::Picture(Box::new(Picture {
+        common: CommonObjAttr {
+            treat_as_char: tac,
+            vertical_offset: voff,
+            horizontal_offset: hoff,
+            width: 5000,
+            height: 5000,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let pic_para = Paragraph {
+        controls: vec![pic],
+        line_segs: vec![LineSeg {
+            line_height: 400,
+            baseline_distance: 320,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    document.sections.push(Section {
+        section_def: SectionDef {
+            page_def,
+            ..Default::default()
+        },
+        paragraphs: vec![pic_para, Paragraph::default()],
+        trailing_lists: None,
+        raw_stream: None,
+        raw_provenance: None,
+    });
+    doc.set_document(document);
+    doc
+}
 
-            paragraph_value.char_count = text.chars().count() as u32 + 1;
-
-            paragraph_value.char_shapes = vec![crate::model::paragraph::CharShapeRef {
-                start_pos: 0,
-                char_shape_id: 0,
-            }];
-
-            paragraph_value.line_segs = vec![LineSeg {
-                text_start: 0,
-                line_height: 400,
-                text_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-
-            paragraph_value.has_para_text = true;
-            paragraph_value
+fn collect_picture_voffsets(doc: &HwpDocument) -> Vec<u32> {
+    use crate::model::control::Control;
+    let mut offs = Vec::new();
+    for sec in &doc.document.sections {
+        for p in &sec.paragraphs {
+            for c in &p.controls {
+                if let Control::Picture(pic) = c {
+                    offs.push(pic.common.vertical_offset);
+                }
+            }
         }
     }
-
-    let mut doc = create_doc_with_table();
-    doc.mutate_document().sections[0]
-        .paragraphs
-        .push(text_para("붙여넣기 전 문단"));
-    doc.mutate_document().sections[0]
-        .paragraphs
-        .push(text_para("현재 커서 문단"));
-
-    doc.copy_control_native(0, 0, 0).unwrap();
-
-    let json = doc.paste_control_native(0, 2, 0).unwrap();
-    assert!(
-        json.contains("\"paraIdx\":2"),
-        "paste result must point at the requested target paragraph, got {json}",
-    );
-    assert!(matches!(
-        &doc.document().sections[0].paragraphs[2].controls[0],
-        Control::Table(_)
-    ));
-    assert_eq!(
-        doc.document().sections[0].paragraphs[1].text(),
-        "붙여넣기 전 문단"
-    );
-    assert_eq!(doc.document().sections[0].paragraphs[3].text(), "");
-    assert_eq!(
-        doc.document().sections[0].paragraphs[4].text(),
-        "현재 커서 문단"
-    );
-    assert!(matches!(
-        &doc.document().sections[0].paragraphs[0].controls[0],
-        Control::Table(_)
-    ));
+    offs.sort_unstable();
+    offs
 }
 
 #[test]
-fn test_clipboard_paste_table_resets_source_anchor_offsets() {
+fn test_paste_cascade_floating_picture() {
+    let mut doc = create_doc_with_floating_picture(false, 1000, 1000);
+    doc.copy_control_native(0, 0, &[], 0).expect("copy");
+    doc.paste_control_native(0, 1, 0).expect("paste1");
+    doc.paste_control_native(0, 1, 0).expect("paste2");
+
+    // 원본 1000, 붙여넣기 1000+567, 1000+2*567 (PASTE_CASCADE_STEP_HU=567)
+    let offs = collect_picture_voffsets(&doc);
+    assert_eq!(
+        offs,
+        vec![1000, 1567, 2134],
+        "cascade 오프셋 누적 불일치: {offs:?}"
+    );
+}
+
+#[test]
+fn test_paste_inline_picture_no_cascade() {
+    // tac=true(글자처럼 취급)는 텍스트 흐름이 위치를 정하므로 cascade 미적용(오프셋 불변).
+    let mut doc = create_doc_with_floating_picture(true, 1000, 1000);
+    doc.copy_control_native(0, 0, &[], 0).expect("copy");
+    doc.paste_control_native(0, 1, 0).expect("paste1");
+    doc.paste_control_native(0, 1, 0).expect("paste2");
+
+    let offs = collect_picture_voffsets(&doc);
+    assert_eq!(
+        offs,
+        vec![1000, 1000, 1000],
+        "inline 그림에 cascade 적용됨: {offs:?}"
+    );
+}
+
+/// 섹션 0에서 첫 번째 표 컨트롤의 (para_idx, ctrl_idx)를 찾는다.
+fn find_table_pos(doc: &HwpDocument) -> (usize, usize) {
     use crate::model::control::Control;
-
-    fn text_para(text: &str) -> Paragraph {
-        {
-            let mut paragraph_value =
-                Paragraph::with_text(text.to_string(), make_char_offsets(text), Vec::new());
-
-            paragraph_value.char_count = text.chars().count() as u32 + 1;
-
-            paragraph_value.char_shapes = vec![crate::model::paragraph::CharShapeRef {
-                start_pos: 0,
-                char_shape_id: 0,
-            }];
-
-            paragraph_value.line_segs = vec![LineSeg {
-                text_start: 0,
-                line_height: 400,
-                text_height: 400,
-                baseline_distance: 320,
-                ..Default::default()
-            }];
-
-            paragraph_value.has_para_text = true;
-            paragraph_value
+    for (pi, p) in doc.document.sections[0].paragraphs.iter().enumerate() {
+        for (ci, c) in p.controls.iter().enumerate() {
+            if matches!(c, Control::Table(_)) {
+                return (pi, ci);
+            }
         }
     }
+    panic!("표 컨트롤 없음");
+}
 
-    let mut doc = create_doc_with_table();
-    let source_attr = 0x002a_2211u32;
-    if let Control::Table(table) = &mut doc.mutate_document().sections[0].paragraphs[0].controls[0]
-    {
-        table.common.attr = source_attr;
-        table.common.vertical_offset = 1234;
-        table.common.horizontal_offset = 5678;
-        table.raw_ctrl_data = vec![0; 38];
-        table.raw_ctrl_data[0..4].copy_from_slice(&source_attr.to_le_bytes());
-        table.raw_ctrl_data[4..8].copy_from_slice(&1234i32.to_le_bytes());
-        table.raw_ctrl_data[8..12].copy_from_slice(&5678i32.to_le_bytes());
-        table.raw_ctrl_data[12..16].copy_from_slice(&table.common.width.to_le_bytes());
-        table.raw_ctrl_data[16..20].copy_from_slice(&table.common.height.to_le_bytes());
-    } else {
-        panic!("source control must be a table");
+/// #1323: 표 셀 안 이미지 붙여넣기 — merge_from 컨트롤 병합으로 그림·CTRL_DATA가
+/// 보존되어야 한다. 수정 전에는 에러 없이 조용히 누락되었다.
+#[test]
+fn test_paste_picture_into_table_cell() {
+    use crate::model::control::Control;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    // CTRL_DATA 인덱스 정렬 검증용 레코드 부여
+    doc.document.sections[0].paragraphs[0].ctrl_data_records = vec![Some(vec![7, 7, 7])];
+    doc.copy_control_native(0, 0, &[], 0).expect("그림 복사");
+
+    doc.create_table_ex_native(0, 1, 0, 2, 2, true, None, None)
+        .expect("표 생성");
+    let (t_para, t_ctrl) = find_table_pos(&doc);
+
+    doc.paste_internal_in_cell_native(0, t_para, t_ctrl, 0, 0, 0)
+        .expect("셀에 그림 붙여넣기");
+
+    let table = match &doc.document.sections[0].paragraphs[t_para].controls[t_ctrl] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    let mut found = None;
+    for p in &table.cells[0].paragraphs {
+        for (i, c) in p.controls.iter().enumerate() {
+            if matches!(c, Control::Picture(_)) {
+                found = Some((p, i));
+            }
+        }
+    }
+    let (cell_para, pic_idx) = found.expect("셀 안에 그림 컨트롤이 보존되어야 한다 (#1323)");
+    assert_eq!(
+        cell_para.ctrl_data_records.get(pic_idx).cloned().flatten(),
+        Some(vec![7, 7, 7]),
+        "CTRL_DATA가 controls 인덱스 정렬을 유지한 채 보존되어야 한다"
+    );
+}
+
+/// #1323: path 기반 셀 붙여넣기(paste_internal_in_cell_by_path)도 동일하게 그림을 보존한다.
+#[test]
+fn test_paste_picture_into_cell_by_path() {
+    use crate::model::control::Control;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    doc.copy_control_native(0, 0, &[], 0).expect("그림 복사");
+
+    doc.create_table_ex_native(0, 1, 0, 2, 2, true, None, None)
+        .expect("표 생성");
+    let (t_para, t_ctrl) = find_table_pos(&doc);
+
+    // path = [(ctrl_idx, cell_idx, cell_para_idx)] — 셀 1의 문단 0에 붙여넣기
+    doc.paste_internal_in_cell_by_path_native(0, t_para, &[(t_ctrl, 1, 0)], 0)
+        .expect("path 기반 셀 붙여넣기");
+
+    let table = match &doc.document.sections[0].paragraphs[t_para].controls[t_ctrl] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    let pic_count: usize = table.cells[1]
+        .paragraphs
+        .iter()
+        .map(|p| {
+            p.controls
+                .iter()
+                .filter(|c| matches!(c, Control::Picture(_)))
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        pic_count, 1,
+        "path 기반 붙여넣기에서도 그림 컨트롤이 보존되어야 한다 (#1323)"
+    );
+}
+
+/// #1323: 그림 캡션 안 붙여넣기(Control::Picture 분기)도 컨트롤을 보존한다.
+#[test]
+fn test_paste_picture_into_picture_caption() {
+    use crate::model::control::Control;
+    use crate::model::shape::Caption;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    doc.copy_control_native(0, 0, &[], 0).expect("그림 복사");
+
+    // 본문 그림에 캡션 부여
+    match &mut doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Picture(p) => {
+            p.caption = Some(Caption {
+                paragraphs: vec![Paragraph::default()],
+                ..Default::default()
+            });
+        }
+        other => panic!("그림이 아님: {other:?}"),
     }
 
-    doc.mutate_document().sections[0]
+    doc.paste_internal_in_cell_native(0, 0, 0, 0, 0, 0)
+        .expect("캡션에 그림 붙여넣기");
+
+    let caption = match &doc.document.sections[0].paragraphs[0].controls[0] {
+        Control::Picture(p) => p.caption.as_ref().expect("캡션 존재"),
+        other => panic!("그림이 아님: {other:?}"),
+    };
+    let pic_count: usize = caption
         .paragraphs
-        .push(text_para("붙여넣기 대상 문단"));
+        .iter()
+        .map(|p| {
+            p.controls
+                .iter()
+                .filter(|c| matches!(c, Control::Picture(_)))
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        pic_count, 1,
+        "캡션 안에 붙여넣은 그림 컨트롤이 보존되어야 한다 (#1323)"
+    );
+}
 
-    doc.copy_control_native(0, 0, 0).unwrap();
-    let json = doc.paste_control_native(0, 1, 0).unwrap();
+/// #1323 부수 해소: 본문 문단 시작 Backspace 병합 시 병합 대상 문단의 컨트롤이
+/// 보존되어야 한다 (수정 전에는 merge_from이 controls를 드롭).
+#[test]
+fn test_merge_paragraph_preserves_controls() {
+    use crate::model::control::Control;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    // 문단 1에 텍스트 입력 후 문단 0(그림 문단)으로 병합
+    doc.insert_text_native(0, 1, 0, "가나")
+        .expect("텍스트 입력");
+    doc.merge_paragraph_native(0, 1).expect("문단 병합");
+
+    let para = &doc.document.sections[0].paragraphs[0];
+    assert_eq!(para.text, "가나");
+    assert_eq!(
+        para.controls
+            .iter()
+            .filter(|c| matches!(c, Control::Picture(_)))
+            .count(),
+        1,
+        "백스페이스 병합 시 그림 컨트롤이 보존되어야 한다 (#1323)"
+    );
+    assert_eq!(
+        para.control_text_positions(),
+        vec![0],
+        "그림은 병합된 텍스트 앞 위치를 유지해야 한다"
+    );
+}
+
+/// #1323 부수 해소: 셀 문단 시작 Backspace 병합(merge_paragraph_in_cell) 시
+/// 병합 대상 셀 문단의 컨트롤이 보존되어야 한다.
+#[test]
+fn test_merge_paragraph_in_cell_preserves_controls() {
+    use crate::model::control::Control;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    doc.create_table_ex_native(0, 1, 0, 2, 2, true, None, None)
+        .expect("표 생성");
+    let (t_para, t_ctrl) = find_table_pos(&doc);
+
+    // 셀 0에 그림 문단을 두 번째 문단으로 구성
+    let pic_para = doc.document.sections[0].paragraphs[0].clone();
+    match &mut doc.document.sections[0].paragraphs[t_para].controls[t_ctrl] {
+        Control::Table(t) => t.cells[0].paragraphs.push(pic_para),
+        other => panic!("표가 아님: {other:?}"),
+    }
+
+    doc.merge_paragraph_in_cell_native(0, t_para, t_ctrl, 0, 1)
+        .expect("셀 문단 병합");
+
+    let table = match &doc.document.sections[0].paragraphs[t_para].controls[t_ctrl] {
+        Control::Table(t) => t,
+        other => panic!("표가 아님: {other:?}"),
+    };
+    assert_eq!(
+        table.cells[0].paragraphs.len(),
+        1,
+        "셀 문단이 병합되어야 한다"
+    );
+    assert_eq!(
+        table.cells[0].paragraphs[0]
+            .controls
+            .iter()
+            .filter(|c| matches!(c, Control::Picture(_)))
+            .count(),
+        1,
+        "셀 백스페이스 병합 시 그림 컨트롤이 보존되어야 한다 (#1323)"
+    );
+}
+
+/// #1323: 셀에 그림을 붙여넣은 문서가 HWP5 직렬화 → 재파싱 후에도 그림을 보존한다.
+/// (char_count 역산·char_offsets 갭 인코딩이 직렬화 계약과 정합함을 검증)
+#[test]
+fn test_paste_picture_into_table_cell_hwp5_roundtrip() {
+    use crate::model::control::Control;
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    doc.copy_control_native(0, 0, &[], 0).expect("그림 복사");
+    doc.create_table_ex_native(0, 1, 0, 2, 2, true, None, None)
+        .expect("표 생성");
+    let (t_para, t_ctrl) = find_table_pos(&doc);
+    doc.paste_internal_in_cell_native(0, t_para, t_ctrl, 0, 0, 0)
+        .expect("셀에 그림 붙여넣기");
+
+    let bytes = doc.export_hwp_native().expect("HWP5 직렬화");
+    let doc2 = HwpDocument::from_bytes(&bytes).expect("재파싱");
+
+    let mut found = false;
+    for p in &doc2.document.sections[0].paragraphs {
+        for c in &p.controls {
+            if let Control::Table(t) = c {
+                for cell_para in t.cells.iter().flat_map(|cl| cl.paragraphs.iter()) {
+                    if cell_para
+                        .controls
+                        .iter()
+                        .any(|cc| matches!(cc, Control::Picture(_)))
+                    {
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
     assert!(
-        json.contains("\"paraIdx\":1"),
-        "paste result must use requested paragraph, got {json}",
+        found,
+        "HWP5 round-trip 후에도 셀 안 그림 컨트롤이 보존되어야 한다 (#1323)"
+    );
+}
+
+/// #1323 시각 검증 보조: 표 셀/글상자에 붙여넣은 그림이 SVG 렌더링에 실제
+/// `<image>` 요소로 나타나는지 검증한다. BinData를 실제 등록(insert_picture)하여
+/// 렌더러가 data URI 이미지를 방출하는 경로를 그대로 사용한다.
+#[test]
+fn test_paste_picture_into_cell_and_textbox_renders_in_svg() {
+    fn minimal_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+    fn parse_idx(res: &str, key: &str) -> usize {
+        res.split(&format!("\"{}\":", key))
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("missing {key} in {res}"))
+    }
+    fn count_images(svg: &str) -> usize {
+        svg.matches("<image").count()
+    }
+
+    let mut doc = create_doc_with_floating_picture(true, 0, 0);
+    // 헬퍼의 기본 그림은 BinData가 없으므로 실제 그림을 별도 삽입해 사용한다
+    let res = doc
+        .insert_picture_native(
+            0,
+            1,
+            0,
+            &[],
+            &minimal_png(),
+            5000,
+            5000,
+            1,
+            1,
+            "png",
+            "",
+            None,
+            None,
+        )
+        .expect("본문 그림 삽입");
+    let pic_para = parse_idx(&res, "paraIdx");
+    let pic_ctrl = parse_idx(&res, "controlIdx");
+
+    let svg_before = doc.render_page_svg_native(0).expect("기준 SVG 렌더");
+    let base = count_images(&svg_before);
+    assert!(base >= 1, "본문 그림이 SVG에 렌더되어야 한다: {base}");
+
+    doc.copy_control_native(0, pic_para, &[], pic_ctrl)
+        .expect("그림 복사");
+
+    // 표 셀에 붙여넣기 → <image> 1개 증가
+    // (기존 문단은 모두 그림 컨트롤을 보유하므로 표 전용 빈 문단을 추가)
+    doc.document.sections[0]
+        .paragraphs
+        .push(Paragraph::default());
+    let empty_para = doc.document.sections[0].paragraphs.len() - 1;
+    doc.create_table_ex_native(0, empty_para, 0, 2, 2, true, None, None)
+        .expect("표 생성");
+    let (t_para, t_ctrl) = find_table_pos(&doc);
+    doc.paste_internal_in_cell_native(0, t_para, t_ctrl, 0, 0, 0)
+        .expect("셀에 그림 붙여넣기");
+
+    let svg_cell = doc.render_page_svg_native(0).expect("셀 paste 후 SVG 렌더");
+    assert_eq!(
+        count_images(&svg_cell),
+        base + 1,
+        "셀에 붙여넣은 그림이 SVG에 렌더되어야 한다 (#1323)"
     );
 
-    let pasted = match &doc.document().sections[0].paragraphs[1].controls[0] {
-        Control::Table(table) => table,
-        _ => panic!("pasted control must be a table"),
-    };
-    assert_eq!(pasted.common.vertical_offset, 0);
-    assert_eq!(pasted.common.horizontal_offset, 0);
-    assert_eq!(
-        u32::from_le_bytes(pasted.raw_ctrl_data[0..4].try_into().unwrap()),
-        source_attr,
-        "CommonObjAttr flags must be preserved",
-    );
-    assert_eq!(
-        i32::from_le_bytes(pasted.raw_ctrl_data[4..8].try_into().unwrap()),
-        0,
-    );
-    assert_eq!(
-        i32::from_le_bytes(pasted.raw_ctrl_data[8..12].try_into().unwrap()),
-        0,
-    );
+    // 글상자에 붙여넣기 → <image> 1개 더 증가
+    let tb_res = doc
+        .create_shape_control_native(
+            0,
+            t_para,
+            0,
+            21600,
+            7200,
+            0,
+            0,
+            true,
+            "TopAndBottom",
+            "textbox",
+            false,
+            false,
+            &[],
+        )
+        .expect("글상자 생성");
+    let tb_para = parse_idx(&tb_res, "paraIdx");
+    let tb_ctrl = parse_idx(&tb_res, "controlIdx");
+    doc.paste_internal_in_cell_native(0, tb_para, tb_ctrl, 0, 0, 0)
+        .expect("글상자에 그림 붙여넣기");
 
-    let source = match &doc.document().sections[0].paragraphs[0].controls[0] {
-        Control::Table(table) => table,
-        _ => panic!("source control must remain a table"),
-    };
-    assert_eq!(source.common.vertical_offset, 1234);
-    assert_eq!(source.common.horizontal_offset, 5678);
+    let svg_tb = doc
+        .render_page_svg_native(0)
+        .expect("글상자 paste 후 SVG 렌더");
+    assert_eq!(
+        count_images(&svg_tb),
+        base + 2,
+        "글상자에 붙여넣은 그림이 SVG에 렌더되어야 한다 (#1323)"
+    );
 }
 
 #[test]
@@ -2686,9 +4909,9 @@ fn test_clipboard_clear() {
     let mut doc = HwpDocument::create_empty();
     let mut document = Document::default();
     let mut para = Paragraph::default();
-    para.replace_text("테스트".to_string());
+    para.text = "테스트".to_string();
     para.char_count = 4;
-    para.set_char_offsets(vec![0, 1, 2]);
+    para.char_offsets = vec![0, 1, 2];
     para.char_shapes = vec![crate::model::paragraph::CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -2716,9 +4939,9 @@ fn test_clipboard_paste_empty() {
     let mut doc = HwpDocument::create_empty();
     let mut document = Document::default();
     let mut para = Paragraph::default();
-    para.replace_text("테스트".to_string());
+    para.text = "테스트".to_string();
     para.char_count = 4;
-    para.set_char_offsets(vec![0, 1, 2]);
+    para.char_offsets = vec![0, 1, 2];
     para.char_shapes = vec![crate::model::paragraph::CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -2755,9 +4978,9 @@ fn test_export_selection_html_basic() {
     document.doc_info.para_shapes.push(ps);
 
     let mut para = Paragraph::default();
-    para.replace_text("Hello World".to_string());
+    para.text = "Hello World".to_string();
     para.char_count = 12;
-    para.set_char_offsets((0..11).collect());
+    para.char_offsets = (0..11).collect();
     para.char_shapes = vec![crate::model::paragraph::CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -2801,9 +5024,9 @@ fn test_export_selection_html_partial() {
         .push(crate::model::style::ParaShape::default());
 
     let mut para = Paragraph::default();
-    para.replace_text("ABCDE".to_string());
+    para.text = "ABCDE".to_string();
     para.char_count = 6;
-    para.set_char_offsets((0..5).collect());
+    para.char_offsets = (0..5).collect();
     para.char_shapes = vec![crate::model::paragraph::CharShapeRef {
         start_pos: 0,
         char_shape_id: 0,
@@ -2831,9 +5054,9 @@ fn test_export_selection_html_partial() {
 
 #[test]
 fn test_export_control_html_table() {
-    let mut doc = create_doc_with_table();
+    let doc = create_doc_with_table();
 
-    let result = doc.export_control_html_native(0, 0, 0);
+    let result = doc.export_control_html_native(0, 0, &[], 0);
     assert!(result.is_ok());
     let html = result.unwrap();
 
@@ -2858,18 +5081,17 @@ fn test_paste_html_plain_text() {
         .para_shapes
         .push(crate::model::style::ParaShape::default());
     let mut para = Paragraph::default();
-    para.replace_text("가나다".to_string());
-    para.char_count = para.text().encode_utf16().count() as u32;
-    para.set_char_offsets(
-        para.text()
-            .chars()
-            .scan(0u32, |acc, c| {
-                let off = *acc;
-                *acc += c.len_utf16() as u32;
-                Some(off)
-            })
-            .collect(),
-    );
+    para.text = "가나다".to_string();
+    para.char_count = para.text.encode_utf16().count() as u32;
+    para.char_offsets = para
+        .text
+        .chars()
+        .scan(0u32, |acc, c| {
+            let off = *acc;
+            *acc += c.len_utf16() as u32;
+            Some(off)
+        })
+        .collect();
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
     document.sections.push(Section {
@@ -2886,7 +5108,7 @@ fn test_paste_html_plain_text() {
     assert!(json.contains("\"ok\":true"));
 
     // 삽입 후 텍스트 확인
-    let text = &doc.document().sections[0].paragraphs[0].text();
+    let text = &doc.document.sections[0].paragraphs[0].text;
     assert!(text.contains("안녕하세요"));
     assert!(text.contains("가나다"));
 }
@@ -2904,18 +5126,17 @@ fn test_paste_html_styled_text() {
         .para_shapes
         .push(crate::model::style::ParaShape::default());
     let mut para = Paragraph::default();
-    para.replace_text("테스트".to_string());
-    para.char_count = para.text().encode_utf16().count() as u32;
-    para.set_char_offsets(
-        para.text()
-            .chars()
-            .scan(0u32, |acc, c| {
-                let off = *acc;
-                *acc += c.len_utf16() as u32;
-                Some(off)
-            })
-            .collect(),
-    );
+    para.text = "테스트".to_string();
+    para.char_count = para.text.encode_utf16().count() as u32;
+    para.char_offsets = para
+        .text
+        .chars()
+        .scan(0u32, |acc, c| {
+            let off = *acc;
+            *acc += c.len_utf16() as u32;
+            Some(off)
+        })
+        .collect();
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
     document.sections.push(Section {
@@ -2937,16 +5158,11 @@ fn test_paste_html_styled_text() {
     assert!(json.contains("\"ok\":true"));
 
     // CharShape가 추가되었는지 확인 (bold + red color)
-    let char_shapes_count = doc.document().doc_info.char_shapes.len();
+    let char_shapes_count = doc.document.doc_info.char_shapes.len();
     assert!(char_shapes_count > 1, "새 CharShape가 생성되어야 함");
 
     // 볼드 속성 확인
-    let bold_shape = doc
-        .document()
-        .doc_info
-        .char_shapes
-        .iter()
-        .find(|cs| cs.bold);
+    let bold_shape = doc.document.doc_info.char_shapes.iter().find(|cs| cs.bold);
     assert!(bold_shape.is_some(), "볼드 CharShape가 존재해야 함");
 }
 
@@ -2963,18 +5179,17 @@ fn test_paste_html_multi_paragraph() {
         .para_shapes
         .push(crate::model::style::ParaShape::default());
     let mut para = Paragraph::default();
-    para.replace_text("원본".to_string());
-    para.char_count = para.text().encode_utf16().count() as u32;
-    para.set_char_offsets(
-        para.text()
-            .chars()
-            .scan(0u32, |acc, c| {
-                let off = *acc;
-                *acc += c.len_utf16() as u32;
-                Some(off)
-            })
-            .collect(),
-    );
+    para.text = "원본".to_string();
+    para.char_count = para.text.encode_utf16().count() as u32;
+    para.char_offsets = para
+        .text
+        .chars()
+        .scan(0u32, |acc, c| {
+            let off = *acc;
+            *acc += c.len_utf16() as u32;
+            Some(off)
+        })
+        .collect();
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
     document.sections.push(Section {
@@ -2996,7 +5211,7 @@ fn test_paste_html_multi_paragraph() {
     assert!(json.contains("\"ok\":true"));
 
     // 문단 수 확인 (원본 1 + 삽입 3 = 최소 3)
-    let para_count = doc.document().sections[0].paragraphs.len();
+    let para_count = doc.document.sections[0].paragraphs.len();
     assert!(
         para_count >= 3,
         "최소 3개 문단이어야 함, 실제: {}",
@@ -3021,7 +5236,7 @@ fn test_paste_html_table_as_control() {
         .border_fills
         .push(crate::model::style::BorderFill::default());
     let mut para = Paragraph::default();
-    para.replace_text("".to_string());
+    para.text = "".to_string();
     para.char_count = 0;
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
@@ -3042,7 +5257,7 @@ fn test_paste_html_table_as_control() {
     assert!(json.contains("\"ok\":true"));
 
     // Table Control이 삽입되었는지 확인
-    let paras = &doc.document().sections[0].paragraphs;
+    let paras = &doc.document.sections[0].paragraphs;
     let table_para = paras.iter().find(|p| !p.controls.is_empty());
     assert!(
         table_para.is_some(),
@@ -3051,7 +5266,7 @@ fn test_paste_html_table_as_control() {
 
     let table_para = table_para.unwrap();
     assert!(
-        table_para.text().is_empty(),
+        table_para.text.is_empty(),
         "컨트롤 문단의 text는 비어있어야 함"
     );
     assert_eq!(table_para.controls.len(), 1);
@@ -3068,7 +5283,7 @@ fn test_paste_html_table_as_control() {
             .map(|c| {
                 c.paragraphs
                     .iter()
-                    .map(|p| p.text().to_owned())
+                    .map(|p| p.text.clone())
                     .collect::<Vec<_>>()
                     .join("")
             })
@@ -3116,14 +5331,37 @@ fn test_paste_html_table_as_control() {
         ]);
         assert_eq!(inst, 0x80000000, "table para instance_id=0x80000000");
 
-        // DIFF-7: CTRL_HEADER instance_id (raw_ctrl_data[28..32]) 가 0이 아닌지 검증
-        assert!(tbl.raw_ctrl_data.len() >= 32, "raw_ctrl_data >= 32 bytes");
-        let ctrl_instance_id = u32::from_le_bytes([
-            tbl.raw_ctrl_data[28],
-            tbl.raw_ctrl_data[29],
-            tbl.raw_ctrl_data[30],
-            tbl.raw_ctrl_data[31],
-        ]);
+        // DIFF-7: CTRL_HEADER instance_id (raw_ctrl_data[32..36]) 가 0이 아닌지 검증
+        assert!(tbl.raw_ctrl_data.len() >= 36, "raw_ctrl_data >= 36 bytes");
+        let common = parse_common_obj_attr(&tbl.raw_ctrl_data);
+        assert_eq!(
+            common.attr, tbl.attr,
+            "HTML table raw_ctrl_data[0..4] must carry CommonObjAttr attr"
+        );
+        assert_eq!(
+            (common.width, common.height),
+            (
+                tbl.get_column_widths().iter().sum(),
+                tbl.get_row_heights().iter().sum()
+            ),
+            "HTML table raw_ctrl_data width/height offsets must match parser layout"
+        );
+        assert_eq!(
+            (
+                common.margin.left,
+                common.margin.right,
+                common.margin.top,
+                common.margin.bottom
+            ),
+            (
+                tbl.outer_margin_left,
+                tbl.outer_margin_right,
+                tbl.outer_margin_top,
+                tbl.outer_margin_bottom
+            ),
+            "HTML table raw_ctrl_data margin offsets must match parser layout"
+        );
+        let ctrl_instance_id = common.instance_id;
         assert_ne!(
             ctrl_instance_id, 0,
             "DIFF-7: CTRL_HEADER instance_id != 0 (got 0x{:08X})",
@@ -3152,35 +5390,32 @@ fn test_diff1_empty_cell_nbsp() {
         .border_fills
         .push(crate::model::style::BorderFill::default());
     let mut para = Paragraph::default();
-    para.replace_text("".to_string());
+    para.text = "".to_string();
     para.char_count = 0;
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     document.sections.push(crate::model::document::Section {
         paragraphs: vec![para],
         ..Default::default()
     });
-    doc.set_document(document);
+    doc.document = document;
 
     // &nbsp; 만 포함된 셀이 있는 2×2 표 (셀2, 셀4는 빈 셀)
     let html = r#"<table><tr><td>내용1</td><td>&nbsp;</td></tr><tr><td>내용2</td><td>&nbsp;&nbsp;&nbsp;</td></tr></table>"#;
     let mut paragraphs = Vec::new();
-    doc.parse_table_html(&mut paragraphs, html);
+    doc.parse_table_html(&mut paragraphs, html, 42520, 0);
 
     assert_eq!(paragraphs.len(), 1, "표 문단 1개");
     if let crate::model::control::Control::Table(ref tbl) = paragraphs[0].controls[0] {
         assert_eq!(tbl.cells.len(), 4, "4 셀");
         // 셀[0]: "내용1" → 텍스트 있음
         assert!(
-            !tbl.cells[0].paragraphs[0].text().is_empty(),
+            !tbl.cells[0].paragraphs[0].text.is_empty(),
             "셀[0] 텍스트 있음"
         );
         // 셀[1]: &nbsp; → 빈 셀
         let empty1 = &tbl.cells[1].paragraphs[0];
         assert_eq!(empty1.char_count, 1, "DIFF-1: &nbsp; 셀은 char_count=1");
-        assert!(
-            empty1.text().is_empty(),
-            "DIFF-1: &nbsp; 셀은 text 비어있음"
-        );
+        assert!(empty1.text.is_empty(), "DIFF-1: &nbsp; 셀은 text 비어있음");
         assert!(
             !empty1.has_para_text,
             "DIFF-1: &nbsp; 셀은 has_para_text=false"
@@ -3192,7 +5427,7 @@ fn test_diff1_empty_cell_nbsp() {
             "DIFF-1: 다중 &nbsp; 셀은 char_count=1"
         );
         assert!(
-            empty2.text().is_empty(),
+            empty2.text.is_empty(),
             "DIFF-1: 다중 &nbsp; 셀은 text 비어있음"
         );
         assert!(
@@ -3221,7 +5456,7 @@ fn test_paste_html_table_with_colspan_rowspan() {
         .border_fills
         .push(crate::model::style::BorderFill::default());
     let mut para = Paragraph::default();
-    para.replace_text("".to_string());
+    para.text = "".to_string();
     para.char_count = 0;
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
@@ -3243,7 +5478,7 @@ fn test_paste_html_table_with_colspan_rowspan() {
     let result = doc.paste_html_native(0, 0, 0, html);
     assert!(result.is_ok());
 
-    let paras = &doc.document().sections[0].paragraphs;
+    let paras = &doc.document.sections[0].paragraphs;
     let table_para = paras.iter().find(|p| !p.controls.is_empty());
     assert!(table_para.is_some(), "Table Control 문단이 있어야 함");
 
@@ -3283,7 +5518,7 @@ fn test_paste_html_table_with_css_styles() {
         .border_fills
         .push(crate::model::style::BorderFill::default());
     let mut para = Paragraph::default();
-    para.replace_text("".to_string());
+    para.text = "".to_string();
     para.char_count = 0;
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
@@ -3306,7 +5541,7 @@ fn test_paste_html_table_with_css_styles() {
     let result = doc.paste_html_native(0, 0, 0, html);
     assert!(result.is_ok());
 
-    let paras = &doc.document().sections[0].paragraphs;
+    let paras = &doc.document.sections[0].paragraphs;
     let table_para = paras.iter().find(|p| !p.controls.is_empty());
     assert!(table_para.is_some());
 
@@ -3360,7 +5595,7 @@ fn test_paste_html_table_with_th_header() {
         .border_fills
         .push(crate::model::style::BorderFill::default());
     let mut para = Paragraph::default();
-    para.replace_text("".to_string());
+    para.text = "".to_string();
     para.char_count = 0;
     para.line_segs = vec![crate::model::paragraph::LineSeg::default()];
     para.has_para_text = true;
@@ -3381,7 +5616,7 @@ fn test_paste_html_table_with_th_header() {
     let result = doc.paste_html_native(0, 0, 0, html);
     assert!(result.is_ok());
 
-    let paras = &doc.document().sections[0].paragraphs;
+    let paras = &doc.document.sections[0].paragraphs;
     let table_para = paras.iter().find(|p| !p.controls.is_empty());
     assert!(table_para.is_some());
 
@@ -3423,6 +5658,12 @@ fn test_table_utility_functions() {
     assert_eq!(w2, 0.0);
     assert_eq!(s2, 0);
 
+    // rgb() 내부에 공백이 있어도 색상 토큰이 쪼개지지 않아야 한다.
+    let (w3, c3, s3) = super::parse_css_border_shorthand("1px solid rgb(255, 0, 0)");
+    assert!((w3 - 0.75).abs() < 0.01, "border width 1px -> 0.75pt");
+    assert_eq!(c3, 0x0000FF, "border color red (BGR)");
+    assert_eq!(s3, 1, "border style solid");
+
     // css_border_width_to_hwp
     assert_eq!(super::css_border_width_to_hwp(0.28), 0); // 0.28pt ≈ 0.1mm → index 0
     assert!(super::css_border_width_to_hwp(1.0) >= 5); // 1.0pt ≈ 0.35mm → index 5+
@@ -3433,6 +5674,46 @@ fn test_table_utility_functions() {
         Some(3)
     );
     assert_eq!(super::parse_html_attr_u16(r#"<td>"#, "colspan"), None);
+}
+
+#[test]
+fn test_css_color_rgba_and_border_width_keywords() {
+    // rgba() 색상: 브라우저는 반투명/알파 포함 색을 rgba(r, g, b, a)로 직렬화한다.
+    assert_eq!(
+        super::css_color_to_hwp_bgr("rgba(255, 0, 0, 1)"),
+        Some(0x0000FF),
+        "rgba() 불투명 빨강 → BGR"
+    );
+    assert_eq!(
+        super::css_color_to_hwp_bgr("rgba(0, 128, 255, 0.5)"),
+        Some(0xFF8000),
+        "rgba() 반투명 색도 RGB 성분은 파싱되어야 함"
+    );
+    // 완전 투명(alpha=0)은 색 없음으로 처리
+    assert_eq!(
+        super::css_color_to_hwp_bgr("rgba(255, 0, 0, 0)"),
+        None,
+        "rgba() alpha=0 → 색 없음"
+    );
+
+    // border 축약형의 rgba() 색상
+    let (w, c, s) = super::parse_css_border_shorthand("1px solid rgba(255, 0, 0, 1)");
+    assert!((w - 0.75).abs() < 0.01, "border width 1px -> 0.75pt");
+    assert_eq!(c, 0x0000FF, "border rgba() 색상 빨강 (BGR)");
+    assert_eq!(s, 1, "border style solid");
+
+    // CSS 표준 border-width 키워드: thin(1px)/medium(3px)/thick(5px)
+    // 키워드를 인식하지 못하면 width 0 → 테두리 전체가 소실된다.
+    let (w_thin, _, s_thin) = super::parse_css_border_shorthand("thin solid #000000");
+    assert!((w_thin - 0.75).abs() < 0.01, "thin = 1px = 0.75pt");
+    assert_eq!(s_thin, 1);
+
+    let (w_med, c_med, _) = super::parse_css_border_shorthand("medium solid #ff0000");
+    assert!((w_med - 2.25).abs() < 0.01, "medium = 3px = 2.25pt");
+    assert_eq!(c_med, 0x0000FF);
+
+    let (w_thick, _, _) = super::parse_css_border_shorthand("thick solid #000000");
+    assert!((w_thick - 3.75).abs() < 0.01, "thick = 5px = 3.75pt");
 }
 
 #[test]
@@ -3497,7 +5778,7 @@ fn test_roundtrip_saved_file() {
     };
     let doc = HwpDocument::from_bytes(&data).unwrap();
 
-    for (si, section) in doc.document().sections.iter().enumerate() {
+    for (si, section) in doc.document.sections.iter().enumerate() {
         eprintln!("\n=== Section {} ===", si);
         eprintln!("  Total paragraphs: {}", section.paragraphs.len());
 
@@ -3515,10 +5796,10 @@ fn test_roundtrip_saved_file() {
                     _ => "Other".to_string(),
                 })
                 .collect();
-            if !para.controls.is_empty() || para.text().is_empty() {
+            if !para.controls.is_empty() || para.text.is_empty() {
                 eprintln!("  para[{}]: text={:?} chars={} ctrl_mask=0x{:08X} controls={:?} char_count={} msb={}",
-                        pi, &para.text().chars().take(40).collect::<String>(),
-                        para.text().len(), para.control_mask, ctrl_types,
+                        pi, &para.text.chars().take(40).collect::<String>(),
+                        para.text.len(), para.control_mask, ctrl_types,
                         para.char_count, para.char_count_msb);
             }
         }
@@ -3564,7 +5845,7 @@ fn test_roundtrip_saved_file() {
                             repr.controls.len()
                         ));
                     }
-                    if orig.text() != repr.text() {
+                    if orig.text != repr.text {
                         diffs.push(format!("text differs"));
                     }
 
@@ -3583,26 +5864,26 @@ fn test_roundtrip_saved_file() {
     eprintln!("\n=== DocInfo Check ===");
     eprintln!(
         "  raw_stream present: {}",
-        doc.document().doc_info.raw_stream.is_some()
+        doc.document.doc_info.raw_stream.is_some()
     );
     eprintln!(
         "  char_shapes count: {}",
-        doc.document().doc_info.char_shapes.len()
+        doc.document.doc_info.char_shapes.len()
     );
     eprintln!(
         "  para_shapes count: {}",
-        doc.document().doc_info.para_shapes.len()
+        doc.document.doc_info.para_shapes.len()
     );
     eprintln!(
         "  border_fills count: {}",
-        doc.document().doc_info.border_fills.len()
+        doc.document.doc_info.border_fills.len()
     );
 
     // 모든 셀 문단의 para_shape_id/char_shape_id 범위 검증
-    let max_ps = doc.document().doc_info.para_shapes.len();
-    let max_cs = doc.document().doc_info.char_shapes.len();
-    let max_bf = doc.document().doc_info.border_fills.len();
-    for (si, section) in doc.document().sections.iter().enumerate() {
+    let max_ps = doc.document.doc_info.para_shapes.len();
+    let max_cs = doc.document.doc_info.char_shapes.len();
+    let max_bf = doc.document.doc_info.border_fills.len();
+    for (si, section) in doc.document.sections.iter().enumerate() {
         for (pi, para) in section.paragraphs.iter().enumerate() {
             if para.para_shape_id as usize >= max_ps {
                 eprintln!(
@@ -3646,8 +5927,8 @@ fn test_roundtrip_saved_file() {
 
     // DocInfo 직렬화→재파싱 라운드트립
     let serialized_di = crate::serializer::doc_info::serialize_doc_info(
-        &doc.document().doc_info,
-        &doc.document().doc_properties,
+        &doc.document.doc_info,
+        &doc.document.doc_properties,
     );
     eprintln!("  Serialized DocInfo = {} bytes", serialized_di.len());
     match crate::parser::doc_info::parse_doc_info(&serialized_di) {
@@ -3658,24 +5939,24 @@ fn test_roundtrip_saved_file() {
                 reparsed_di.para_shapes.len(),
                 reparsed_di.border_fills.len()
             );
-            if reparsed_di.char_shapes.len() != doc.document().doc_info.char_shapes.len() {
+            if reparsed_di.char_shapes.len() != doc.document.doc_info.char_shapes.len() {
                 eprintln!(
                     "  *** CHAR_SHAPES MISMATCH: {} vs {} ***",
-                    doc.document().doc_info.char_shapes.len(),
+                    doc.document.doc_info.char_shapes.len(),
                     reparsed_di.char_shapes.len()
                 );
             }
-            if reparsed_di.para_shapes.len() != doc.document().doc_info.para_shapes.len() {
+            if reparsed_di.para_shapes.len() != doc.document.doc_info.para_shapes.len() {
                 eprintln!(
                     "  *** PARA_SHAPES MISMATCH: {} vs {} ***",
-                    doc.document().doc_info.para_shapes.len(),
+                    doc.document.doc_info.para_shapes.len(),
                     reparsed_di.para_shapes.len()
                 );
             }
-            if reparsed_di.border_fills.len() != doc.document().doc_info.border_fills.len() {
+            if reparsed_di.border_fills.len() != doc.document.doc_info.border_fills.len() {
                 eprintln!(
                     "  *** BORDER_FILLS MISMATCH: {} vs {} ***",
-                    doc.document().doc_info.border_fills.len(),
+                    doc.document.doc_info.border_fills.len(),
                     reparsed_di.border_fills.len()
                 );
             }
@@ -4071,7 +6352,7 @@ fn test_docinfo_comparison_p2_p3() {
         eprintln!("=== {} : {} ===", label, path);
 
         let doc = HwpDocument::from_bytes(&data).unwrap();
-        let di = &doc.document().doc_info;
+        let di = &doc.document.doc_info;
 
         eprintln!("  char_shapes:   {}", di.char_shapes.len());
         eprintln!("  para_shapes:   {}", di.para_shapes.len());
@@ -4268,11 +6549,11 @@ fn test_docinfo_roundtrip_charshape_preservation() {
             if let Ok(cdoc) = HwpDocument::from_bytes(&d) {
                 eprintln!(
                     "  {} → char_shapes={} para_shapes={} border_fills={} styles={}",
-                    cf.split('/').last().unwrap_or(cf),
-                    cdoc.document().doc_info.char_shapes.len(),
-                    cdoc.document().doc_info.para_shapes.len(),
-                    cdoc.document().doc_info.border_fills.len(),
-                    cdoc.document().doc_info.styles.len()
+                    cf.split('/').next_back().unwrap_or(cf),
+                    cdoc.document.doc_info.char_shapes.len(),
+                    cdoc.document.doc_info.para_shapes.len(),
+                    cdoc.document.doc_info.border_fills.len(),
+                    cdoc.document.doc_info.styles.len()
                 );
             }
         }
@@ -4289,10 +6570,10 @@ fn test_docinfo_roundtrip_charshape_preservation() {
 
     let mut doc = HwpDocument::from_bytes(&data).unwrap();
 
-    let orig_cs = doc.document().doc_info.char_shapes.len();
-    let orig_ps = doc.document().doc_info.para_shapes.len();
-    let orig_bf = doc.document().doc_info.border_fills.len();
-    let orig_st = doc.document().doc_info.styles.len();
+    let orig_cs = doc.document.doc_info.char_shapes.len();
+    let orig_ps = doc.document.doc_info.para_shapes.len();
+    let orig_bf = doc.document.doc_info.border_fills.len();
+    let orig_st = doc.document.doc_info.styles.len();
 
     eprintln!("=== P2 DocInfo 라운드트립 테스트 ===");
     eprintln!(
@@ -4301,13 +6582,13 @@ fn test_docinfo_roundtrip_charshape_preservation() {
     );
     eprintln!(
         "  raw_stream present: {}",
-        doc.document().doc_info.raw_stream.is_some()
+        doc.document.doc_info.raw_stream.is_some()
     );
 
     // 1) raw_stream이 있는 경우 → 원본 그대로 반환
     let serialized_raw = crate::serializer::doc_info::serialize_doc_info(
-        &doc.document().doc_info,
-        &doc.document().doc_properties,
+        &doc.document.doc_info,
+        &doc.document.doc_properties,
     );
     let raw_records = Record::read_all(&serialized_raw).unwrap();
     let raw_cs_count = raw_records
@@ -4321,10 +6602,10 @@ fn test_docinfo_roundtrip_charshape_preservation() {
     );
 
     // 2) raw_stream 제거 후 재직렬화
-    doc.mutate_document().doc_info.raw_stream = None;
+    doc.document.doc_info.raw_stream = None;
     let serialized_no_raw = crate::serializer::doc_info::serialize_doc_info(
-        &doc.document().doc_info,
-        &doc.document().doc_properties,
+        &doc.document.doc_info,
+        &doc.document.doc_properties,
     );
     let no_raw_records = Record::read_all(&serialized_no_raw).unwrap();
     let no_raw_cs_count = no_raw_records
@@ -4837,6 +7118,8 @@ fn test_compare_orig_vs_saved() {
                 crate::model::control::Control::NewNumber(_) => "NewNumber",
                 crate::model::control::Control::PageNumberPos(_) => "PageNumberPos",
                 crate::model::control::Control::Bookmark(_) => "Bookmark",
+                crate::model::control::Control::IndexMark(_) => "IndexMark",
+                crate::model::control::Control::PageNumCtrl(_) => "PageNumCtrl",
                 crate::model::control::Control::Hyperlink(_) => "Hyperlink",
                 crate::model::control::Control::Ruby(_) => "Ruby",
                 crate::model::control::Control::CharOverlap(_) => "CharOverlap",
@@ -4881,6 +7164,8 @@ fn test_compare_orig_vs_saved() {
                 crate::model::control::Control::NewNumber(_) => "NewNumber",
                 crate::model::control::Control::PageNumberPos(_) => "PageNumberPos",
                 crate::model::control::Control::Bookmark(_) => "Bookmark",
+                crate::model::control::Control::IndexMark(_) => "IndexMark",
+                crate::model::control::Control::PageNumCtrl(_) => "PageNumCtrl",
                 crate::model::control::Control::Hyperlink(_) => "Hyperlink",
                 crate::model::control::Control::Ruby(_) => "Ruby",
                 crate::model::control::Control::CharOverlap(_) => "CharOverlap",
@@ -5315,7 +7600,7 @@ fn test_pasted_table_structure_analysis() {
         if t.ctrl_header.data.len() >= 8 {
             let obj_attr = u32::from_le_bytes(t.ctrl_header.data[4..8].try_into().unwrap());
             eprintln!("    obj_attr = 0x{:08X}", obj_attr);
-            let vert_offset = (obj_attr >> 0) & 0x3;
+            let vert_offset = obj_attr & 0x3;
             let horiz_offset = (obj_attr >> 2) & 0x3;
             let vert_rel = (obj_attr >> 4) & 0x3;
             let horiz_rel = (obj_attr >> 7) & 0x3;
@@ -6342,7 +8627,7 @@ fn test_model_table3_cell_text_check() {
         eprintln!("\n--- Original Table[3] cell paragraphs ---");
         for (ci, cell) in orig_t3.cells.iter().enumerate() {
             for (pi, para) in cell.paragraphs.iter().enumerate() {
-                let has_text = !para.text().is_empty();
+                let has_text = !para.text.is_empty();
                 if has_text {
                     orig_para_with_text += 1;
                 } else {
@@ -6355,7 +8640,7 @@ fn test_model_table3_cell_text_check() {
                     // Only show the first few empty paragraphs
                     if ci < 3 {
                         eprintln!("  cell[{}] para[{}]: text='{}' has_para_text={} char_count={} controls={}",
-                                ci, pi, &para.text()[..para.text().len().min(20)],
+                                ci, pi, &para.text[..para.text.len().min(20)],
                                 para.has_para_text, para.char_count, para.controls.len());
                     }
                 }
@@ -6365,7 +8650,7 @@ fn test_model_table3_cell_text_check() {
         eprintln!("\n--- Saved Table[3] cell paragraphs ---");
         for (ci, cell) in saved_t3.cells.iter().enumerate() {
             for (pi, para) in cell.paragraphs.iter().enumerate() {
-                let has_text = !para.text().is_empty();
+                let has_text = !para.text.is_empty();
                 if has_text {
                     saved_para_with_text += 1;
                 } else {
@@ -6379,7 +8664,7 @@ fn test_model_table3_cell_text_check() {
                         "  cell[{}] para[{}]: text='{}' has_para_text={} char_count={} controls={}",
                         ci,
                         pi,
-                        &para.text()[..para.text().len().min(40)],
+                        &para.text[..para.text.len().min(40)],
                         para.has_para_text,
                         para.char_count,
                         para.controls.len()
@@ -6414,15 +8699,15 @@ fn test_model_table3_cell_text_check() {
             for pi in 0..opara_count {
                 let op = &orig_t3.cells[ci].paragraphs[pi];
                 let sp = &saved_t3.cells[ci].paragraphs[pi];
-                if op.text() != sp.text() || op.has_para_text != sp.has_para_text {
+                if op.text != sp.text || op.has_para_text != sp.has_para_text {
                     text_diff_cells.push((
                         ci,
                         format!(
                             "para[{}]: orig_text='{}' orig_flag={} saved_text='{}' saved_flag={}",
                             pi,
-                            &op.text()[..op.text().len().min(30)],
+                            &op.text[..op.text.len().min(30)],
                             op.has_para_text,
-                            &sp.text()[..sp.text().len().min(30)],
+                            &sp.text[..sp.text.len().min(30)],
                             sp.has_para_text
                         ),
                     ));
@@ -6487,12 +8772,12 @@ fn test_roundtrip_empty_cell_corruption() {
     let mut empty_cell_char_counts = std::collections::HashMap::new();
     for (ci, cell) in orig_t3.cells.iter().enumerate() {
         for (pi, para) in cell.paragraphs.iter().enumerate() {
-            if para.text().is_empty() && !para.has_para_text {
+            if para.text.is_empty() && !para.has_para_text {
                 empty_cell_count += 1;
                 *empty_cell_char_counts.entry(para.char_count).or_insert(0) += 1;
                 if ci < 5 {
                     eprintln!("  cell[{}] para[{}]: text='{}' has_para_text={} char_count={} char_count_msb={} controls={} raw_header_extra_len={}",
-                            ci, pi, para.text(), para.has_para_text, para.char_count, para.char_count_msb,
+                            ci, pi, para.text, para.has_para_text, para.char_count, para.char_count_msb,
                             para.controls.len(), para.raw_header_extra.len());
                     if para.raw_header_extra.len() >= 10 {
                         eprintln!("    raw_header_extra: {:02x?}", &para.raw_header_extra);
@@ -6666,7 +8951,7 @@ fn test_roundtrip_empty_cell_corruption() {
         let mut model_with_text = 0;
         for cell in &t3.cells {
             for para in &cell.paragraphs {
-                if para.text().is_empty() && !para.has_para_text {
+                if para.text.is_empty() && !para.has_para_text {
                     model_empty += 1;
                 } else {
                     model_with_text += 1;
@@ -6741,7 +9026,7 @@ fn test_saved_file_table_flags_and_origin() {
             let text_paras: usize = t
                 .cells
                 .iter()
-                .map(|c| c.paragraphs.iter().filter(|p| !p.text().is_empty()).count())
+                .map(|c| c.paragraphs.iter().filter(|p| !p.text.is_empty()).count())
                 .sum();
             eprintln!("  Original: para_pos={} ctrl_pos={} rows={} cols={} cells={} total_paras={} text_paras={} flags=0x{:08x} page_break={:?}",
                     pi, ci, t.row_count, t.col_count, t.cells.len(), total_paras, text_paras, t.attr, t.page_break);
@@ -6754,7 +9039,7 @@ fn test_saved_file_table_flags_and_origin() {
             let text_paras: usize = t
                 .cells
                 .iter()
-                .map(|c| c.paragraphs.iter().filter(|p| !p.text().is_empty()).count())
+                .map(|c| c.paragraphs.iter().filter(|p| !p.text.is_empty()).count())
                 .sum();
             eprintln!("  Saved:    para_pos={} ctrl_pos={} rows={} cols={} cells={} total_paras={} text_paras={} flags=0x{:08x} page_break={:?}",
                     pi, ci, t.row_count, t.col_count, t.cells.len(), total_paras, text_paras, t.attr, t.page_break);
@@ -6811,12 +9096,12 @@ fn test_saved_file_table_flags_and_origin() {
             for pi in 0..oc.paragraphs.len().min(sc.paragraphs.len()) {
                 let op = &oc.paragraphs[pi];
                 let sp = &sc.paragraphs[pi];
-                if op.text() != sp.text() {
+                if op.text != sp.text {
                     cell_diffs.push(format!(
                         "para[{}] text: '{}' vs '{}'",
                         pi,
-                        &op.text()[..op.text().len().min(30)],
-                        &sp.text()[..sp.text().len().min(30)]
+                        &op.text[..op.text.len().min(30)],
+                        &sp.text[..sp.text.len().min(30)]
                     ));
                 }
                 if op.char_count != sp.char_count {
@@ -6863,9 +9148,9 @@ fn test_saved_file_table_flags_and_origin() {
                 let op = &oc.paragraphs[pi];
                 let sp = &sc.paragraphs[pi];
                 eprintln!("    orig para[{}]: text={:?} char_count={} msb={} has_pt={} char_offsets={:?} char_shapes_len={}",
-                        pi, &op.text(), op.char_count, op.char_count_msb, op.has_para_text, &op.char_offsets(), op.char_shapes.len());
+                        pi, &op.text, op.char_count, op.char_count_msb, op.has_para_text, &op.char_offsets, op.char_shapes.len());
                 eprintln!("    saved para[{}]: text={:?} char_count={} msb={} has_pt={} char_offsets={:?} char_shapes_len={}",
-                        pi, &sp.text(), sp.char_count, sp.char_count_msb, sp.has_para_text, &sp.char_offsets(), sp.char_shapes.len());
+                        pi, &sp.text, sp.char_count, sp.char_count_msb, sp.has_para_text, &sp.char_offsets, sp.char_shapes.len());
             }
         }
     }
@@ -6885,11 +9170,11 @@ fn test_saved_file_table_flags_and_origin() {
     for pi in 0..min_paras {
         let op = &orig_doc.sections[0].paragraphs[pi];
         let sp = &saved_doc.sections[0].paragraphs[pi];
-        if op.text() != sp.text() || op.controls.len() != sp.controls.len() {
+        if op.text != sp.text || op.controls.len() != sp.controls.len() {
             non_table_diffs += 1;
             if non_table_diffs <= 5 {
                 eprintln!("  para[{}] differs: orig_text_len={} saved_text_len={} orig_ctrls={} saved_ctrls={}",
-                        pi, op.text().len(), sp.text().len(), op.controls.len(), sp.controls.len());
+                        pi, op.text.len(), sp.text.len(), op.controls.len(), sp.controls.len());
             }
         }
     }
@@ -6904,7 +9189,7 @@ fn test_saved_file_table_flags_and_origin() {
             eprintln!(
                 "  para[{}]: text_len={} controls={}",
                 pi,
-                sp.text().len(),
+                sp.text.len(),
                 sp.controls.len()
             );
         }
@@ -6918,8 +9203,8 @@ fn test_saved_file_table_flags_and_origin() {
             eprintln!(
                 "  ORIG para[{}]: text_len={} text={:?} ctrls={} ctrl_types={:?}",
                 pi,
-                p.text().len(),
-                &p.text().chars().take(30).collect::<String>(),
+                p.text.len(),
+                &p.text.chars().take(30).collect::<String>(),
                 p.controls.len(),
                 p.controls
                     .iter()
@@ -6943,8 +9228,8 @@ fn test_saved_file_table_flags_and_origin() {
             eprintln!(
                 "  SAVED para[{}]: text_len={} text={:?} ctrls={} ctrl_types={:?}",
                 pi,
-                p.text().len(),
-                &p.text().chars().take(30).collect::<String>(),
+                p.text.len(),
+                &p.text.chars().take(30).collect::<String>(),
                 p.controls.len(),
                 p.controls
                     .iter()
@@ -7013,9 +9298,9 @@ fn test_saved_file_table_flags_and_origin() {
             {
                 let op = &ot.cells[ci].paragraphs[pi];
                 let sp = &st.cells[ci].paragraphs[pi];
-                if !op.text().is_empty() && op.text() == sp.text() {
+                if !op.text.is_empty() && op.text == sp.text {
                     text_match_count += 1;
-                } else if !op.text().is_empty() && op.text() != sp.text() {
+                } else if !op.text.is_empty() && op.text != sp.text {
                     text_mismatch_count += 1;
                 }
             }
@@ -7046,7 +9331,7 @@ fn test_roundtrip_isolation_no_paste() {
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
     // Step 1: Re-serialize WITHOUT paste (just clear raw_stream)
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
     let saved_data = doc.export_hwp_native().unwrap();
     eprintln!(
         "원본: {} bytes, 재직렬화(no paste): {} bytes",
@@ -7194,7 +9479,7 @@ fn test_paste_table_then_export_validation() {
 
     // 간단한 HTML 테이블 paste
     let simple_table_html = r#"<table><tr><td>Cell A</td><td>Cell B</td></tr><tr><td>Cell C</td><td>Cell D</td></tr></table>"#;
-    let last_para = doc.document().sections[0].paragraphs.len() - 1;
+    let last_para = doc.document.sections[0].paragraphs.len() - 1;
     let result = doc.paste_html_native(0, last_para, 0, simple_table_html);
     match &result {
         Ok(r) => eprintln!("Paste result: {}", r),
@@ -7427,7 +9712,7 @@ fn test_trace_charshape_loss() {
     );
 
     // Step 4: Paste simple table
-    let last_para = doc.document().sections[0].paragraphs.len() - 1;
+    let last_para = doc.document.sections[0].paragraphs.len() - 1;
     let _ = doc.paste_html_native(
         0,
         last_para,
@@ -7533,7 +9818,7 @@ fn test_rp006_dangling_references() {
         // LIST_HEADER의 border_fill_id (셀) 및 TABLE의 border_fill_id
         if rec.tag_id == tags::HWPTAG_LIST_HEADER && rec.data.len() >= 34 {
             let bf_id = u16::from_le_bytes([rec.data[32], rec.data[33]]) as usize;
-            if bf_id > 0 && bf_id - 1 >= bf_count {
+            if bf_id > 0 && bf_id > bf_count {
                 dangling_bf.push((ri, "LIST_HEADER", bf_id));
             }
         }
@@ -7668,7 +9953,7 @@ fn test_template_comparison() {
         }
 
         let bytes = std::fs::read(path).unwrap();
-        let mut cfb = CfbReader::open(&bytes).expect(&format!("{} CFB 열기 실패", label));
+        let mut cfb = CfbReader::open(&bytes).unwrap_or_else(|_| panic!("{} CFB 열기 실패", label));
 
         // DocInfo 분석
         let doc_info_data = cfb.read_doc_info(true).expect("DocInfo 읽기 실패");
@@ -8048,8 +10333,8 @@ fn test_complex_comparison() {
 
     eprintln!("\n  --- Record-by-record comparison ---");
     eprintln!(
-        "  {:<6} {:<25} {:<6} {:<8} | {:<25} {:<6} {:<8} | {}",
-        "Idx", "Damaged Tag", "Lvl", "Size", "Fixed Tag", "Lvl", "Size", "Differences"
+        "  {:<6} {:<25} {:<6} {:<8} | {:<25} {:<6} {:<8} | Differences",
+        "Idx", "Damaged Tag", "Lvl", "Size", "Fixed Tag", "Lvl", "Size"
     );
     eprintln!("  {}", "-".repeat(120));
 
@@ -8911,8 +11196,8 @@ fn test_charshape_preservation_after_paste() {
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
     // 원본 CharShape 개수 확인
-    let orig_cs_count = doc.document().doc_info.char_shapes.len();
-    let orig_ps_count = doc.document().doc_info.para_shapes.len();
+    let orig_cs_count = doc.document.doc_info.char_shapes.len();
+    let orig_ps_count = doc.document.doc_info.para_shapes.len();
     eprintln!(
         "원본 CharShape: {}, ParaShape: {}",
         orig_cs_count, orig_ps_count
@@ -8920,7 +11205,7 @@ fn test_charshape_preservation_after_paste() {
 
     // raw_stream에서 CharShape 레코드 개수 확인
     let orig_raw_cs = doc
-        .document()
+        .document
         .doc_info
         .raw_stream
         .as_ref()
@@ -8934,12 +11219,12 @@ fn test_charshape_preservation_after_paste() {
 
     // HTML 테이블 붙여넣기
     let table_html = r#"<table><tr><td style="font-weight:bold">Bold A</td><td style="color:red">Red B</td></tr><tr><td>Cell C</td><td style="font-style:italic">Italic D</td></tr></table>"#;
-    let last_para = doc.document().sections[0].paragraphs.len() - 1;
+    let last_para = doc.document.sections[0].paragraphs.len() - 1;
     doc.paste_html_native(0, last_para, 0, table_html).unwrap();
 
     // 붙여넣기 후 CharShape 개수 확인
-    let post_cs_count = doc.document().doc_info.char_shapes.len();
-    let post_ps_count = doc.document().doc_info.para_shapes.len();
+    let post_cs_count = doc.document.doc_info.char_shapes.len();
+    let post_ps_count = doc.document.doc_info.para_shapes.len();
     eprintln!(
         "붙여넣기 후 CharShape: {}, ParaShape: {}",
         post_cs_count, post_ps_count
@@ -8953,7 +11238,7 @@ fn test_charshape_preservation_after_paste() {
 
     // raw_stream CharShape 레코드 확인
     let post_raw_cs = doc
-        .document()
+        .document
         .doc_info
         .raw_stream
         .as_ref()
@@ -10083,8 +12368,8 @@ fn test_step2_comparison() {
         eprintln!("  Total record data bytes: {}", total_data_bytes);
 
         eprintln!(
-            "\n{:<5} {:<5} {:<25} {:>8}  {}",
-            "Idx", "Lvl", "Tag", "Size", "Details"
+            "\n{:<5} {:<5} {:<25} {:>8}  Details",
+            "Idx", "Lvl", "Tag", "Size"
         );
         eprintln!("{:-<120}", "");
 
@@ -10287,8 +12572,8 @@ fn test_step2_comparison() {
     let mut total_diffs = 0;
 
     eprintln!(
-        "\n{:<5} | {:<30} {:>4} {:>6} | {:<30} {:>4} {:>6} | {}",
-        "#", "VALID Tag", "Lvl", "Size", "DAMAGED Tag", "Lvl", "Size", "Status"
+        "\n{:<5} | {:<30} {:>4} {:>6} | {:<30} {:>4} {:>6} | Status",
+        "#", "VALID Tag", "Lvl", "Size", "DAMAGED Tag", "Lvl", "Size"
     );
     eprintln!("{:-<130}", "");
 
@@ -11053,17 +13338,17 @@ fn test_simple_text_insert_and_save() {
         "원본: {} bytes, {}페이지, {}개 구역",
         data.len(),
         doc.page_count(),
-        doc.document().sections.len()
+        doc.document.sections.len()
     );
 
     // 첫 번째 구역, 첫 번째 문단에 텍스트 삽입
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     eprintln!("문단 수: {}", section.paragraphs.len());
     for (i, p) in section.paragraphs.iter().enumerate() {
         eprintln!(
             "  문단[{}]: text='{}' controls={} line_segs={}",
             i,
-            p.text(),
+            p.text,
             p.controls.len(),
             p.line_segs.len()
         );
@@ -11075,8 +13360,8 @@ fn test_simple_text_insert_and_save() {
     eprintln!("텍스트 삽입 결과: {}", result.unwrap());
 
     // 삽입 후 상태 확인
-    let section = &doc.document().sections[0];
-    eprintln!("삽입 후 문단[0]: text='{}'", section.paragraphs[0].text());
+    let section = &doc.document.sections[0];
+    eprintln!("삽입 후 문단[0]: text='{}'", section.paragraphs[0].text);
 
     // HWP 내보내기
     let saved = doc.export_hwp_native();
@@ -11095,10 +13380,10 @@ fn test_simple_text_insert_and_save() {
     let doc2 = doc2.unwrap();
     eprintln!("재파싱 성공: {}페이지", doc2.page_count());
 
-    let section2 = &doc2.document().sections[0];
-    eprintln!("재파싱 문단[0]: text='{}'", section2.paragraphs[0].text());
+    let section2 = &doc2.document.sections[0];
+    eprintln!("재파싱 문단[0]: text='{}'", section2.paragraphs[0].text);
     assert!(
-        section2.paragraphs[0].text().contains("가나다라마바사아"),
+        section2.paragraphs[0].text.contains("가나다라마바사아"),
         "저장된 파일에 삽입한 텍스트가 없음"
     );
 }
@@ -11464,8 +13749,7 @@ fn test_empty_save_analysis() {
             let ch = u16::from_le_bytes([data[i], data[i + 1]]);
             match ch {
                 // Extended controls take 8 WCHARs (16 bytes)
-                0x0001 | 0x0002 | 0x0003 | 0x000B | 0x000C | 0x000D | 0x000E | 0x000F | 0x0004
-                | 0x0005 | 0x0006 | 0x0007 | 0x0008 | 0x0009 | 0x000A => {
+                0x0001..=0x000F => {
                     let name = match ch {
                         0x0002 => "SEC/COL",
                         0x0003 => "FIELD_BEGIN",
@@ -11526,9 +13810,9 @@ fn test_empty_save_analysis() {
         // textStartPos(4) + lineVPos(4) + lineHPos(4) + lineHeight(4)
         // + textPartHeight(4) + distBaseline(4) + lineSpacing(4) + colStartPos(4) + segWidth(4)
         // Some versions use 32 bytes per segment
-        let seg_size = if data.len() % 36 == 0 {
+        let seg_size = if data.len().is_multiple_of(36) {
             36
-        } else if data.len() % 32 == 0 {
+        } else if data.len().is_multiple_of(32) {
             32
         } else {
             36
@@ -12026,7 +14310,7 @@ fn test_text_insert_detailed_diff() {
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
     // 텍스트 삽입
-    doc.insert_text_native(0, 0, 0, "가나다라마바사아");
+    doc.insert_text_native(0, 0, 0, "가나다라마바사아").unwrap();
     let saved = doc.export_hwp_native().unwrap();
 
     // 레코드 파싱
@@ -12156,7 +14440,7 @@ fn test_roundtrip_no_edit() {
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
     // raw_stream 무효화 (재직렬화 유도)
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
 
     let saved = doc.export_hwp_native().unwrap();
     let _ = std::fs::create_dir_all("output");
@@ -12250,14 +14534,14 @@ fn test_empty_hwp_editing_area() {
     eprintln!("{}", "=".repeat(70));
 
     // 1. DocProperties 캐럿 정보
-    let props = &doc.document().doc_properties;
+    let props = &doc.document.doc_properties;
     eprintln!("\n--- DocProperties 캐럿 정보 ---");
     eprintln!("  caret_list_id:  {}", props.caret_list_id);
     eprintln!("  caret_para_id:  {}", props.caret_para_id);
     eprintln!("  caret_char_pos: {}", props.caret_char_pos);
 
     // 2. PageDef (용지 설정)
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     let page_def = &section.section_def.page_def;
     eprintln!("\n--- PageDef (용지 설정) ---");
     eprintln!(
@@ -12340,7 +14624,7 @@ fn test_empty_hwp_editing_area() {
         eprintln!(
             "  문단[{}]: text='{}' char_count={} controls={}",
             pi,
-            para.text(),
+            para.text,
             para.char_count,
             para.controls.len()
         );
@@ -12427,8 +14711,8 @@ fn test_empty_hwp_editing_area() {
     // 6. ParaShape 정보 (첫 문단의 줄간격 등)
     if let Some(first_para) = section.paragraphs.first() {
         let ps_id = first_para.para_shape_id as usize;
-        if ps_id < doc.document().doc_info.para_shapes.len() {
-            let ps = &doc.document().doc_info.para_shapes[ps_id];
+        if ps_id < doc.document.doc_info.para_shapes.len() {
+            let ps = &doc.document.doc_info.para_shapes[ps_id];
             eprintln!("\n--- ParaShape[{}] (첫 문단 문단모양) ---", ps_id);
             eprintln!("  line_spacing_type:  {:?}", ps.line_spacing_type);
             eprintln!("  line_spacing:       {}", ps.line_spacing);
@@ -12442,8 +14726,8 @@ fn test_empty_hwp_editing_area() {
     if let Some(first_para) = section.paragraphs.first() {
         if let Some(first_cs) = first_para.char_shapes.first() {
             let cs_id = first_cs.char_shape_id as usize;
-            if cs_id < doc.document().doc_info.char_shapes.len() {
-                let cs = &doc.document().doc_info.char_shapes[cs_id];
+            if cs_id < doc.document.doc_info.char_shapes.len() {
+                let cs = &doc.document.doc_info.char_shapes[cs_id];
                 eprintln!("\n--- CharShape[{}] (첫 문단 글자모양) ---", cs_id);
                 eprintln!(
                     "  base_size:  {} ({:.1}pt)",
@@ -12490,13 +14774,12 @@ fn test_save_text_only() {
         assert!(result.is_ok(), "텍스트 삽입 실패: {:?}", result.err());
 
         // 삽입 후 문단 상태 확인
-        let para = &doc.document().sections[0].paragraphs[0];
+        let para = &doc.document.sections[0].paragraphs[0];
         eprintln!(
             "  삽입 후: text='{}' char_count={}",
-            para.text(),
-            para.char_count
+            para.text, para.char_count
         );
-        eprintln!("  char_offsets: {:?}", &para.char_offsets());
+        eprintln!("  char_offsets: {:?}", &para.char_offsets);
         eprintln!(
             "  char_shapes: {:?}",
             para.char_shapes
@@ -12525,21 +14808,20 @@ fn test_save_text_only() {
         let doc2 = HwpDocument::from_bytes(&saved_data);
         assert!(doc2.is_ok(), "재파싱 실패: {:?}", doc2.err());
         let doc2 = doc2.unwrap();
-        let para2 = &doc2.document().sections[0].paragraphs[0];
+        let para2 = &doc2.document.sections[0].paragraphs[0];
         eprintln!(
             "  재파싱: text='{}' char_count={}",
-            para2.text(),
-            para2.char_count
+            para2.text, para2.char_count
         );
         assert!(
-            para2.text().contains(text),
+            para2.text.contains(text),
             "재파싱 텍스트 불일치: expected '{}', got '{}'",
             text,
-            para2.text()
+            para2.text
         );
 
         // 캐럿 위치 검증
-        let caret = &doc2.document().doc_properties;
+        let caret = &doc2.document.doc_properties;
         eprintln!(
             "  캐럿: list_id={} para_id={} char_pos={}",
             caret.caret_list_id, caret.caret_para_id, caret.caret_char_pos
@@ -12821,23 +15103,23 @@ fn test_analyze_reference_table() {
     eprintln!("{}", "=".repeat(60));
 
     // 1. 캐럿 위치 정보
-    let dp = &doc.document().doc_properties;
+    let dp = &doc.document.doc_properties;
     eprintln!("\n  [캐럿 위치]");
     eprintln!("  caret_list_id:  {}", dp.caret_list_id);
     eprintln!("  caret_para_id:  {}", dp.caret_para_id);
     eprintln!("  caret_char_pos: {}", dp.caret_char_pos);
 
     // 2. 섹션/문단 구조
-    for (si, sec) in doc.document().sections.iter().enumerate() {
+    for (si, sec) in doc.document.sections.iter().enumerate() {
         eprintln!("\n  [섹션 {}] 문단 수: {}", si, sec.paragraphs.len());
         for (pi, para) in sec.paragraphs.iter().enumerate() {
             eprintln!(
                 "  문단[{}]: text='{}' char_count={} controls={} char_offsets={:?}",
                 pi,
-                para.text(),
+                para.text,
                 para.char_count,
                 para.controls.len(),
-                para.char_offsets()
+                para.char_offsets
             );
             eprintln!(
                 "    control_mask=0x{:08X} para_shape_id={} style_id={}",
@@ -12915,11 +15197,7 @@ fn test_analyze_reference_table() {
                             for (cpi, cp) in cell.paragraphs.iter().enumerate() {
                                 eprintln!(
                                     "        para[{}]: text='{}' cc={} cs={:?} ls={:?}",
-                                    cpi,
-                                    cp.text(),
-                                    cp.char_count,
-                                    cp.char_shapes,
-                                    cp.line_segs
+                                    cpi, cp.text, cp.char_count, cp.char_shapes, cp.line_segs
                                 );
                                 eprintln!("          control_mask=0x{:08X} raw_header_extra({} bytes): {:02x?}",
                                         cp.control_mask, cp.raw_header_extra.len(),
@@ -12988,24 +15266,24 @@ fn test_analyze_reference_table() {
     eprintln!("\n  [DocInfo]");
     eprintln!(
         "  bin_data_count: {}",
-        doc.document().doc_info.bin_data_list.len()
+        doc.document.doc_info.bin_data_list.len()
     );
     eprintln!(
         "  border_fill_count: {}",
-        doc.document().doc_info.border_fills.len()
+        doc.document.doc_info.border_fills.len()
     );
     eprintln!(
         "  char_shape_count: {}",
-        doc.document().doc_info.char_shapes.len()
+        doc.document.doc_info.char_shapes.len()
     );
     eprintln!(
         "  para_shape_count: {}",
-        doc.document().doc_info.para_shapes.len()
+        doc.document.doc_info.para_shapes.len()
     );
 
     // 6. BorderFill 상세 분석
     eprintln!("\n  [BorderFill 상세]");
-    for (bi, bf) in doc.document().doc_info.border_fills.iter().enumerate() {
+    for (bi, bf) in doc.document.doc_info.border_fills.iter().enumerate() {
         eprintln!(
             "  bf[{}]: borders=[{:?}, {:?}, {:?}, {:?}] diag={:?}",
             bi, bf.borders[0], bf.borders[1], bf.borders[2], bf.borders[3], bf.diagonal
@@ -13051,25 +15329,18 @@ fn test_save_table_1x1() {
 
     // 셀 내부 문단: 빈 문단 (CR만, char_count=1, MSB set)
     let cell_seg_width = 40932; // 참조: cell_width - 패딩(510+510) - 2
-    let cell_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.char_count = 1;
-
-        paragraph_value.char_count_msb = true;
-        // 참조: 0x80000001
-        paragraph_value.control_mask = 0;
-
-        paragraph_value.para_shape_id = 0;
-        // empty.hwp의 기존 para_shape 사용
-        paragraph_value.style_id = 0;
-
-        paragraph_value.char_shapes = vec![crate::model::paragraph::CharShapeRef {
+    let cell_para = Paragraph {
+        text: String::new(),
+        char_count: 1,
+        char_count_msb: true, // 참조: 0x80000001
+        control_mask: 0,
+        para_shape_id: 0, // empty.hwp의 기존 para_shape 사용
+        style_id: 0,
+        char_shapes: vec![crate::model::paragraph::CharShapeRef {
             start_pos: 0,
             char_shape_id: 0, // empty.hwp의 기존 char_shape 사용
-        }];
-
-        paragraph_value.line_segs = vec![LineSeg {
+        }],
+        line_segs: vec![LineSeg {
             text_start: 0,
             vertical_pos: 0,
             line_height: 1000,
@@ -13078,14 +15349,11 @@ fn test_save_table_1x1() {
             line_spacing: 600,
             column_start: 0,
             segment_width: cell_seg_width,
-            tag: 0x00060000,
-        }];
-
-        paragraph_value.has_para_text = false;
-        // 빈 문단: PARA_TEXT 없음
-        paragraph_value.raw_header_extra =
-            vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
-        paragraph_value
+            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
+        }],
+        has_para_text: false, // 빈 문단: PARA_TEXT 없음
+        raw_header_extra: vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ..Default::default()
     };
 
     let cell = Cell {
@@ -13133,7 +15401,9 @@ fn test_save_table_1x1() {
     };
 
     // DocInfo에 실선 테두리 BorderFill 추가 (참조: bf[0])
-    use crate::model::style::{BorderFill, BorderLine, BorderLineType, DiagonalLine, Fill};
+    use crate::model::style::{
+        BorderFill, BorderLine, BorderLineType, CenterLine, DiagonalLine, Fill,
+    };
     let solid_border = BorderLine {
         line_type: BorderLineType::Solid,
         width: 1,
@@ -13148,10 +15418,13 @@ fn test_save_table_1x1() {
             width: 0,
             color: 0,
         },
+        center_line: CenterLine::None,
         fill: Fill::default(),
+        three_d: false,
+        break_cell_separate_line: false,
     };
-    doc.mutate_document().doc_info.border_fills.push(new_bf);
-    let table_bf_id = doc.document().doc_info.border_fills.len() as u16; // 1-based ID
+    doc.document.doc_info.border_fills.push(new_bf);
+    let table_bf_id = doc.document.doc_info.border_fills.len() as u16; // 1-based ID
 
     let table = Table {
         attr: 0x082A2210, // 참조: CommonObjAttr flags
@@ -13179,13 +15452,13 @@ fn test_save_table_1x1() {
     };
     eprintln!(
         "  DocInfo: border_fill_count={}, table_bf_id={}",
-        doc.document().doc_info.border_fills.len(),
+        doc.document.doc_info.border_fills.len(),
         table_bf_id
     );
 
     // 첫 번째 문단에 Table 컨트롤 추가
     {
-        let para = &mut doc.mutate_document().sections[0].paragraphs[0];
+        let para = &mut doc.document.sections[0].paragraphs[0];
         para.controls.push(Control::Table(Box::new(table)));
         para.ctrl_data_records.push(None);
         para.char_count += 8; // 표 제어문자 8 code units
@@ -13198,25 +15471,18 @@ fn test_save_table_1x1() {
     }
 
     // 두 번째 빈 문단 추가 (HWP는 표 삽입 시 아래에 빈 문단을 자동 추가)
-    let empty_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.char_count = 1;
-        // CR만
-        paragraph_value.char_count_msb = true;
-        // 참조: 0x80000001
-        paragraph_value.control_mask = 0;
-
-        paragraph_value.para_shape_id = 0;
-        // empty.hwp의 기존 para_shape 사용
-        paragraph_value.style_id = 0;
-
-        paragraph_value.char_shapes = vec![crate::model::paragraph::CharShapeRef {
+    let empty_para = Paragraph {
+        text: String::new(),
+        char_count: 1,        // CR만
+        char_count_msb: true, // 참조: 0x80000001
+        control_mask: 0,
+        para_shape_id: 0, // empty.hwp의 기존 para_shape 사용
+        style_id: 0,
+        char_shapes: vec![crate::model::paragraph::CharShapeRef {
             start_pos: 0,
             char_shape_id: 0,
-        }];
-
-        paragraph_value.line_segs = vec![LineSeg {
+        }],
+        line_segs: vec![LineSeg {
             text_start: 0,
             vertical_pos: 1848, // 참조: 표 아래 위치
             line_height: 1000,
@@ -13225,33 +15491,28 @@ fn test_save_table_1x1() {
             line_spacing: 600,
             column_start: 0,
             segment_width: 42520, // 참조: 편집 영역 전체 너비
-            tag: 0x00060000,
-        }];
-
-        paragraph_value.has_para_text = false;
-
-        paragraph_value.raw_header_extra =
-            vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
-        paragraph_value
+            tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
+        }],
+        has_para_text: false,
+        raw_header_extra: vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ..Default::default()
     };
-    doc.mutate_document().sections[0]
-        .paragraphs
-        .push(empty_para);
+    doc.document.sections[0].paragraphs.push(empty_para);
 
     // raw_stream 무효화 (재직렬화 유도)
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
 
     // 캐럿 위치: 두 번째 문단(표 아래 빈 줄) 시작
-    doc.mutate_document().doc_properties.caret_list_id = 1; // 문단 인덱스 1
-    doc.mutate_document().doc_properties.caret_para_id = 0;
-    doc.mutate_document().doc_properties.caret_char_pos = 0;
-    doc.mutate_document().doc_info.raw_stream = None;
-    doc.mutate_document().doc_properties.raw_data = None;
+    doc.document.doc_properties.caret_list_id = 1; // 문단 인덱스 1
+    doc.document.doc_properties.caret_para_id = 0;
+    doc.document.doc_properties.caret_char_pos = 0;
+    doc.document.doc_info.raw_stream = None;
+    doc.document.doc_properties.raw_data = None;
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     eprintln!(
         "  문단[0]: text='{}' char_count={} controls={} seg_width={}",
-        para.text(),
+        para.text,
         para.char_count,
         para.controls.len(),
         para.line_segs
@@ -13259,10 +15520,10 @@ fn test_save_table_1x1() {
             .map(|ls| ls.segment_width)
             .unwrap_or(-1)
     );
-    let para1 = &doc.document().sections[0].paragraphs[1];
+    let para1 = &doc.document.sections[0].paragraphs[1];
     eprintln!(
         "  문단[1]: text='{}' char_count={} vpos={}",
-        para1.text(),
+        para1.text,
         para1.char_count,
         para1
             .line_segs
@@ -13289,10 +15550,10 @@ fn test_save_table_1x1() {
     let doc2 = doc2.unwrap();
 
     // 표 컨트롤 존재 검증
-    let para2 = &doc2.document().sections[0].paragraphs[0];
+    let para2 = &doc2.document.sections[0].paragraphs[0];
     eprintln!(
         "  재파싱: text='{}' char_count={} controls={}",
-        para2.text(),
+        para2.text,
         para2.char_count,
         para2.controls.len()
     );
@@ -13322,7 +15583,10 @@ fn test_save_table_1x1() {
                 cell.row,
                 cell.width,
                 cell.height,
-                cell.paragraphs.first().map(|p| p.text()).unwrap_or("")
+                cell.paragraphs
+                    .first()
+                    .map(|p| p.text.as_str())
+                    .unwrap_or("")
             );
         }
         assert_eq!(t.row_count, 1);
@@ -13335,10 +15599,10 @@ fn test_save_table_1x1() {
 
     // 두 번째 문단 (표 아래 빈 줄) 검증
     assert!(
-        doc2.document().sections[0].paragraphs.len() >= 2,
+        doc2.document.sections[0].paragraphs.len() >= 2,
         "표 아래 빈 문단이 없음"
     );
-    let para_below = &doc2.document().sections[0].paragraphs[1];
+    let para_below = &doc2.document.sections[0].paragraphs[1];
     eprintln!(
         "  문단[1]: char_count={} controls={}",
         para_below.char_count,
@@ -13576,7 +15840,7 @@ fn test_analyze_reference_picture() {
     // === 표준 파서 성공 경로 ===
 
     // 1. 캐럿 위치
-    let dp = &doc.document().doc_properties;
+    let dp = &doc.document.doc_properties;
     eprintln!("\n  [캐럿 위치]");
     eprintln!("  caret_list_id:  {}", dp.caret_list_id);
     eprintln!("  caret_para_id:  {}", dp.caret_para_id);
@@ -13585,9 +15849,9 @@ fn test_analyze_reference_picture() {
     // 2. BinData 목록
     eprintln!(
         "\n  [BinData 목록] ({} 개)",
-        doc.document().doc_info.bin_data_list.len()
+        doc.document.doc_info.bin_data_list.len()
     );
-    for (i, bd) in doc.document().doc_info.bin_data_list.iter().enumerate() {
+    for (i, bd) in doc.document.doc_info.bin_data_list.iter().enumerate() {
         eprintln!(
             "  [{}] attr=0x{:04X} type={:?} storage_id={} ext={:?} compression={:?} status={:?}",
             i, bd.attr, bd.data_type, bd.storage_id, bd.extension, bd.compression, bd.status
@@ -13605,9 +15869,9 @@ fn test_analyze_reference_picture() {
     // 3. BinDataContent 목록
     eprintln!(
         "\n  [BinDataContent 목록] ({} 개)",
-        doc.document().bin_data_content.len()
+        doc.document.bin_data_content.len()
     );
-    for (i, bc) in doc.document().bin_data_content.iter().enumerate() {
+    for (i, bc) in doc.document.bin_data_content.iter().enumerate() {
         eprintln!(
             "  [{}] id={} ext='{}' data_size={} bytes",
             i,
@@ -13616,7 +15880,7 @@ fn test_analyze_reference_picture() {
             bc.data.len()
         );
         if bc.data.len() >= 8 {
-            let sig = &bc.data[..8];
+            let sig = &bc.data.load()[..8];
             let format = if sig[0..2] == [0xFF, 0xD8] {
                 "JPEG"
             } else if sig[0..4] == [0x89, 0x50, 0x4E, 0x47] {
@@ -13633,17 +15897,17 @@ fn test_analyze_reference_picture() {
     }
 
     // 4. 섹션/문단 구조 상세
-    for (si, sec) in doc.document().sections.iter().enumerate() {
+    for (si, sec) in doc.document.sections.iter().enumerate() {
         eprintln!("\n  [섹션 {}] 문단 수: {}", si, sec.paragraphs.len());
         for (pi, para) in sec.paragraphs.iter().enumerate() {
             eprintln!(
                 "  문단[{}]: text='{}' char_count={} msb={} controls={} char_offsets={:?}",
                 pi,
-                para.text(),
+                para.text,
                 para.char_count,
                 para.char_count_msb,
                 para.controls.len(),
-                para.char_offsets()
+                para.char_offsets
             );
             eprintln!(
                 "    control_mask=0x{:08X} para_shape_id={} style_id={}",
@@ -13809,19 +16073,19 @@ fn test_analyze_reference_picture() {
     eprintln!("\n  [DocInfo]");
     eprintln!(
         "  bin_data_count: {}",
-        doc.document().doc_info.bin_data_list.len()
+        doc.document.doc_info.bin_data_list.len()
     );
     eprintln!(
         "  border_fill_count: {}",
-        doc.document().doc_info.border_fills.len()
+        doc.document.doc_info.border_fills.len()
     );
     eprintln!(
         "  char_shape_count: {}",
-        doc.document().doc_info.char_shapes.len()
+        doc.document.doc_info.char_shapes.len()
     );
     eprintln!(
         "  para_shape_count: {}",
-        doc.document().doc_info.para_shapes.len()
+        doc.document.doc_info.para_shapes.len()
     );
 
     // 8. CFB 스트림 목록
@@ -13858,7 +16122,7 @@ fn test_save_picture() {
     let ref_doc = HwpDocument::from_bytes(&ref_data).unwrap();
 
     // 참조 파일에서 Picture 컨트롤 추출
-    let ref_pic = ref_doc.document().sections[0].paragraphs[0]
+    let ref_pic = ref_doc.document.sections[0].paragraphs[0]
         .controls
         .iter()
         .find_map(|c| {
@@ -13870,8 +16134,8 @@ fn test_save_picture() {
         })
         .expect("참조 파일에 Picture 컨트롤 없음");
 
-    let ref_bindata = &ref_doc.document().doc_info.bin_data_list[0];
-    let ref_bincontent = &ref_doc.document().bin_data_content[0];
+    let ref_bindata = &ref_doc.document.doc_info.bin_data_list[0];
+    let ref_bincontent = &ref_doc.document.bin_data_content[0];
 
     let pic_width = ref_pic.common.width;
     let pic_height = ref_pic.common.height;
@@ -13884,9 +16148,9 @@ fn test_save_picture() {
     );
     eprintln!(
         "  참조 캐럿: list_id={} para_id={} char_pos={}",
-        ref_doc.document().doc_properties.caret_list_id,
-        ref_doc.document().doc_properties.caret_para_id,
-        ref_doc.document().doc_properties.caret_char_pos
+        ref_doc.document.doc_properties.caret_list_id,
+        ref_doc.document.doc_properties.caret_para_id,
+        ref_doc.document.doc_properties.caret_char_pos
     );
 
     // 2. empty.hwp 로드
@@ -13910,13 +16174,10 @@ fn test_save_picture() {
         raw_data: None,
         ..Default::default()
     };
-    doc.mutate_document()
-        .doc_info
-        .bin_data_list
-        .push(bin_data_entry);
+    doc.document.doc_info.bin_data_list.push(bin_data_entry);
 
     // BinDataContent 추가
-    doc.mutate_document().bin_data_content.push(BinDataContent {
+    doc.document.bin_data_content.push(BinDataContent {
         id: 1,
         data: ref_bincontent.data.clone(),
         extension: ref_bincontent.extension.clone(),
@@ -13925,6 +16186,7 @@ fn test_save_picture() {
     // 4. Picture 컨트롤 구성 (참조 파일의 정확한 값 사용)
     let picture = crate::model::image::Picture {
         common: ref_pic.common.clone(),
+        border_paint_fingerprint: None,
         shape_attr: ref_pic.shape_attr.clone(),
         border_color: ref_pic.border_color,
         border_width: ref_pic.border_width,
@@ -13934,15 +16196,20 @@ fn test_save_picture() {
         crop: ref_pic.crop.clone(),
         padding: ref_pic.padding.clone(),
         image_attr: ref_pic.image_attr.clone(),
-        hwpx_image_reference: ref_pic.hwpx_image_reference,
+        href: ref_pic.href.clone(),
         border_opacity: ref_pic.border_opacity,
         instance_id: ref_pic.instance_id,
         raw_picture_extra: ref_pic.raw_picture_extra.clone(),
+        effects: ref_pic.effects.clone(),
         caption: None,
+        img_dim: (0, 0),
+        reverse: ref_pic.reverse,
+        lock: false,
+        hwpx_image_reference: None,
     };
 
     // 5. 문단 구성 (참조 파일: 단일 문단에 SectionDef + ColumnDef + Picture)
-    let first_para = &doc.document().sections[0].paragraphs[0];
+    let first_para = &doc.document.sections[0].paragraphs[0];
     let existing_controls: Vec<Control> = first_para.controls.clone();
 
     // 참조: char_count=25 (msb=true), control_mask=0x00000804
@@ -13951,32 +16218,24 @@ fn test_save_picture() {
     new_controls.push(Control::Picture(Box::new(picture)));
 
     // 참조 문단의 정확한 값 사용
-    let ref_para = &ref_doc.document().sections[0].paragraphs[0];
-    let pic_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.char_count = 25;
-        // secd(8) + cold(8) + gso(8) + CR(1) = 25
-        paragraph_value.char_count_msb = true;
-        // 참조: msb=true
-        paragraph_value.control_mask = 0x00000804;
-
-        paragraph_value.para_shape_id = first_para.para_shape_id;
-        // empty.hwp 기본값 사용
-        paragraph_value.style_id = first_para.style_id;
-
-        paragraph_value.raw_break_type = ref_para.raw_break_type;
-        // 참조: 0x03
-        paragraph_value.char_shapes = vec![CharShapeRef {
+    let ref_para = &ref_doc.document.sections[0].paragraphs[0];
+    let pic_para = Paragraph {
+        text: String::new(),
+        char_count: 25,       // secd(8) + cold(8) + gso(8) + CR(1) = 25
+        char_count_msb: true, // 참조: msb=true
+        control_mask: 0x00000804,
+        para_shape_id: first_para.para_shape_id, // empty.hwp 기본값 사용
+        style_id: first_para.style_id,
+        raw_break_type: ref_para.raw_break_type, // 참조: 0x03
+        char_shapes: vec![CharShapeRef {
             start_pos: 0,
             char_shape_id: first_para
                 .char_shapes
                 .first()
                 .map(|cs| cs.char_shape_id)
                 .unwrap_or(0),
-        }];
-
-        paragraph_value.line_segs = vec![LineSeg {
+        }],
+        line_segs: vec![LineSeg {
             text_start: 0,
             vertical_pos: 0,
             line_height: ref_para.line_segs[0].line_height, // 참조: 14775 (=이미지 높이)
@@ -13985,29 +16244,26 @@ fn test_save_picture() {
             line_spacing: ref_para.line_segs[0].line_spacing,
             column_start: 0,
             segment_width: ref_para.line_segs[0].segment_width, // 참조: 42520
-            tag: ref_para.line_segs[0].tag,                     // 참조: 0x00060000
-        }];
-
-        paragraph_value.has_para_text = true;
-
-        paragraph_value.controls = new_controls;
-
-        paragraph_value.raw_header_extra = first_para.raw_header_extra.clone();
-        paragraph_value
+            tag: ref_para.line_segs[0].tag, // 참조: LineSeg::TAG_SINGLE_SEGMENT_LINE
+        }],
+        has_para_text: true,
+        controls: new_controls,
+        raw_header_extra: first_para.raw_header_extra.clone(),
+        ..Default::default()
     };
 
     // 참조: 문단 1개만 (참조 파일에는 두 번째 문단이 없음)
-    doc.mutate_document().sections[0].paragraphs = vec![pic_para];
+    doc.document.sections[0].paragraphs = vec![pic_para];
 
     // 6. raw_stream 무효화 (재직렬화)
-    doc.mutate_document().sections[0].raw_stream = None;
-    doc.mutate_document().doc_info.raw_stream = None;
-    doc.mutate_document().doc_properties.raw_data = None;
+    doc.document.sections[0].raw_stream = None;
+    doc.document.doc_info.raw_stream = None;
+    doc.document.doc_properties.raw_data = None;
 
     // 캐럿 위치 (참조: list_id=0, para_id=0, char_pos=24)
-    doc.mutate_document().doc_properties.caret_list_id = 0;
-    doc.mutate_document().doc_properties.caret_para_id = 0;
-    doc.mutate_document().doc_properties.caret_char_pos = 24;
+    doc.document.doc_properties.caret_list_id = 0;
+    doc.document.doc_properties.caret_para_id = 0;
+    doc.document.doc_properties.caret_char_pos = 24;
 
     // 7. 저장
     let saved = doc.export_hwp_native();
@@ -14027,7 +16283,7 @@ fn test_save_picture() {
     let doc2 = doc2.unwrap();
 
     // Picture 컨트롤 존재 검증
-    let para2 = &doc2.document().sections[0].paragraphs[0];
+    let para2 = &doc2.document.sections[0].paragraphs[0];
     eprintln!(
         "  재파싱: char_count={} msb={} controls={}",
         para2.char_count,
@@ -14071,24 +16327,24 @@ fn test_save_picture() {
 
     // BinData 검증
     assert_eq!(
-        doc2.document().doc_info.bin_data_list.len(),
+        doc2.document.doc_info.bin_data_list.len(),
         1,
         "BinData 없음"
     );
     assert_eq!(
-        doc2.document().doc_info.bin_data_list[0].data_type,
+        doc2.document.doc_info.bin_data_list[0].data_type,
         BinDataType::Embedding
     );
-    assert_eq!(doc2.document().doc_info.bin_data_list[0].storage_id, 1);
+    assert_eq!(doc2.document.doc_info.bin_data_list[0].storage_id, 1);
 
     // BinDataContent 검증
     assert_eq!(
-        doc2.document().bin_data_content.len(),
+        doc2.document.bin_data_content.len(),
         1,
         "BinDataContent 없음"
     );
     assert_eq!(
-        doc2.document().bin_data_content[0].data.len(),
+        doc2.document.bin_data_content[0].data.len(),
         ref_bincontent.data.len(),
         "이미지 데이터 크기 불일치"
     );
@@ -14096,9 +16352,9 @@ fn test_save_picture() {
     // 캐럿 위치 검증
     eprintln!(
         "  캐럿: list_id={} para_id={} char_pos={}",
-        doc2.document().doc_properties.caret_list_id,
-        doc2.document().doc_properties.caret_para_id,
-        doc2.document().doc_properties.caret_char_pos
+        doc2.document.doc_properties.caret_list_id,
+        doc2.document.doc_properties.caret_para_id,
+        doc2.document.doc_properties.caret_char_pos
     );
 
     // 9. 저장 레코드 덤프 (참조 파일과 비교)
@@ -14351,7 +16607,7 @@ fn test_analyze_pic_in_table() {
     // === 표준 파서 성공 ===
 
     // 1. 캐럿 위치
-    let dp = &doc.document().doc_properties;
+    let dp = &doc.document.doc_properties;
     eprintln!("\n  [캐럿 위치]");
     eprintln!(
         "  list_id={} para_id={} char_pos={}",
@@ -14361,9 +16617,9 @@ fn test_analyze_pic_in_table() {
     // 2. BinData
     eprintln!(
         "\n  [BinData] ({} 개)",
-        doc.document().doc_info.bin_data_list.len()
+        doc.document.doc_info.bin_data_list.len()
     );
-    for (i, bd) in doc.document().doc_info.bin_data_list.iter().enumerate() {
+    for (i, bd) in doc.document.doc_info.bin_data_list.iter().enumerate() {
         eprintln!(
             "  [{}] attr=0x{:04X} type={:?} storage_id={} ext={:?}",
             i, bd.attr, bd.data_type, bd.storage_id, bd.extension
@@ -14371,9 +16627,9 @@ fn test_analyze_pic_in_table() {
     }
     eprintln!(
         "  [BinDataContent] ({} 개)",
-        doc.document().bin_data_content.len()
+        doc.document.bin_data_content.len()
     );
-    for (i, bc) in doc.document().bin_data_content.iter().enumerate() {
+    for (i, bc) in doc.document.bin_data_content.iter().enumerate() {
         eprintln!(
             "  [{}] id={} ext='{}' size={}",
             i,
@@ -14384,7 +16640,7 @@ fn test_analyze_pic_in_table() {
     }
 
     // 3. 문단/컨트롤 구조 (재귀적)
-    for (si, sec) in doc.document().sections.iter().enumerate() {
+    for (si, sec) in doc.document.sections.iter().enumerate() {
         eprintln!("\n  [섹션 {}] 문단: {}", si, sec.paragraphs.len());
         for (pi, para) in sec.paragraphs.iter().enumerate() {
             eprintln!(
@@ -14572,11 +16828,11 @@ fn test_analyze_pic_in_table() {
     // 6. 라운드트립 검증
     eprintln!("\n  [라운드트립 검증]");
     let mut doc_mut = HwpDocument::from_bytes(&data).unwrap();
-    for sec in &mut doc_mut.mutate_document().sections {
+    for sec in &mut doc_mut.document.sections {
         sec.raw_stream = None;
     }
-    doc_mut.mutate_document().doc_info.raw_stream = None;
-    doc_mut.mutate_document().doc_properties.raw_data = None;
+    doc_mut.document.doc_info.raw_stream = None;
+    doc_mut.document.doc_properties.raw_data = None;
 
     let saved = doc_mut.export_hwp_native();
     match saved {
@@ -14652,7 +16908,7 @@ fn test_analyze_pic_in_table() {
 
                     // 표 안 이미지 보존 확인
                     let mut pic_in_cell = false;
-                    for sec in &doc2.document().sections {
+                    for sec in &doc2.document.sections {
                         for para in &sec.paragraphs {
                             for ctrl in &para.controls {
                                 if let Control::Table(t) = ctrl {
@@ -14721,7 +16977,7 @@ fn test_roundtrip_all_controls() {
 
         // 컨트롤 종류 카운트
         let mut ctrl_counts = std::collections::HashMap::new();
-        for sec in &doc.document().sections {
+        for sec in &doc.document.sections {
             fn count_controls(
                 paras: &[crate::model::paragraph::Paragraph],
                 counts: &mut std::collections::HashMap<String, usize>,
@@ -14779,8 +17035,8 @@ fn test_roundtrip_all_controls() {
         eprintln!("\n  --- {} ---", sample_path);
         eprintln!(
             "  섹션: {} 문단: {}",
-            doc.document().sections.len(),
-            doc.document()
+            doc.document.sections.len(),
+            doc.document
                 .sections
                 .iter()
                 .map(|s| s.paragraphs.len())
@@ -14795,11 +17051,11 @@ fn test_roundtrip_all_controls() {
 
         // 라운드트립: 원본 → 재직렬화 → 저장 → 재파싱
         let mut doc_mut = doc;
-        for sec in &mut doc_mut.mutate_document().sections {
+        for sec in &mut doc_mut.document.sections {
             sec.raw_stream = None;
         }
-        doc_mut.mutate_document().doc_info.raw_stream = None;
-        doc_mut.mutate_document().doc_properties.raw_data = None;
+        doc_mut.document.doc_info.raw_stream = None;
+        doc_mut.document.doc_properties.raw_data = None;
 
         let saved = match doc_mut.export_hwp_native() {
             Ok(d) => d,
@@ -14832,7 +17088,7 @@ fn test_roundtrip_all_controls() {
 
         // 재파싱 후 컨트롤 카운트 비교
         let mut ctrl_counts2 = std::collections::HashMap::new();
-        for sec in &doc2.document().sections {
+        for sec in &doc2.document.sections {
             fn count_controls2(
                 paras: &[crate::model::paragraph::Paragraph],
                 counts: &mut std::collections::HashMap<String, usize>,
@@ -15003,7 +17259,7 @@ fn test_save_pic_in_table() {
     let ref_doc = HwpDocument::from_bytes(&ref_data).unwrap();
 
     // 참조 파일에서 Table 컨트롤 추출
-    let ref_table = ref_doc.document().sections[0].paragraphs[0]
+    let ref_table = ref_doc.document.sections[0].paragraphs[0]
         .controls
         .iter()
         .find_map(|c| {
@@ -15028,12 +17284,12 @@ fn test_save_pic_in_table() {
         })
         .expect("참조 파일 셀 안에 Picture 컨트롤 없음");
 
-    let ref_bindata = &ref_doc.document().doc_info.bin_data_list[0];
-    let ref_bincontent = &ref_doc.document().bin_data_content[0];
+    let ref_bindata = &ref_doc.document.doc_info.bin_data_list[0];
+    let ref_bincontent = &ref_doc.document.bin_data_content[0];
     let ref_cell = &ref_table.cells[0];
     let ref_cell_para = &ref_cell.paragraphs[0];
-    let ref_para0 = &ref_doc.document().sections[0].paragraphs[0];
-    let ref_para1 = &ref_doc.document().sections[0].paragraphs[1];
+    let ref_para0 = &ref_doc.document.sections[0].paragraphs[0];
+    let ref_para1 = &ref_doc.document.sections[0].paragraphs[1];
 
     eprintln!(
         "  참조 Table: {}×{} bfid={} attr=0x{:08X}",
@@ -15059,9 +17315,9 @@ fn test_save_pic_in_table() {
     );
     eprintln!(
         "  참조 캐럿: list_id={} para_id={} char_pos={}",
-        ref_doc.document().doc_properties.caret_list_id,
-        ref_doc.document().doc_properties.caret_para_id,
-        ref_doc.document().doc_properties.caret_char_pos
+        ref_doc.document.doc_properties.caret_list_id,
+        ref_doc.document.doc_properties.caret_para_id,
+        ref_doc.document.doc_properties.caret_char_pos
     );
 
     // 2. empty.hwp 로드
@@ -15084,20 +17340,19 @@ fn test_save_pic_in_table() {
         raw_data: None,
         ..Default::default()
     };
-    doc.mutate_document()
-        .doc_info
-        .bin_data_list
-        .push(bin_data_entry);
+    doc.document.doc_info.bin_data_list.push(bin_data_entry);
 
     // BinDataContent 추가
-    doc.mutate_document().bin_data_content.push(BinDataContent {
+    doc.document.bin_data_content.push(BinDataContent {
         id: 1,
         data: ref_bincontent.data.clone(),
         extension: ref_bincontent.extension.clone(),
     });
 
     // 4. DocInfo에 BorderFill 추가 (표 테두리용)
-    use crate::model::style::{BorderFill, BorderLine, BorderLineType, DiagonalLine, Fill};
+    use crate::model::style::{
+        BorderFill, BorderLine, BorderLineType, CenterLine, DiagonalLine, Fill,
+    };
     let solid_border = BorderLine {
         line_type: BorderLineType::Solid,
         width: 1,
@@ -15112,19 +17367,23 @@ fn test_save_pic_in_table() {
             width: 0,
             color: 0,
         },
+        center_line: CenterLine::None,
         fill: Fill::default(),
+        three_d: false,
+        break_cell_separate_line: false,
     };
-    doc.mutate_document().doc_info.border_fills.push(new_bf);
-    let table_bf_id = doc.document().doc_info.border_fills.len() as u16;
+    doc.document.doc_info.border_fills.push(new_bf);
+    let table_bf_id = doc.document.doc_info.border_fills.len() as u16;
     eprintln!(
         "  DocInfo: border_fill_count={}, table_bf_id={}",
-        doc.document().doc_info.border_fills.len(),
+        doc.document.doc_info.border_fills.len(),
         table_bf_id
     );
 
     // 5. Picture 컨트롤 구성 (참조 파일의 정확한 값 사용)
     let picture = crate::model::image::Picture {
         common: ref_pic.common.clone(),
+        border_paint_fingerprint: None,
         shape_attr: ref_pic.shape_attr.clone(),
         border_color: ref_pic.border_color,
         border_width: ref_pic.border_width,
@@ -15134,35 +17393,32 @@ fn test_save_pic_in_table() {
         crop: ref_pic.crop.clone(),
         padding: ref_pic.padding.clone(),
         image_attr: ref_pic.image_attr.clone(),
-        hwpx_image_reference: ref_pic.hwpx_image_reference,
+        href: ref_pic.href.clone(),
         border_opacity: ref_pic.border_opacity,
         instance_id: ref_pic.instance_id,
         raw_picture_extra: ref_pic.raw_picture_extra.clone(),
+        effects: ref_pic.effects.clone(),
         caption: None,
+        img_dim: (0, 0),
+        reverse: ref_pic.reverse,
+        lock: false,
+        hwpx_image_reference: None,
     };
 
     // 6. 셀 내부 문단 구성 (cc=9: gso(8)+CR(1), mask=0x00000800)
-    let cell_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.char_count = ref_cell_para.char_count;
-        // 9
-        paragraph_value.char_count_msb = ref_cell_para.char_count_msb;
-        // true
-        paragraph_value.control_mask = ref_cell_para.control_mask;
-        // 0x00000800
-        paragraph_value.para_shape_id = 0;
-
-        paragraph_value.style_id = 0;
-
-        paragraph_value.raw_break_type = ref_cell_para.raw_break_type;
-
-        paragraph_value.char_shapes = vec![CharShapeRef {
+    let cell_para = Paragraph {
+        text: String::new(),
+        char_count: ref_cell_para.char_count,         // 9
+        char_count_msb: ref_cell_para.char_count_msb, // true
+        control_mask: ref_cell_para.control_mask,     // 0x00000800
+        para_shape_id: 0,
+        style_id: 0,
+        raw_break_type: ref_cell_para.raw_break_type,
+        char_shapes: vec![CharShapeRef {
             start_pos: 0,
             char_shape_id: 0,
-        }];
-
-        paragraph_value.line_segs = vec![LineSeg {
+        }],
+        line_segs: vec![LineSeg {
             text_start: ref_cell_para.line_segs[0].text_start,
             vertical_pos: ref_cell_para.line_segs[0].vertical_pos,
             line_height: ref_cell_para.line_segs[0].line_height, // 15600 (= image height)
@@ -15172,14 +17428,11 @@ fn test_save_pic_in_table() {
             column_start: ref_cell_para.line_segs[0].column_start,
             segment_width: ref_cell_para.line_segs[0].segment_width, // 40932
             tag: ref_cell_para.line_segs[0].tag,
-        }];
-
-        paragraph_value.has_para_text = true;
-        // gso 제어문자 있으므로 PARA_TEXT 필요
-        paragraph_value.controls = vec![Control::Picture(Box::new(picture))];
-
-        paragraph_value.raw_header_extra = ref_cell_para.raw_header_extra.clone();
-        paragraph_value
+        }],
+        has_para_text: true, // gso 제어문자 있으므로 PARA_TEXT 필요
+        controls: vec![Control::Picture(Box::new(picture))],
+        raw_header_extra: ref_cell_para.raw_header_extra.clone(),
+        ..Default::default()
     };
 
     // 7. Cell 구성
@@ -15226,7 +17479,7 @@ fn test_save_pic_in_table() {
 
     // 9. 첫 번째 문단에 Table 컨트롤 추가
     {
-        let para = &mut doc.mutate_document().sections[0].paragraphs[0];
+        let para = &mut doc.document.sections[0].paragraphs[0];
         para.controls.push(Control::Table(Box::new(table)));
         para.ctrl_data_records.push(None);
         para.char_count += 8; // 표 제어문자 8 code units
@@ -15239,27 +17492,19 @@ fn test_save_pic_in_table() {
     }
 
     // 10. 두 번째 빈 문단 추가 (표 아래)
-    let empty_para = {
-        let mut paragraph_value = Paragraph::with_text(String::new(), Vec::new(), Vec::new());
-
-        paragraph_value.char_count = ref_para1.char_count;
-        // 1
-        paragraph_value.char_count_msb = ref_para1.char_count_msb;
-        // true
-        paragraph_value.control_mask = ref_para1.control_mask;
-        // 0
-        paragraph_value.para_shape_id = 0;
-
-        paragraph_value.style_id = 0;
-
-        paragraph_value.raw_break_type = ref_para1.raw_break_type;
-
-        paragraph_value.char_shapes = vec![CharShapeRef {
+    let empty_para = Paragraph {
+        text: String::new(),
+        char_count: ref_para1.char_count,         // 1
+        char_count_msb: ref_para1.char_count_msb, // true
+        control_mask: ref_para1.control_mask,     // 0
+        para_shape_id: 0,
+        style_id: 0,
+        raw_break_type: ref_para1.raw_break_type,
+        char_shapes: vec![CharShapeRef {
             start_pos: 0,
             char_shape_id: 0,
-        }];
-
-        paragraph_value.line_segs = vec![LineSeg {
+        }],
+        line_segs: vec![LineSeg {
             text_start: ref_para1.line_segs[0].text_start,
             vertical_pos: ref_para1.line_segs[0].vertical_pos, // 16448
             line_height: ref_para1.line_segs[0].line_height,
@@ -15269,31 +17514,24 @@ fn test_save_pic_in_table() {
             column_start: ref_para1.line_segs[0].column_start,
             segment_width: ref_para1.line_segs[0].segment_width,
             tag: ref_para1.line_segs[0].tag,
-        }];
-
-        paragraph_value.has_para_text = false;
-
-        paragraph_value.raw_header_extra = ref_para1.raw_header_extra.clone();
-        paragraph_value
+        }],
+        has_para_text: false,
+        raw_header_extra: ref_para1.raw_header_extra.clone(),
+        ..Default::default()
     };
-    doc.mutate_document().sections[0]
-        .paragraphs
-        .push(empty_para);
+    doc.document.sections[0].paragraphs.push(empty_para);
 
     // 11. raw_stream 무효화 (재직렬화)
-    doc.mutate_document().sections[0].raw_stream = None;
-    doc.mutate_document().doc_info.raw_stream = None;
-    doc.mutate_document().doc_properties.raw_data = None;
+    doc.document.sections[0].raw_stream = None;
+    doc.document.doc_info.raw_stream = None;
+    doc.document.doc_properties.raw_data = None;
 
     // 캐럿 위치 (참조: list_id=0, para_id=1, char_pos=0)
-    doc.mutate_document().doc_properties.caret_list_id =
-        ref_doc.document().doc_properties.caret_list_id;
-    doc.mutate_document().doc_properties.caret_para_id =
-        ref_doc.document().doc_properties.caret_para_id;
-    doc.mutate_document().doc_properties.caret_char_pos =
-        ref_doc.document().doc_properties.caret_char_pos;
+    doc.document.doc_properties.caret_list_id = ref_doc.document.doc_properties.caret_list_id;
+    doc.document.doc_properties.caret_para_id = ref_doc.document.doc_properties.caret_para_id;
+    doc.document.doc_properties.caret_char_pos = ref_doc.document.doc_properties.caret_char_pos;
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     eprintln!(
         "  구성 문단[0]: cc={} ctrls={} mask=0x{:08X} seg_w={}",
         para.char_count,
@@ -15304,7 +17542,7 @@ fn test_save_pic_in_table() {
             .map(|ls| ls.segment_width)
             .unwrap_or(-1)
     );
-    let para1 = &doc.document().sections[0].paragraphs[1];
+    let para1 = &doc.document.sections[0].paragraphs[1];
     eprintln!(
         "  구성 문단[1]: cc={} vpos={}",
         para1.char_count,
@@ -15333,7 +17571,7 @@ fn test_save_pic_in_table() {
     let doc2 = doc2.unwrap();
 
     // 표 컨트롤 존재 검증
-    let para2 = &doc2.document().sections[0].paragraphs[0];
+    let para2 = &doc2.document.sections[0].paragraphs[0];
     let table_found = para2
         .controls
         .iter()
@@ -15376,37 +17614,37 @@ fn test_save_pic_in_table() {
 
     // BinData 검증
     assert_eq!(
-        doc2.document().doc_info.bin_data_list.len(),
+        doc2.document.doc_info.bin_data_list.len(),
         1,
         "BinData 없음"
     );
     assert_eq!(
-        doc2.document().doc_info.bin_data_list[0].data_type,
+        doc2.document.doc_info.bin_data_list[0].data_type,
         BinDataType::Embedding
     );
     assert_eq!(
-        doc2.document().bin_data_content.len(),
+        doc2.document.bin_data_content.len(),
         1,
         "BinDataContent 없음"
     );
     assert_eq!(
-        doc2.document().bin_data_content[0].data.len(),
+        doc2.document.bin_data_content[0].data.len(),
         ref_bincontent.data.len(),
         "이미지 데이터 크기 불일치"
     );
 
     // 두 번째 문단 검증
     assert!(
-        doc2.document().sections[0].paragraphs.len() >= 2,
+        doc2.document.sections[0].paragraphs.len() >= 2,
         "표 아래 빈 문단이 없음"
     );
 
     // 캐럿 위치 검증
     eprintln!(
         "  캐럿: list_id={} para_id={} char_pos={}",
-        doc2.document().doc_properties.caret_list_id,
-        doc2.document().doc_properties.caret_para_id,
-        doc2.document().doc_properties.caret_char_pos
+        doc2.document.doc_properties.caret_list_id,
+        doc2.document.doc_properties.caret_para_id,
+        doc2.document.doc_properties.caret_char_pos
     );
 
     // 14. 참조 파일과 레코드 비교
@@ -15531,7 +17769,7 @@ fn test_inject_table_into_existing() {
 
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
-    let sec = &doc.document().sections[0];
+    let sec = &doc.document.sections[0];
     let orig_para_count = sec.paragraphs.len();
     eprintln!(
         "  원본: {} 문단, {} 컨트롤",
@@ -15543,9 +17781,9 @@ fn test_inject_table_into_existing() {
     );
 
     // 캐럿 위치 확인
-    let caret_list_id = doc.document().doc_properties.caret_list_id;
-    let caret_para_id = doc.document().doc_properties.caret_para_id;
-    let caret_char_pos = doc.document().doc_properties.caret_char_pos;
+    let caret_list_id = doc.document.doc_properties.caret_list_id;
+    let caret_para_id = doc.document.doc_properties.caret_para_id;
+    let caret_char_pos = doc.document.doc_properties.caret_char_pos;
     eprintln!(
         "  캐럿 위치: list_id={}, para_id={}, char_pos={}",
         caret_list_id, caret_para_id, caret_char_pos
@@ -15589,10 +17827,10 @@ fn test_inject_table_into_existing() {
             i,
             p.char_count,
             p.control_mask,
-            if p.text().len() > 30 {
-                &p.text()[..30]
+            if p.text.len() > 30 {
+                &p.text[..30]
             } else {
-                &p.text()
+                &p.text
             },
             ctrl_types,
             marker
@@ -15602,7 +17840,7 @@ fn test_inject_table_into_existing() {
     // === 방법: 기존 표 문단을 복제하여 삽입 (직렬화 문제 격리) ===
     // 문단[2]의 표를 그대로 복제
     let source_para_idx = 2;
-    let table_para = doc.document().sections[0].paragraphs[source_para_idx].clone();
+    let table_para = doc.document.sections[0].paragraphs[source_para_idx].clone();
     eprintln!(
         "  복제 원본: 문단[{}] cc={} controls={}",
         source_para_idx,
@@ -15620,18 +17858,18 @@ fn test_inject_table_into_existing() {
     }
 
     // 캐럿 위치 뒤에 표 문단 삽입
-    doc.mutate_document().sections[0]
+    doc.document.sections[0]
         .paragraphs
         .insert(insert_para_idx + 1, table_para);
 
     // 기존 콘텐츠 사이 삽입 → 빈 문단 불필요 (기존 문단이 이어짐)
 
     // raw_stream 무효화: 섹션만 (DocInfo raw 유지 → 손상 방지)
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
 
     eprintln!(
         "  수정: {} 문단 (원본 {} + 표 문단 1개)",
-        doc.document().sections[0].paragraphs.len(),
+        doc.document.sections[0].paragraphs.len(),
         orig_para_count
     );
 
@@ -15653,13 +17891,13 @@ fn test_inject_table_into_existing() {
     let doc2 = doc2.unwrap();
 
     // 문단 수 검증 (표 문단 = +1)
-    let new_para_count = doc2.document().sections[0].paragraphs.len();
+    let new_para_count = doc2.document.sections[0].paragraphs.len();
     eprintln!("  재파싱: {} 문단", new_para_count);
     assert_eq!(new_para_count, orig_para_count + 1, "문단 수 불일치");
 
     // 삽입된 표 검증 (캐럿 문단 다음 위치)
     let table_para_idx = insert_para_idx + 1;
-    let injected = &doc2.document().sections[0].paragraphs[table_para_idx];
+    let injected = &doc2.document.sections[0].paragraphs[table_para_idx];
     let table_found = injected
         .controls
         .iter()
@@ -15688,7 +17926,7 @@ fn test_inject_table_into_existing() {
     let orig_doc = HwpDocument::from_bytes(&orig_data).unwrap();
     let mut orig_tables = 0;
     let mut orig_pics = 0;
-    for para in &orig_doc.document().sections[0].paragraphs {
+    for para in &orig_doc.document.sections[0].paragraphs {
         for ctrl in &para.controls {
             match ctrl {
                 Control::Table(_) => orig_tables += 1,
@@ -15699,7 +17937,7 @@ fn test_inject_table_into_existing() {
     }
     let mut new_tables = 0;
     let mut new_pics = 0;
-    for para in &doc2.document().sections[0].paragraphs {
+    for para in &doc2.document.sections[0].paragraphs {
         for ctrl in &para.controls {
             match ctrl {
                 Control::Table(_) => new_tables += 1,
@@ -15720,18 +17958,18 @@ fn test_inject_table_into_existing() {
     // === 진단: 저장된 파일에서 삽입된 표 제거 후 재저장 ===
     eprintln!("\n  [진단] 표 제거 후 재저장...");
     let mut doc3 = HwpDocument::from_bytes(&saved_data).unwrap();
-    let para_count_before = doc3.document().sections[0].paragraphs.len();
+    let para_count_before = doc3.document.sections[0].paragraphs.len();
     // 삽입된 표 문단 제거 (index = insert_para_idx + 1 = 9)
-    doc3.mutate_document().sections[0]
+    doc3.document.sections[0]
         .paragraphs
         .remove(insert_para_idx + 1);
-    doc3.mutate_document().sections[0].raw_stream = None;
+    doc3.document.sections[0].raw_stream = None;
     let saved3 = doc3.export_hwp_native().unwrap();
     std::fs::write("output/save_test_table_removed.hwp", &saved3).unwrap();
     eprintln!(
         "  [진단] 표 제거: {} → {} 문단, output/save_test_table_removed.hwp ({} bytes)",
         para_count_before,
-        doc3.document().sections[0].paragraphs.len(),
+        doc3.document.sections[0].paragraphs.len(),
         saved3.len()
     );
 }
@@ -15757,13 +17995,13 @@ fn test_diag_clone_vs_parsed_table() {
 
     // === A: 복제 표 (정상 동작) ===
     let doc_a = HwpDocument::from_bytes(&orig_data).unwrap();
-    let clone_para = doc_a.document().sections[0].paragraphs[2].clone();
+    let clone_para = doc_a.document.sections[0].paragraphs[2].clone();
 
     // === B: parse_table_html 표 (내용 사라짐) ===
     let mut doc_b = HwpDocument::from_bytes(&orig_data).unwrap();
     let table_html = r#"<table><tr><td style="border:1px solid black;">테스트A</td><td style="border:1px solid black;">&nbsp;</td></tr><tr><td style="border:1px solid black;">&nbsp;</td><td style="border:1px solid black;">테스트D</td></tr></table>"#;
     let mut parsed_paras = Vec::new();
-    doc_b.parse_table_html(&mut parsed_paras, table_html);
+    doc_b.parse_table_html(&mut parsed_paras, table_html, 42520, 0);
     let parsed_para = &parsed_paras[0];
 
     // 문단 헤더 비교
@@ -16025,8 +18263,8 @@ fn test_parse_table_html_save() {
     let orig_data = std::fs::read(path).unwrap();
     let mut doc = HwpDocument::from_bytes(&orig_data).unwrap();
 
-    let orig_para_count = doc.document().sections[0].paragraphs.len();
-    let caret_para_id = doc.document().doc_properties.caret_para_id as usize;
+    let orig_para_count = doc.document.sections[0].paragraphs.len();
+    let caret_para_id = doc.document.doc_properties.caret_para_id as usize;
     eprintln!(
         "  원본: {} 문단, 캐럿 위치: 문단[{}]",
         orig_para_count, caret_para_id
@@ -16046,7 +18284,7 @@ fn test_parse_table_html_save() {
 
     // parse_table_html으로 표 문단 생성
     let mut table_paragraphs = Vec::new();
-    doc.parse_table_html(&mut table_paragraphs, table_html);
+    doc.parse_table_html(&mut table_paragraphs, table_html, 42520, 0);
     assert_eq!(table_paragraphs.len(), 1, "표 문단 1개 생성");
 
     let table_para = &table_paragraphs[0];
@@ -16075,12 +18313,7 @@ fn test_parse_table_html_save() {
         );
 
         // DIFF-7: instance_id
-        let inst = u32::from_le_bytes([
-            tbl.raw_ctrl_data[28],
-            tbl.raw_ctrl_data[29],
-            tbl.raw_ctrl_data[30],
-            tbl.raw_ctrl_data[31],
-        ]);
+        let inst = parse_common_obj_attr(&tbl.raw_ctrl_data).instance_id;
         eprintln!("  DIFF-7: instance_id=0x{:08X}", inst);
         assert_ne!(inst, 0, "DIFF-7: instance_id != 0");
 
@@ -16093,10 +18326,10 @@ fn test_parse_table_html_save() {
                 cell.row,
                 cell.col,
                 p.char_count,
-                if p.text().len() > 20 {
-                    &p.text()[..20]
+                if p.text.len() > 20 {
+                    &p.text[..20]
                 } else {
-                    &p.text()
+                    &p.text
                 },
                 p.char_shapes.len(),
                 p.line_segs.len(),
@@ -16114,7 +18347,8 @@ fn test_parse_table_html_save() {
             // DIFF-6: line_segs의 tag
             if !p.line_segs.is_empty() {
                 assert_eq!(
-                    p.line_segs[0].tag, 0x00060000,
+                    p.line_segs[0].tag,
+                    LineSeg::TAG_SINGLE_SEGMENT_LINE,
                     "DIFF-6: 셀[{}] line_seg tag",
                     i
                 );
@@ -16132,7 +18366,7 @@ fn test_parse_table_html_save() {
             "DIFF-1: 빈 셀[1] cc=1"
         );
         assert!(
-            tbl.cells[1].paragraphs[0].text().is_empty(),
+            tbl.cells[1].paragraphs[0].text.is_empty(),
             "DIFF-1: 빈 셀[1] text empty"
         );
         assert_eq!(
@@ -16162,15 +18396,16 @@ fn test_parse_table_html_save() {
         "DIFF-8: seg_width > 0"
     );
     assert_eq!(
-        table_para.line_segs[0].tag, 0x00060000,
-        "DIFF-8: tag=0x00060000"
+        table_para.line_segs[0].tag,
+        LineSeg::TAG_SINGLE_SEGMENT_LINE,
+        "DIFF-8: tag=LineSeg::TAG_SINGLE_SEGMENT_LINE"
     );
 
     // 삽입 및 저장
-    doc.mutate_document().sections[0]
+    doc.document.sections[0]
         .paragraphs
         .insert(caret_para_id + 1, table_paragraphs.remove(0));
-    doc.mutate_document().sections[0].raw_stream = None;
+    doc.document.sections[0].raw_stream = None;
 
     let saved = doc.export_hwp_native();
     assert!(saved.is_ok(), "저장 실패: {:?}", saved.err());
@@ -16187,7 +18422,7 @@ fn test_parse_table_html_save() {
     let doc2 = HwpDocument::from_bytes(&saved_data);
     assert!(doc2.is_ok(), "재파싱 실패: {:?}", doc2.err());
     let doc2 = doc2.unwrap();
-    let new_para_count = doc2.document().sections[0].paragraphs.len();
+    let new_para_count = doc2.document.sections[0].paragraphs.len();
     eprintln!(
         "  재파싱: {} 문단 (원본 {} + 1)",
         new_para_count, orig_para_count
@@ -16195,7 +18430,7 @@ fn test_parse_table_html_save() {
     assert_eq!(new_para_count, orig_para_count + 1);
 
     // 삽입된 표 확인
-    let injected = &doc2.document().sections[0].paragraphs[caret_para_id + 1];
+    let injected = &doc2.document.sections[0].paragraphs[caret_para_id + 1];
     assert!(
         injected
             .controls
@@ -16226,12 +18461,12 @@ fn test_diag_msb_pattern_kwater() {
     eprintln!("  k-water-rfp.hwp MSB 패턴 분석");
     eprintln!("{}", "=".repeat(70));
 
-    for (si, section) in doc.document().sections.iter().enumerate() {
+    for (si, section) in doc.document.sections.iter().enumerate() {
         let para_count = section.paragraphs.len();
         eprintln!("\n  Section {} ({} paragraphs)", si, para_count);
         eprintln!(
-            "  {:>4} | {:>5} | {:>3} | {:>5} | {:>3} | {:>8} | {}",
-            "idx", "cc", "msb", "psid", "sid", "ctrl", "text_preview"
+            "  {:>4} | {:>5} | {:>3} | {:>5} | {:>3} | {:>8} | text_preview",
+            "idx", "cc", "msb", "psid", "sid", "ctrl"
         );
         eprintln!("  {}", "-".repeat(65));
 
@@ -16255,7 +18490,7 @@ fn test_diag_msb_pattern_kwater() {
                 ctrl_names.join(",")
             };
 
-            let text_preview: String = para.text().chars().take(30).collect();
+            let text_preview: String = para.text.chars().take(30).collect();
             let msb_mark = if para.char_count_msb { "T" } else { "F" };
             let last_mark = if is_last { " <LAST>" } else { "" };
 
@@ -16279,7 +18514,7 @@ fn test_diag_msb_pattern_kwater() {
                             for (cpi, cp) in cell.paragraphs.iter().enumerate() {
                                 let cp_msb = if cp.char_count_msb { "T" } else { "F" };
                                 let cp_last = cpi == cell.paragraphs.len() - 1;
-                                let cp_text: String = cp.text().chars().take(20).collect();
+                                let cp_text: String = cp.text.chars().take(20).collect();
                                 eprintln!("        cell[{}].p[{}]: cc={} msb={} psid={} sid={} text='{}'{}",
                                         ci, cpi, cp.char_count, cp_msb,
                                         cp.para_shape_id, cp.style_id, cp_text,
@@ -16312,7 +18547,7 @@ fn test_diag_msb_pattern_kwater() {
                             for (tpi, tp) in tb.paragraphs.iter().enumerate() {
                                 let tp_msb = if tp.char_count_msb { "T" } else { "F" };
                                 let tp_last = tpi == tb.paragraphs.len() - 1;
-                                let tp_text: String = tp.text().chars().take(20).collect();
+                                let tp_text: String = tp.text.chars().take(20).collect();
                                 eprintln!(
                                     "        textbox.p[{}]: cc={} msb={} psid={} text='{}'{}",
                                     tpi,
@@ -16336,7 +18571,7 @@ fn test_diag_msb_pattern_kwater() {
     eprintln!("  MSB 패턴 통계");
     eprintln!("{}", "=".repeat(70));
 
-    for (si, section) in doc.document().sections.iter().enumerate() {
+    for (si, section) in doc.document.sections.iter().enumerate() {
         let para_count = section.paragraphs.len();
         let mut msb_true_count = 0;
         let mut msb_false_count = 0;
@@ -16411,7 +18646,7 @@ fn test_diag_double_enter_save() {
     let mut doc = HwpDocument::from_bytes(&data).unwrap();
 
     eprintln!("=== 엔터 2회 후 저장 파일 손상 진단 ===");
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     eprintln!("원본 문단 수: {}", section.paragraphs.len());
 
     // 텍스트가 있고 컨트롤이 없는 문단 찾기
@@ -16420,18 +18655,18 @@ fn test_diag_double_enter_save() {
         eprintln!(
             "  문단[{}]: text_len={} cc={} ctrl={} has_pt={}",
             i,
-            p.text().chars().count(),
+            p.text.chars().count(),
             p.char_count,
             p.controls.len(),
             p.has_para_text
         );
-        if p.text().chars().count() >= 10 && p.controls.is_empty() && target_para == 0 {
+        if p.text.chars().count() >= 10 && p.controls.is_empty() && target_para == 0 {
             target_para = i;
         }
     }
     assert!(target_para > 0, "텍스트가 있는 문단을 찾을 수 없음");
     let para = &section.paragraphs[target_para];
-    let text_len = para.text().chars().count();
+    let text_len = para.text.chars().count();
     eprintln!(
         "\n대상 문단[{}]: text_len={} cc={} controls={} has_para_text={}",
         target_para,
@@ -16442,24 +18677,24 @@ fn test_diag_double_enter_save() {
     );
     eprintln!(
         "  text(앞40)='{}'",
-        para.text().chars().take(40).collect::<String>()
+        para.text.chars().take(40).collect::<String>()
     );
 
     let split_offset = 4; // 4번째 글자 뒤에서 분할 (사용자 시나리오)
 
     // === 엔터 1회 ===
-    let result1 = doc.split_paragraph_native(0, target_para, split_offset);
+    let result1 = doc.split_paragraph_native(0, target_para, split_offset, None);
     assert!(result1.is_ok(), "1차 분할 실패: {:?}", result1.err());
     eprintln!("\n--- 1차 분할 (offset={}) ---", split_offset);
 
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     for i in target_para..=(target_para + 1).min(section.paragraphs.len() - 1) {
         let p = &section.paragraphs[i];
         eprintln!(
             "  문단[{}]: cc={} text_len={} controls={} has_para_text={} line_segs={}",
             i,
             p.char_count,
-            p.text().chars().count(),
+            p.text.chars().count(),
             p.controls.len(),
             p.has_para_text,
             p.line_segs.len()
@@ -16478,11 +18713,11 @@ fn test_diag_double_enter_save() {
 
     // === 엔터 2회 (새 문단의 시작에서 다시 분할) ===
     let new_para_idx = target_para + 1;
-    let result2 = doc.split_paragraph_native(0, new_para_idx, 0);
+    let result2 = doc.split_paragraph_native(0, new_para_idx, 0, None);
     assert!(result2.is_ok(), "2차 분할 실패: {:?}", result2.err());
     eprintln!("\n--- 2차 분할 (문단[{}], offset=0) ---", new_para_idx);
 
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     eprintln!("문단 수: {}", section.paragraphs.len());
     for i in target_para..=(target_para + 2).min(section.paragraphs.len() - 1) {
         let p = &section.paragraphs[i];
@@ -16490,7 +18725,7 @@ fn test_diag_double_enter_save() {
             "  문단[{}]: cc={} text_len={} controls={} has_para_text={} raw_extra_len={}",
             i,
             p.char_count,
-            p.text().chars().count(),
+            p.text.chars().count(),
             p.controls.len(),
             p.has_para_text,
             p.raw_header_extra.len()
@@ -16518,8 +18753,7 @@ fn test_diag_double_enter_save() {
 
     // 직렬화된 Section0 레코드 분석 - 분할 영역 주변만 상세 출력
     eprintln!("\n=== Section0 직렬화 레코드 분석 (level 0만, 분할 영역) ===");
-    let section_bytes =
-        crate::serializer::body_text::serialize_section(&doc.document().sections[0]);
+    let section_bytes = crate::serializer::body_text::serialize_section(&doc.document.sections[0]);
     let recs = Record::read_all(&section_bytes).unwrap();
     let mut top_para_idx = 0;
     for (ri, rec) in recs.iter().enumerate() {
@@ -16579,11 +18813,11 @@ fn test_textbox_render_tree_debug() {
 
     let data = std::fs::read(path).unwrap();
     let mut doc = HwpDocument::from_bytes(&data).unwrap();
-    doc.convert_to_editable_native();
+    doc.convert_to_editable_native().unwrap();
 
     // 문서 구조 확인: Shape 컨트롤 찾기
     let mut shape_found = false;
-    for (si, sec) in doc.document().sections.iter().enumerate() {
+    for (si, sec) in doc.document.sections.iter().enumerate() {
         for (pi, para) in sec.paragraphs.iter().enumerate() {
             for (ci, ctrl) in para.controls.iter().enumerate() {
                 if let Control::Shape(shape) = ctrl {
@@ -16664,12 +18898,12 @@ fn test_textbox_render_tree_debug() {
                                     c.horizontal_offset, c.vertical_offset);
                         }
                         for (tpi, tp) in tb.paragraphs.iter().enumerate() {
-                            let text: String = tp.text().chars().take(30).collect();
+                            let text: String = tp.text.chars().take(30).collect();
                             eprintln!(
                                 "  tb_para[{}]: text={:?} total_chars={}",
                                 tpi,
                                 text,
-                                tp.text().chars().count()
+                                tp.text.chars().count()
                             );
                         }
                         shape_found = true;
@@ -16682,9 +18916,9 @@ fn test_textbox_render_tree_debug() {
 
     // 모든 문단 내용 덤프
     eprintln!("\n=== 문단 목록 (섹션 0) ===");
-    let sec = &doc.document().sections[0];
+    let sec = &doc.document.sections[0];
     for (pi, para) in sec.paragraphs.iter().enumerate() {
-        let text: String = para.text().chars().take(60).collect();
+        let text: String = para.text.chars().take(60).collect();
         let ctrl_types: Vec<String> = para
             .controls
             .iter()
@@ -16707,7 +18941,7 @@ fn test_textbox_render_tree_debug() {
         eprintln!(
             "  para[{}]: text_len={} line_segs={} char_shapes={} ctrls={:?} text={:?}",
             pi,
-            para.text().chars().count(),
+            para.text.chars().count(),
             para.line_segs.len(),
             para.char_shapes.len(),
             ctrl_types,
@@ -16784,8 +19018,8 @@ fn test_task66_table_text_mixed_paragraph_rendering() {
     let doc = HwpDocument::from_bytes(&data).unwrap();
 
     // para[1]: 텍스트와 Table 컨트롤이 공존하는 문단
-    let para1 = &doc.document().sections[0].paragraphs[1];
-    assert!(!para1.text().is_empty(), "para[1]에 텍스트가 있어야 함");
+    let para1 = &doc.document.sections[0].paragraphs[1];
+    assert!(!para1.text.is_empty(), "para[1]에 텍스트가 있어야 함");
     let has_treat_as_char_table = para1
         .controls
         .iter()
@@ -17005,109 +19239,6 @@ fn test_task76_img_001_four_pictures() {
     );
 }
 
-/// 타스크 77: 이미지 셀 행이 인트라-로우 분할되지 않고 다음 페이지로 이동하는지 검증
-#[test]
-fn test_task77_image_cell_no_intra_row_split() {
-    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
-
-    let path = "samples/20250130-hongbo.hwp";
-    if !std::path::Path::new(path).exists() {
-        eprintln!("SKIP: {} 없음", path);
-        return;
-    }
-
-    let data = std::fs::read(path).unwrap();
-    let doc = HwpDocument::from_bytes(&data).unwrap();
-
-    // 표6(4행×1열)의 PartialTable 페이지네이션 검증
-    // 행2(이미지 셀)는 인트라-로우 분할되지 않아야 함
-    // 표6의 para_index는 29 (task78에서 para[25] GSO 파싱 정상화 후)
-    let table_para_index = 29;
-    let mut found_table_pages: Vec<(usize, usize, f64, f64)> = Vec::new();
-    for pr in &doc.pagination {
-        for page in &pr.pages {
-            for col in &page.column_contents {
-                for item in &col.items {
-                    if let crate::renderer::pagination::PageItem::PartialTable {
-                        para_index,
-                        start_row,
-                        end_row,
-                        split_start_content_offset,
-                        split_end_content_limit,
-                        ..
-                    } = item
-                    {
-                        if *para_index == table_para_index {
-                            found_table_pages.push((
-                                *start_row,
-                                *end_row,
-                                *split_start_content_offset,
-                                *split_end_content_limit,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    assert_eq!(found_table_pages.len(), 2, "표6이 2페이지에 걸쳐야 함");
-
-    // 첫 번째 페이지: rows 0..2 (행0, 행1만), split_end=0 (인트라-로우 분할 없음)
-    let (s1, e1, _ss1, se1) = found_table_pages[0];
-    assert_eq!(s1, 0, "첫 번째 PartialTable 시작 행");
-    assert_eq!(e1, 2, "첫 번째 PartialTable 끝 행 (행2 미포함)");
-    assert_eq!(se1, 0.0, "인트라-로우 분할 없어야 함");
-
-    // 두 번째 페이지: rows 2..4 (행2, 행3), split_start=0 (연속 오프셋 없음)
-    let (s2, e2, ss2, _se2) = found_table_pages[1];
-    assert_eq!(s2, 2, "두 번째 PartialTable 시작 행");
-    assert_eq!(e2, 4, "두 번째 PartialTable 끝 행");
-    assert_eq!(ss2, 0.0, "연속 오프셋 없어야 함");
-
-    // 두 페이지 모두에서 이미지가 렌더링되는지 확인
-    fn find_images(node: &RenderNode) -> Vec<u16> {
-        let mut ids = Vec::new();
-        if let RenderNodeType::Image(img) = &node.node_type {
-            ids.push(img.bin_data_id);
-        }
-        for child in &node.children {
-            ids.extend(find_images(child));
-        }
-        ids
-    }
-
-    // 표6이 있는 페이지에서 이미지 확인 (PAGE 2, PAGE 3)
-    let page_count = doc.page_count();
-    let mut pages_with_table30_images: Vec<Vec<u16>> = Vec::new();
-    for pi in 0..page_count {
-        let tree = doc.build_page_tree(pi).unwrap();
-        let images = find_images(&tree.root);
-        // bin_data_id=6 (셀0 그림3) 또는 bin_data_id=1 (셀2 그림4)
-        let table30_imgs: Vec<u16> = images
-            .into_iter()
-            .filter(|&id| id == 6 || id == 1)
-            .collect();
-        if !table30_imgs.is_empty() {
-            pages_with_table30_images.push(table30_imgs);
-        }
-    }
-
-    assert_eq!(
-        pages_with_table30_images.len(),
-        2,
-        "표6 이미지가 2개 페이지에 분산되어야 함"
-    );
-    assert!(
-        pages_with_table30_images[0].contains(&6),
-        "첫 번째 페이지에 셀0 이미지(bin_data_id=6) 있어야 함"
-    );
-    assert!(
-        pages_with_table30_images[1].contains(&1),
-        "두 번째 페이지에 셀2 이미지(bin_data_id=1) 있어야 함"
-    );
-}
-
 #[test]
 fn test_task78_rectangle_textbox_inline_images() {
     use crate::model::shape::ShapeObject;
@@ -17123,7 +19254,7 @@ fn test_task78_rectangle_textbox_inline_images() {
     let doc = HwpDocument::from_bytes(&data).unwrap();
 
     // para[25]의 GSO 컨트롤이 Rectangle (Group이 아닌)으로 파싱되는지 검증
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     let para25 = &section.paragraphs[25];
     assert_eq!(para25.controls.len(), 1, "para[25]에 컨트롤 1개 있어야 함");
 
@@ -17174,6 +19305,135 @@ fn test_task78_rectangle_textbox_inline_images() {
     );
 }
 
+#[test]
+fn test_hy001_textbox_inline_pictures_render_for_hwp_and_hwpx() {
+    use crate::model::shape::ShapeObject;
+    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn collect_image_positions(node: &RenderNode, out: &mut Vec<(u16, f64)>) {
+        if let RenderNodeType::Image(img) = &node.node_type {
+            out.push((img.bin_data_id, node.bbox.x));
+        }
+        for child in &node.children {
+            collect_image_positions(child, out);
+        }
+    }
+
+    fn assert_textbox_picture_roundtrip(path: &str) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("SKIP: {} 없음", path);
+            return;
+        }
+
+        let data = std::fs::read(path).unwrap();
+        let doc = HwpDocument::from_bytes(&data).unwrap();
+        let para = &doc.document.sections[0].paragraphs[27];
+        let shape = para
+            .controls
+            .iter()
+            .find_map(|ctrl| match ctrl {
+                Control::Shape(shape) => Some(shape.as_ref()),
+                _ => None,
+            })
+            .expect("hy-001 paragraph 27 should contain a shape control");
+
+        let text_box = match shape {
+            ShapeObject::Rectangle(rect) => rect.drawing.text_box.as_ref(),
+            _ => None,
+        }
+        .expect("hy-001 shape should contain a text box");
+
+        let textbox_picture_ids: Vec<u16> = text_box
+            .paragraphs
+            .iter()
+            .flat_map(|p| &p.controls)
+            .filter_map(|ctrl| match ctrl {
+                Control::Picture(pic) => Some(pic.image_attr.bin_data_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            textbox_picture_ids,
+            vec![2, 3],
+            "{}: text box should keep picture controls for BinData 2 and 3",
+            path
+        );
+
+        let tree = doc.build_page_tree(1).unwrap();
+        let mut rendered_images = Vec::new();
+        collect_image_positions(&tree.root, &mut rendered_images);
+        let rendered_image_ids: Vec<u16> = rendered_images.iter().map(|(id, _)| *id).collect();
+        assert!(
+            rendered_image_ids.contains(&2) && rendered_image_ids.contains(&3),
+            "{}: page 2 render tree should contain text box images BinData 2 and 3 (actual: {:?})",
+            path,
+            rendered_image_ids
+        );
+
+        let image2_x = rendered_images
+            .iter()
+            .find_map(|(id, x)| (*id == 2).then_some(*x))
+            .expect("BinData 2 should be rendered");
+        let image3_x = rendered_images
+            .iter()
+            .find_map(|(id, x)| (*id == 3).then_some(*x))
+            .expect("BinData 3 should be rendered");
+        let gap = image3_x - image2_x;
+        assert!(
+                (525.0..=550.0).contains(&gap),
+                "{}: text box TAC pictures should preserve Hancom-width space advance between controls (x2={:.1}, x3={:.1}, gap={:.1})",
+                path,
+                image2_x,
+                image3_x,
+                gap
+            );
+    }
+
+    assert_textbox_picture_roundtrip("samples/hwpx/hancom-hwp/hy-001.hwp");
+    assert_textbox_picture_roundtrip("samples/hwpx/hy-001.hwpx");
+}
+
+#[test]
+fn test_hy002_textbox_non_tac_picture_keeps_declared_size() {
+    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn collect_images(node: &RenderNode, out: &mut Vec<(u16, f64, f64)>) {
+        if let RenderNodeType::Image(img) = &node.node_type {
+            out.push((img.bin_data_id, node.bbox.width, node.bbox.height));
+        }
+        for child in &node.children {
+            collect_images(child, out);
+        }
+    }
+
+    fn assert_textbox_picture_size(path: &str) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("SKIP: {} 없음", path);
+            return;
+        }
+
+        let data = std::fs::read(path).unwrap();
+        let doc = HwpDocument::from_bytes(&data).unwrap();
+        let tree = doc.build_page_tree(1).unwrap();
+
+        let mut images = Vec::new();
+        collect_images(&tree.root, &mut images);
+        let image2 = images
+            .iter()
+            .find(|(id, width, height)| *id == 2 && *width > 600.0 && *height > 50.0);
+
+        assert!(
+            image2.is_some(),
+            "{}: text box non-TAC image should keep declared display size near 642x58px (actual: {:?})",
+            path,
+            images
+        );
+    }
+
+    assert_textbox_picture_size("samples/hwpx/hancom-hwp/hy-002.hwp");
+    assert_textbox_picture_size("samples/hwpx/hy-002.hwpx");
+}
+
 /// 타스크 79: 투명선 표시 기능 — show_transparent_borders=true 시 추가 Line 노드 생성 검증
 #[test]
 fn test_task79_transparent_border_lines() {
@@ -17209,7 +19469,7 @@ fn test_task79_transparent_border_lines() {
         let mut doc = HwpDocument::from_bytes(&data).unwrap();
 
         // 문서 내 None 테두리 존재 여부 확인
-        let has_none_border = doc.document().doc_info.border_fills.iter().any(|bf| {
+        let has_none_border = doc.document.doc_info.border_fills.iter().any(|bf| {
             bf.borders
                 .iter()
                 .any(|b| b.line_type == BorderLineType::None)
@@ -17267,7 +19527,7 @@ fn test_task80_cell_height_matches_hwp() {
     let dpi = 96.0;
 
     let mut checked = 0;
-    for sec in &doc.document().sections {
+    for sec in &doc.document.sections {
         for para in &sec.paragraphs {
             for ctrl in &para.controls {
                 if let Control::Table(table) = ctrl {
@@ -17344,7 +19604,7 @@ fn test_task81_vertical_cell_text() {
 
     // 1. 파서 검증: text_direction=2인 셀이 3개 존재
     let mut vertical_cells = Vec::new();
-    for sec in &doc.document().sections {
+    for sec in &doc.document.sections {
         for para in &sec.paragraphs {
             for ctrl in &para.controls {
                 if let crate::model::control::Control::Table(table) = ctrl {
@@ -17364,7 +19624,7 @@ fn test_task81_vertical_cell_text() {
 
     // 2. 렌더 트리 검증: SVG 내보내기로 세로 배치 확인
     let dpi = 96.0;
-    let styles = crate::renderer::style_resolver::resolve_styles(&doc.document().doc_info, dpi);
+    let styles = crate::renderer::style_resolver::resolve_styles(&doc.document.doc_info, dpi);
     let engine = crate::renderer::layout::LayoutEngine::new(dpi);
 
     // pagination → render tree
@@ -17375,7 +19635,7 @@ fn test_task81_vertical_cell_text() {
     let pr = &doc.pagination[0];
     assert!(!pr.pages.is_empty(), "페이지가 비어있으면 안 됨");
 
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     let composed: Vec<_> = section
         .paragraphs
         .iter()
@@ -17383,7 +19643,7 @@ fn test_task81_vertical_cell_text() {
         .collect();
     let sec_mt = doc
         .measured_tables
-        .get(0)
+        .first()
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
     let tree = engine.build_render_tree(
@@ -17394,7 +19654,7 @@ fn test_task81_vertical_cell_text() {
         &composed,
         &styles,
         &section.section_def.footnote_shape,
-        &doc.document().bin_data_content,
+        &doc.document.bin_data_content,
         None,
         sec_mt,
         Some(&section.section_def.page_border_fill),
@@ -17500,11 +19760,16 @@ fn test_delete_table_control() {
     let _ = doc.convert_to_editable_native();
 
     // 삭제 전 컨트롤 수 확인
-    let before_count = doc.document().sections[0].paragraphs[3].controls.len();
+    let before_count = doc.document.sections[0].paragraphs[3].controls.len();
     assert!(before_count > 0, "테스트 파일에 표가 없음");
 
     // 삭제 전 char_count
-    let before_char_count = doc.document().sections[0].paragraphs[3].char_count;
+    let before_char_count = doc.document.sections[0].paragraphs[3].char_count;
+    let before_next_vpos = doc.document.sections[0]
+        .paragraphs
+        .get(4)
+        .and_then(|p| p.line_segs.first())
+        .map(|ls| ls.vertical_pos);
 
     // 표 bbox 조회 성공 확인
     let bbox_result = doc.get_table_bbox_native(0, 3, 0);
@@ -17515,16 +19780,32 @@ fn test_delete_table_control() {
     assert!(result.is_ok(), "표 삭제 실패: {:?}", result.err());
 
     // 삭제 후 컨트롤 수 감소 확인
-    let after_count = doc.document().sections[0].paragraphs[3].controls.len();
+    let after_count = doc.document.sections[0].paragraphs[3].controls.len();
     assert_eq!(after_count, before_count - 1, "컨트롤 수 감소 확인");
 
     // char_count가 8 감소했는지 확인
-    let after_char_count = doc.document().sections[0].paragraphs[3].char_count;
+    let after_char_count = doc.document.sections[0].paragraphs[3].char_count;
     assert_eq!(
         after_char_count,
         before_char_count - 8,
         "char_count 8 감소 확인"
     );
+
+    if let (Some(before), Some(after)) = (
+        before_next_vpos,
+        doc.document.sections[0]
+            .paragraphs
+            .get(4)
+            .and_then(|p| p.line_segs.first())
+            .map(|ls| ls.vertical_pos),
+    ) {
+        assert!(
+            after < before,
+            "표 삭제 후 다음 문단 vpos가 위로 당겨져야 함: before={}, after={}",
+            before,
+            after
+        );
+    }
 
     eprintln!(
         "표 삭제: 컨트롤 {}→{}, char_count {}→{}",
@@ -17630,14 +19911,14 @@ fn test_table_modification_empty_cell_serialization() {
 #[test]
 fn test_task105_nested_table_path_api() {
     let data = std::fs::read("samples/inner-table-01.hwp").unwrap();
-    let mut doc = HwpDocument::from_bytes(&data).unwrap();
+    let doc = HwpDocument::from_bytes(&data).unwrap();
 
     // 1. hitTest로 중첩 표 셀의 cellPath 확인
     let page_count = doc.page_count();
     eprintln!("페이지 수: {}", page_count);
 
     // 문서 구조 확인: 중첩 표 위치
-    let sec = &doc.document().sections[0];
+    let sec = &doc.document.sections[0];
     for (pi, para) in sec.paragraphs.iter().enumerate() {
         for (ci, ctrl) in para.controls.iter().enumerate() {
             if let Control::Table(t) = ctrl {
@@ -17754,30 +20035,18 @@ fn test_task105_nested_table_path_api() {
     assert!(cell.is_ok(), "resolve_cell_by_path 실패: {:?}", cell.err());
 
     // 4. getCellInfoByPath 경로 API
-    fn make_path_json(path: &[(usize, usize, usize)]) -> String {
-        format!(
-            "[{}]",
-            path.iter()
-                .map(|(ci, cei, cpi)| {
-                    format!(
-                        "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
-                        ci, cei, cpi
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    fn json_usize(json: &str, key: &str) -> usize {
-        let pattern = format!("\"{}\":", key);
-        let start = json.find(&pattern).expect("key exists") + pattern.len();
-        let end = json[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(json.len());
-        json[start..end].parse().expect("number")
-    }
-    let path_json = make_path_json(&path);
+    let path_json = format!(
+        "[{}]",
+        path.iter()
+            .map(|(ci, cei, cpi)| {
+                format!(
+                    "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
+                    ci, cei, cpi
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     eprintln!("path_json: {}", path_json);
 
     let cell_info = doc.get_cell_info_by_path_native(0, parent_para, &path_json);
@@ -17815,219 +20084,7 @@ fn test_task105_nested_table_path_api() {
     );
     eprintln!("셀 bbox: {}", bboxes.unwrap());
 
-    // 8. 중첩 표 셀 안에서 다시 표를 만들고, 그 안쪽 표에 텍스트/구조 변경이 들어가야 한다.
-    let insert = doc.create_table_in_cell_by_path_native(0, parent_para, &path_json, 0, 1, 2);
-    assert!(
-        insert.is_ok(),
-        "createTableInCellByPath 실패: {:?}",
-        insert.err()
-    );
-    let insert_json = insert.unwrap();
-    let inner_ctrl = json_usize(&insert_json, "controlIdx");
-    let mut child_path = path.clone();
-    child_path.push((inner_ctrl, 0, 0));
-    let child_path_json = make_path_json(&child_path);
-
-    let child_dims = doc.get_table_dimensions_by_path_native(0, parent_para, &child_path_json);
-    assert!(
-        child_dims.is_ok(),
-        "생성된 안쪽 표 조회 실패: {:?}",
-        child_dims.err()
-    );
-    let child_dims_json = child_dims.unwrap();
-    assert!(
-        child_dims_json.contains("\"rowCount\":1"),
-        "안쪽 표 rowCount=1: {}",
-        child_dims_json
-    );
-    assert!(
-        child_dims_json.contains("\"colCount\":2"),
-        "안쪽 표 colCount=2: {}",
-        child_dims_json
-    );
-
-    doc.insert_text_in_cell_by_path(0, parent_para, &child_path, 0, "AI")
-        .unwrap();
-    let text = doc
-        .get_text_in_cell_by_path(0, parent_para, &child_path, 0, 2)
-        .unwrap();
-    assert_eq!(text, "AI", "생성된 안쪽 표 셀에 텍스트가 삽입되어야 함");
-
-    let child_height_before_split = doc
-        .resolve_table_by_path(0, parent_para, &child_path)
-        .unwrap()
-        .common
-        .height;
-    let split_result = doc
-        .split_paragraph_in_cell_by_path(0, parent_para, &child_path, 2)
-        .unwrap();
-    let split_cell_para_idx = json_usize(&split_result, "cellParaIndex");
-    let mut child_second_para_path = child_path.clone();
-    child_second_para_path.last_mut().unwrap().2 = split_cell_para_idx;
-    doc.insert_text_in_cell_by_path(
-        0,
-        parent_para,
-        &child_second_para_path,
-        0,
-        "중첩 표 내부에서 늘어난 문단",
-    )
-    .unwrap();
-    let child_height_after_split = doc
-        .resolve_table_by_path(0, parent_para, &child_path)
-        .unwrap()
-        .common
-        .height;
-    assert!(
-        child_height_after_split > child_height_before_split,
-        "중첩 표 셀 문단 증가 시 안쪽 표 높이가 함께 늘어나야 함: before={}, after={}",
-        child_height_before_split,
-        child_height_after_split,
-    );
-
-    doc.insert_table_column_by_path_native(0, parent_para, &child_path_json, 0, true)
-        .unwrap();
-    let after_col = doc
-        .get_table_dimensions_by_path_native(0, parent_para, &child_path_json)
-        .unwrap();
-    assert!(
-        after_col.contains("\"colCount\":3"),
-        "안쪽 표 열 추가가 안쪽 표에 적용되어야 함: {}",
-        after_col
-    );
-
-    doc.copy_control_by_path_native(0, parent_para, &child_path_json)
-        .unwrap();
-    assert_eq!(
-        doc.get_clipboard_text_native(),
-        "[표]",
-        "안쪽 표 복사도 표 개체로 인식되어야 함"
-    );
-    let copied_table_cols = doc
-        .clipboard
-        .as_ref()
-        .and_then(|clip| clip.paragraphs.first())
-        .and_then(|para| para.controls.first())
-        .and_then(|control| match control {
-            crate::model::control::Control::Table(table) => Some(table.col_count),
-            _ => None,
-        });
-    assert_eq!(
-        copied_table_cols,
-        Some(3),
-        "중첩 표 복사는 바깥 표가 아니라 선택한 안쪽 표를 복사해야 함"
-    );
-
-    let pasted = doc
-        .paste_control_in_cell_by_path_native(0, parent_para, &child_path_json, 2)
-        .unwrap();
-    let pasted_ctrl = json_usize(&pasted, "controlIdx");
-    let mut pasted_path = child_path.clone();
-    pasted_path.push((pasted_ctrl, 0, 0));
-    let pasted_path_json = make_path_json(&pasted_path);
-    let pasted_dims = doc
-        .get_table_dimensions_by_path_native(0, parent_para, &pasted_path_json)
-        .unwrap();
-    assert!(
-        pasted_dims.contains("\"colCount\":3"),
-        "중첩 표 셀 안에 붙여넣은 표가 같은 열 수를 유지해야 함: {}",
-        pasted_dims
-    );
-
-    let html_table = r#"<table><tr><td>H</td><td>I</td></tr></table>"#;
-    let html_result = doc
-        .paste_html_in_cell_by_path_native(0, parent_para, &child_path_json, 2, html_table)
-        .unwrap();
-    let html_cell_para_idx = json_usize(&html_result, "cellParaIdx");
-    let mut html_base_path = child_path.clone();
-    html_base_path.last_mut().unwrap().2 = html_cell_para_idx;
-    let mut html_table_path = html_base_path.clone();
-    html_table_path.push((0, 0, 0));
-    let html_table_path_json = make_path_json(&html_table_path);
-    let html_dims = doc
-        .get_table_dimensions_by_path_native(0, parent_para, &html_table_path_json)
-        .unwrap();
-    assert!(
-        html_dims.contains("\"rowCount\":1"),
-        "HTML 표가 중첩 셀 안에 생성되어야 함: {}",
-        html_dims
-    );
-    assert!(
-        html_dims.contains("\"colCount\":2"),
-        "HTML 표 열 수가 보존되어야 함: {}",
-        html_dims
-    );
-
-    doc.set_cell_properties_by_path_native(
-        0,
-        parent_para,
-        &child_path_json,
-        "{\"height\":1234,\"paddingLeft\":77}",
-    )
-    .unwrap();
-    let child_cell_props = doc
-        .get_cell_properties_by_path_native(0, parent_para, &child_path_json)
-        .unwrap();
-    assert!(
-        child_cell_props.contains("\"height\":1234"),
-        "안쪽 표 셀 속성이 안쪽 셀에 적용되어야 함: {}",
-        child_cell_props
-    );
-    assert!(
-        child_cell_props.contains("\"paddingLeft\":77"),
-        "안쪽 표 셀 여백이 안쪽 셀에 적용되어야 함: {}",
-        child_cell_props
-    );
-
-    doc.set_table_properties_by_path_native(
-        0,
-        parent_para,
-        &child_path_json,
-        "{\"cellSpacing\":9,\"paddingLeft\":55}",
-    )
-    .unwrap();
-    let child_table_props = doc
-        .get_table_properties_by_path_native(0, parent_para, &child_path_json)
-        .unwrap();
-    assert!(
-        child_table_props.contains("\"cellSpacing\":9"),
-        "안쪽 표 속성이 안쪽 표에 적용되어야 함: {}",
-        child_table_props
-    );
-    assert!(
-        child_table_props.contains("\"paddingLeft\":55"),
-        "안쪽 표 안쪽여백이 안쪽 표에 적용되어야 함: {}",
-        child_table_props
-    );
-
-    let flat_html_result = doc
-        .paste_html_in_cell_native(
-            0,
-            parent_para,
-            path[0].0,
-            path[0].1,
-            path[0].2,
-            0,
-            r#"<table><tr><td>F</td><td>G</td></tr></table>"#,
-        )
-        .unwrap();
-    let _flat_html_cell_para_idx = json_usize(&flat_html_result, "cellParaIdx");
-    let flat_cell = doc
-        .resolve_cell_by_path(0, parent_para, &[path[0]])
-        .unwrap();
-    let has_flat_html_table = flat_cell.paragraphs.iter().any(|para| {
-        para.controls.iter().any(|control| {
-            matches!(
-                control,
-                Control::Table(table) if table.row_count == 1 && table.col_count == 2
-            )
-        })
-    });
-    assert!(
-        has_flat_html_table,
-        "일반 표 셀 안 HTML 표도 셀 내부 표로 보존되어야 함"
-    );
-
-    // 9. hitTest에서 cellPath 포함 확인
+    // 8. hitTest에서 cellPath 포함 확인
     let hit_json = doc.hit_test_native(0, 400.0, 600.0);
     if let Ok(ref json) = hit_json {
         eprintln!("hitTest 결과: {}", json);
@@ -18037,183 +20094,6 @@ fn test_task105_nested_table_path_api() {
             eprintln!("✗ hitTest에 cellPath 없음 — 본문 영역 클릭일 수 있음");
         }
     }
-}
-
-#[test]
-fn test_nested_table_picture_path_properties_and_delete() {
-    let mut doc = HwpDocument::create_empty();
-    doc.create_blank_document_native().unwrap();
-
-    fn make_path_json(path: &[(usize, usize, usize)]) -> String {
-        format!(
-            "[{}]",
-            path.iter()
-                .map(|(ci, cell_idx, cpi)| {
-                    format!(
-                        "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
-                        ci, cell_idx, cpi
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    fn json_usize(json: &str, key: &str) -> usize {
-        let pattern = format!("\"{}\":", key);
-        let start = json.find(&pattern).expect("key exists") + pattern.len();
-        let end = json[start..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|idx| start + idx)
-            .unwrap_or(json.len());
-        json[start..end].parse().expect("number")
-    }
-
-    let outer = doc.create_table_native(0, 0, 0, 1, 1).unwrap();
-    let parent_para = json_usize(&outer, "paraIdx");
-    let outer_ctrl = json_usize(&outer, "controlIdx");
-    let outer_path = vec![(outer_ctrl, 0, 0)];
-    let outer_path_json = make_path_json(&outer_path);
-    let nested = doc
-        .create_table_in_cell_by_path_native(0, parent_para, &outer_path_json, 0, 1, 1)
-        .unwrap();
-    let nested_ctrl = json_usize(&nested, "controlIdx");
-    let path = vec![(outer_ctrl, 0, 0), (nested_ctrl, 0, 0)];
-    let path_json = make_path_json(&path);
-
-    const PNG_1X1: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
-        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
-    let insert = doc
-        .insert_picture_in_cell_by_path_native(
-            0,
-            parent_para,
-            &path_json,
-            0,
-            PNG_1X1,
-            2200,
-            1300,
-            1,
-            1,
-            "png",
-            "nested-picture-path-regression",
-        )
-        .unwrap();
-    let control_idx = json_usize(&insert, "controlIdx");
-
-    assert!(
-        doc.get_picture_properties_native(0, parent_para, control_idx)
-            .is_err(),
-        "중첩 셀 그림은 바깥 문단 controls[controlIdx]로 조회되면 안 됨",
-    );
-
-    let props = doc
-        .get_picture_properties_by_path_native(0, parent_para, &path_json, control_idx)
-        .unwrap();
-    assert!(
-        props.contains("\"width\":2200"),
-        "삽입 폭이 path API로 조회되어야 함: {}",
-        props
-    );
-    assert!(
-        props.contains("\"height\":1300"),
-        "삽입 높이가 path API로 조회되어야 함: {}",
-        props
-    );
-
-    doc.set_picture_properties_by_path_native(
-        0,
-        parent_para,
-        &path_json,
-        control_idx,
-        "{\"width\":2900,\"height\":1600,\"rotationAngle\":15}",
-    )
-    .unwrap();
-    let resized = doc
-        .get_picture_properties_by_path_native(0, parent_para, &path_json, control_idx)
-        .unwrap();
-    assert!(
-        resized.contains("\"width\":2900"),
-        "path 리사이즈 폭이 반영되어야 함: {}",
-        resized
-    );
-    assert!(
-        resized.contains("\"height\":1600"),
-        "path 리사이즈 높이가 반영되어야 함: {}",
-        resized
-    );
-    assert!(
-        resized.contains("\"rotationAngle\":15"),
-        "path 회전 속성이 반영되어야 함: {}",
-        resized
-    );
-
-    let layout = doc.get_page_control_layout_native(0).unwrap();
-    assert!(
-        layout.contains("\"type\":\"image\""),
-        "컨트롤 layout에 이미지가 있어야 함: {}",
-        layout
-    );
-    assert!(
-        layout.contains("\"cellPath\""),
-        "중첩 표 이미지 layout은 cellPath를 포함해야 함: {}",
-        layout
-    );
-    assert!(
-        layout.contains("\"parentParaIdx\""),
-        "중첩 표 이미지 layout은 부모 문단을 포함해야 함: {}",
-        layout
-    );
-
-    let control_path = vec![(outer_ctrl, 0, 0), (nested_ctrl, 0, 0), (control_idx, 0, 0)];
-    let control_path_json = make_path_json(&control_path);
-    let html = doc
-        .export_control_html_by_path_native(0, parent_para, &control_path_json)
-        .unwrap();
-    assert!(
-        html.contains("<img") && html.contains("data:image/png"),
-        "중첩 셀 그림은 path 기반 HTML 내보내기가 가능해야 함: {}",
-        html
-    );
-    let image_data = doc
-        .get_control_image_data_by_path_native(0, parent_para, &control_path_json)
-        .unwrap();
-    assert_eq!(
-        image_data, PNG_1X1,
-        "중첩 셀 그림의 원본 이미지 데이터가 path API로 조회되어야 함",
-    );
-    let image_mime = doc
-        .get_control_image_mime_by_path_native(0, parent_para, &control_path_json)
-        .unwrap();
-    assert_eq!(
-        image_mime, "image/png",
-        "중첩 셀 그림 MIME이 path API로 조회되어야 함",
-    );
-    doc.copy_control_by_path_native(0, parent_para, &control_path_json)
-        .unwrap();
-    assert!(
-        doc.clipboard_has_control_native(),
-        "중첩 셀 그림은 대상 controlIndex를 포함한 path로 내부 클립보드 복사가 가능해야 함",
-    );
-
-    doc.delete_picture_control_by_path_native(0, parent_para, &path_json, control_idx)
-        .unwrap();
-    let target_para = doc
-        .resolve_paragraph_by_path(0, parent_para, &path)
-        .unwrap();
-    let deleted = target_para
-        .controls
-        .get(control_idx)
-        .map(|control| matches!(control, Control::Picture(_)))
-        .unwrap_or(false);
-    assert!(
-        !deleted,
-        "path 삭제 후 해당 중첩 셀 문단의 그림 컨트롤이 제거되어야 함"
-    );
 }
 
 #[test]
@@ -18228,11 +20108,11 @@ fn test_task110_multi_column_reflow_diag() {
 
     eprintln!("=== KTX.hwp 다단 리플로우 진단 ===");
     eprintln!("페이지 수: {}", doc.page_count());
-    eprintln!("구역 수: {}", doc.document().sections.len());
+    eprintln!("구역 수: {}", doc.document.sections.len());
 
     // ColumnDef 확인
     {
-        let section = &doc.document().sections[0];
+        let section = &doc.document.sections[0];
         let column_def = HwpDocument::find_initial_column_def(&section.paragraphs);
         eprintln!(
             "ColumnDef: count={}, same_width={}, widths={:?}, gaps={:?}",
@@ -18299,7 +20179,7 @@ fn test_task110_multi_column_reflow_diag() {
     eprintln!("insert_text 결과: {:?}", result);
 
     // 편집 후 line_segs 확인
-    let para1 = &doc.document().sections[0].paragraphs[1];
+    let para1 = &doc.document.sections[0].paragraphs[1];
     eprintln!("편집 후 para[1] line_segs:");
     for (i, ls) in para1.line_segs.iter().enumerate() {
         eprintln!(
@@ -18355,7 +20235,7 @@ fn test_diag_tb_err_003() {
                     })
                     .collect();
                 eprintln!("  문단[{}]: text={:?} char_count={} msb={} ctrl_mask=0x{:08X} controls=[{}] line_segs={} has_para_text={} raw_header_extra({})={:02x?}",
-                    pi, &para.text().chars().take(30).collect::<String>(),
+                    pi, &para.text.chars().take(30).collect::<String>(),
                     para.char_count, para.char_count_msb, para.control_mask,
                     ctrl_types.join(", "), para.line_segs.len(), para.has_para_text,
                     para.raw_header_extra.len(), &para.raw_header_extra);
@@ -18398,7 +20278,7 @@ fn test_diag_tb_err_003() {
                             );
                             for (pp, para) in cell.paragraphs.iter().enumerate() {
                                 eprintln!("    para[{}]: text={:?} char_count={} msb={} line_segs={} char_shapes={} has_para_text={}",
-                                    pp, &para.text().chars().take(20).collect::<String>(),
+                                    pp, &para.text.chars().take(20).collect::<String>(),
                                     para.char_count, para.char_count_msb,
                                     para.line_segs.len(), para.char_shapes.len(), para.has_para_text);
                                 eprintln!(
@@ -18503,8 +20383,7 @@ fn test_diag_tb_err_003() {
                                 pi, para.control_mask, expected_mask, para.controls.len());
                         }
                         // has_para_text 검증: 빈 문단에 PARA_TEXT 없어야 함
-                        if para.text().is_empty() && para.controls.is_empty() && para.has_para_text
-                        {
+                        if para.text.is_empty() && para.controls.is_empty() && para.has_para_text {
                             eprintln!("  *** 재파싱 문단[{}] has_para_text=true on empty para (char_count={}) ***",
                                 pi, para.char_count);
                         }
@@ -18542,9 +20421,9 @@ fn test_task110_treatise_diag() {
     let mut doc = HwpDocument::from_bytes(&data).unwrap();
 
     eprintln!("=== treatise sample.hwp 다단 구조 진단 ===");
-    eprintln!("구역 수: {}", doc.document().sections.len());
+    eprintln!("구역 수: {}", doc.document.sections.len());
 
-    for (sec_idx, section) in doc.document().sections.iter().enumerate() {
+    for (sec_idx, section) in doc.document.sections.iter().enumerate() {
         eprintln!("\n--- 구역 {} ---", sec_idx);
         eprintln!("문단 수: {}", section.paragraphs.len());
 
@@ -18623,7 +20502,7 @@ fn test_task110_treatise_diag() {
                 .first()
                 .map(|ls| ls.segment_width)
                 .unwrap_or(0);
-            let text_preview: String = para.text().chars().take(30).collect();
+            let text_preview: String = para.text.chars().take(30).collect();
             eprintln!("  para[{}]: seg_w={}, text={:?}", pi, seg_w, text_preview);
         }
     }
@@ -18634,7 +20513,7 @@ fn test_task110_treatise_diag() {
     eprintln!("insert_text 결과: {:?}", result);
 
     // 편집 후 문단1의 첫 줄 segment_width 확인
-    let para1 = &doc.document().sections[0].paragraphs[1];
+    let para1 = &doc.document.sections[0].paragraphs[1];
     eprintln!("편집 후 para[1] line_segs:");
     for (i, ls) in para1.line_segs.iter().enumerate() {
         eprintln!(
@@ -18644,7 +20523,7 @@ fn test_task110_treatise_diag() {
     }
 
     // available_width 비교: 단 너비 vs 페이지 너비
-    let section = &doc.document().sections[0];
+    let section = &doc.document.sections[0];
     let column_def = HwpDocument::find_initial_column_def(&section.paragraphs);
     let layout = crate::renderer::page_layout::PageLayoutInfo::from_page_def(
         &section.section_def.page_def,
@@ -18690,7 +20569,7 @@ fn test_task110_treatise_diag() {
     eprintln!("\n=== 2단 영역 편집: insert_text_native(0, 14, 0, \"Y\") ===");
     let col_idx_14_before = doc
         .para_column_map
-        .get(0)
+        .first()
         .and_then(|m| m.get(14))
         .copied()
         .unwrap_or(0);
@@ -18699,7 +20578,7 @@ fn test_task110_treatise_diag() {
     let result2 = doc.insert_text_native(0, 14, 0, "Y");
     eprintln!("insert_text 결과: {:?}", result2);
 
-    let para14 = &doc.document().sections[0].paragraphs[14];
+    let para14 = &doc.document.sections[0].paragraphs[14];
     eprintln!("편집 후 para[14] line_segs:");
     for (i, ls) in para14.line_segs.iter().enumerate() {
         eprintln!(
@@ -18710,14 +20589,14 @@ fn test_task110_treatise_diag() {
 
     // find_column_def_for_paragraph 결과 확인
     let cd_for_14 =
-        HwpDocument::find_column_def_for_paragraph(&doc.document().sections[0].paragraphs, 14);
+        HwpDocument::find_column_def_for_paragraph(&doc.document.sections[0].paragraphs, 14);
     eprintln!(
         "para[14]에 적용되는 ColumnDef: count={}, same_width={}, widths={:?}",
         cd_for_14.column_count, cd_for_14.same_width, cd_for_14.widths
     );
 
     let layout14 = crate::renderer::page_layout::PageLayoutInfo::from_page_def(
-        &doc.document().sections[0].section_def.page_def,
+        &doc.document.sections[0].section_def.page_def,
         &cd_for_14,
         doc.dpi,
     );
@@ -18753,12 +20632,12 @@ fn test_task110_treatise_diag() {
     // 원본 데이터 재로드 (편집 전)
     let data2 = std::fs::read(path).unwrap();
     let doc2 = HwpDocument::from_bytes(&data2).unwrap();
-    let section2 = &doc2.document().sections[0];
+    let section2 = &doc2.document.sections[0];
 
     // 2단 영역의 모든 문단의 LineSeg column_start, segment_width 출력
     for pi in 9..std::cmp::min(20, section2.paragraphs.len()) {
         let para = &section2.paragraphs[pi];
-        let text_preview: String = para.text().chars().take(40).collect();
+        let text_preview: String = para.text.chars().take(40).collect();
         eprintln!("\npara[{}]: text={:?}", pi, text_preview);
         eprintln!("  line_segs 수: {}", para.line_segs.len());
         for (li, ls) in para.line_segs.iter().enumerate() {
@@ -19006,7 +20885,7 @@ fn test_blank2020_enter_corruption_diagnosis() {
         }
 
         let bytes = std::fs::read(path).unwrap();
-        let mut cfb = CfbReader::open(&bytes).expect(&format!("{} CFB 열기 실패", label));
+        let mut cfb = CfbReader::open(&bytes).unwrap_or_else(|_| panic!("{} CFB 열기 실패", label));
 
         eprintln!("\n{}", "=".repeat(80));
         eprintln!("  {} ({} bytes)", label, bytes.len());
@@ -19151,10 +21030,10 @@ fn test_blank2020_enter_corruption_diagnosis() {
         doc.convert_to_editable_native().unwrap();
 
         // 원본 문단 정보
-        let para = &doc.document().sections[0].paragraphs[0];
+        let para = &doc.document.sections[0].paragraphs[0];
         eprintln!(
             "  원본 para[0]: text='{}' cc={} raw_header_extra({} bytes): {:02x?}",
-            para.text(),
+            para.text,
             para.char_count,
             para.raw_header_extra.len(),
             &para.raw_header_extra
@@ -19165,13 +21044,13 @@ fn test_blank2020_enter_corruption_diagnosis() {
         );
 
         // 엔터 (split at 0)
-        let result = doc.split_paragraph_native(0, 0, 0);
+        let result = doc.split_paragraph_native(0, 0, 0, None);
         eprintln!("  split result: {:?}", result);
 
         // 분할 후 문단 정보
-        for (i, p) in doc.document().sections[0].paragraphs.iter().enumerate() {
+        for (i, p) in doc.document.sections[0].paragraphs.iter().enumerate() {
             eprintln!("  split 후 para[{}]: text='{}' cc={} has_para_text={} raw_header_extra({} bytes): {:02x?}",
-                    i, p.text(), p.char_count, p.has_para_text, p.raw_header_extra.len(), &p.raw_header_extra);
+                    i, p.text, p.char_count, p.has_para_text, p.raw_header_extra.len(), &p.raw_header_extra);
             if let Some(ls) = p.line_segs.first() {
                 eprintln!(
                     "    line_seg: lh={} th={} bd={} sw={} tag=0x{:08X}",
@@ -19249,10 +21128,10 @@ fn test_repeated_enter_on_empty_paragraph() {
     println!("Insert: {}", result);
 
     // 2. 첫 번째 Enter (텍스트 끝에서)
-    let result1 = doc.split_paragraph_native(0, 0, 3).unwrap();
+    let result1 = doc.split_paragraph_native(0, 0, 3, None).unwrap();
     println!("Split 1 (para=0, offset=3): {}", result1);
     assert!(result1.contains("\"ok\":true"));
-    assert_eq!(doc.document().sections[0].paragraphs.len(), 2);
+    assert_eq!(doc.document.sections[0].paragraphs.len(), 2);
 
     // getCursorRect para 1, offset 0
     let rect1 = doc.get_cursor_rect_native(0, 1, 0);
@@ -19264,11 +21143,11 @@ fn test_repeated_enter_on_empty_paragraph() {
     );
 
     // 3. 두 번째 Enter (빈 문단에서)
-    let result2 = doc.split_paragraph_native(0, 1, 0).unwrap();
+    let result2 = doc.split_paragraph_native(0, 1, 0, None).unwrap();
     println!("Split 2 (para=1, offset=0): {}", result2);
     assert!(result2.contains("\"ok\":true"));
     assert!(result2.contains("\"paraIdx\":2"));
-    assert_eq!(doc.document().sections[0].paragraphs.len(), 3);
+    assert_eq!(doc.document.sections[0].paragraphs.len(), 3);
 
     let rect2 = doc.get_cursor_rect_native(0, 2, 0);
     println!("CursorRect(0,2,0): {:?}", rect2);
@@ -19279,7 +21158,7 @@ fn test_repeated_enter_on_empty_paragraph() {
     );
 
     // 4. 세 번째 Enter
-    let result3 = doc.split_paragraph_native(0, 2, 0).unwrap();
+    let result3 = doc.split_paragraph_native(0, 2, 0, None).unwrap();
     println!("Split 3 (para=2, offset=0): {}", result3);
     assert!(result3.contains("\"ok\":true"));
 
@@ -19366,7 +21245,7 @@ fn test_cursor_rect_after_line_break_at_end() {
     doc.insert_text_native(0, 0, 0, "가나다라").unwrap();
     doc.insert_text_native(0, 0, 4, "\n").unwrap();
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     assert!(para.line_segs.len() >= 2, "line_segs가 2개 이상이어야 함");
 
     // composed lines 순서 검증: 첫 줄=텍스트, 둘째 줄=빈 줄
@@ -19539,7 +21418,7 @@ fn test_find_next_editable_control_bookreview() {
     assert!(r.contains("\"sec\":0"));
 
     // Section 0에서 앞으로: section 0의 마지막 문단에서 section 1로 이동
-    let sec0_paras = doc.core.document().sections[0].paragraphs.len();
+    let sec0_paras = doc.core.document.sections[0].paragraphs.len();
     let r = doc.find_next_editable_control_native(0, sec0_paras - 1, -1, 1);
     println!("sec0 last_para body → next: {}", r);
 
@@ -19573,11 +21452,11 @@ fn test_superscript_in_new_document() {
     // 1. "가나다라마바사" 입력 (실제로는 한 번에 삽입)
     let _ = doc.insert_text_native(0, 0, 0, "가나다라마바사");
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     eprintln!(
         "Step1: text='{}' char_offsets={:?} char_shapes={:?}",
-        para.text(),
-        para.char_offsets(),
+        para.text,
+        para.char_offsets,
         para.char_shapes
             .iter()
             .map(|cs| (cs.start_pos, cs.char_shape_id))
@@ -19587,11 +21466,11 @@ fn test_superscript_in_new_document() {
     // 2. 위치 2에 "123" 삽입 → "가나123다라마바사"
     let _ = doc.insert_text_native(0, 0, 2, "123");
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     eprintln!(
         "Step2: text='{}' char_offsets={:?} char_shapes={:?}",
-        para.text(),
-        para.char_offsets(),
+        para.text,
+        para.char_offsets,
         para.char_shapes
             .iter()
             .map(|cs| (cs.start_pos, cs.char_shape_id))
@@ -19602,11 +21481,11 @@ fn test_superscript_in_new_document() {
     let result = doc.apply_char_format_native(0, 0, 2, 5, r#"{"superscript":true}"#);
     assert!(result.is_ok(), "위첨자 적용 실패: {:?}", result.err());
 
-    let para = &doc.document().sections[0].paragraphs[0];
+    let para = &doc.document.sections[0].paragraphs[0];
     eprintln!(
         "Step3: text='{}' char_offsets={:?} char_shapes={:?}",
-        para.text(),
-        para.char_offsets(),
+        para.text,
+        para.char_offsets,
         para.char_shapes
             .iter()
             .map(|cs| (cs.start_pos, cs.char_shape_id))
@@ -19637,14 +21516,14 @@ fn test_superscript_in_new_document() {
     assert_eq!(last_id, original_id, "위첨자 이후 원본 ID로 복원되어야 함");
 
     // 위첨자 CharShape의 superscript 필드 확인
-    let sup_cs = &doc.document().doc_info.char_shapes[superscript_id as usize];
+    let sup_cs = &doc.document.doc_info.char_shapes[superscript_id as usize];
     assert!(
         sup_cs.superscript,
         "위첨자 CharShape의 superscript가 true여야 함"
     );
 
     // 원본 CharShape의 superscript 필드 확인
-    let orig_cs = &doc.document().doc_info.char_shapes[original_id as usize];
+    let orig_cs = &doc.document.doc_info.char_shapes[original_id as usize];
     assert!(
         !orig_cs.superscript,
         "원본 CharShape의 superscript가 false여야 함"
@@ -19660,14 +21539,14 @@ fn test_task227_blank_doc_copy_paste_bug() {
     assert!(result.is_ok(), "빈 문서 생성 실패");
 
     // 1. 빈 문서의 문단 수 확인
-    let para_count = doc.document().sections[0].paragraphs.len();
+    let para_count = doc.document.sections[0].paragraphs.len();
     eprintln!("[Task227] 빈 문서 문단 수: {}", para_count);
-    for (i, p) in doc.document().sections[0].paragraphs.iter().enumerate() {
+    for (i, p) in doc.document.sections[0].paragraphs.iter().enumerate() {
         eprintln!(
             "  문단[{}]: text={:?}, chars={}, controls={}, has_para_text={}",
             i,
-            p.text(),
-            p.text().chars().count(),
+            p.text,
+            p.text.chars().count(),
             p.controls.len(),
             p.has_para_text
         );
@@ -19677,17 +21556,17 @@ fn test_task227_blank_doc_copy_paste_bug() {
     let result = doc.insert_text_native(0, 0, 0, "abcdefg");
     assert!(result.is_ok(), "텍스트 삽입 실패");
 
-    let para_count_after_insert = doc.document().sections[0].paragraphs.len();
+    let para_count_after_insert = doc.document.sections[0].paragraphs.len();
     eprintln!(
         "[Task227] 텍스트 삽입 후 문단 수: {}",
         para_count_after_insert
     );
-    for (i, p) in doc.document().sections[0].paragraphs.iter().enumerate() {
+    for (i, p) in doc.document.sections[0].paragraphs.iter().enumerate() {
         eprintln!(
             "  문단[{}]: text={:?}, chars={}, controls={}, has_para_text={}",
             i,
-            p.text(),
-            p.text().chars().count(),
+            p.text,
+            p.text.chars().count(),
             p.controls.len(),
             p.has_para_text
         );
@@ -19695,8 +21574,8 @@ fn test_task227_blank_doc_copy_paste_bug() {
 
     // 3. 전체 선택 시뮬레이션: start=(0,0,0), end=(last_para, last_char)
     let last_para = para_count_after_insert - 1;
-    let last_char = doc.document().sections[0].paragraphs[last_para]
-        .text()
+    let last_char = doc.document.sections[0].paragraphs[last_para]
+        .text
         .chars()
         .count();
     eprintln!(
@@ -19717,8 +21596,8 @@ fn test_task227_blank_doc_copy_paste_bug() {
             eprintln!(
                 "  클립[{}]: text={:?}, chars={}, controls={}",
                 i,
-                p.text(),
-                p.text().chars().count(),
+                p.text,
+                p.text.chars().count(),
                 p.controls.len()
             );
         }
@@ -19726,10 +21605,7 @@ fn test_task227_blank_doc_copy_paste_bug() {
 
     // 5. End 키 시뮬레이션: 커서를 문단 0의 텍스트 끝으로 이동
     //    (원래 커서는 문단 0, offset 7 = "abcdefg" 끝)
-    let paste_offset = doc.document().sections[0].paragraphs[0]
-        .text()
-        .chars()
-        .count();
+    let paste_offset = doc.document.sections[0].paragraphs[0].text.chars().count();
     eprintln!("[Task227] 붙여넣기 위치: para=0, offset={}", paste_offset);
 
     // 6. 붙여넣기
@@ -19739,14 +21615,14 @@ fn test_task227_blank_doc_copy_paste_bug() {
     eprintln!("[Task227] 붙여넣기 결과: {}", json);
 
     // 7. 결과 확인
-    let final_para_count = doc.document().sections[0].paragraphs.len();
+    let final_para_count = doc.document.sections[0].paragraphs.len();
     eprintln!("[Task227] 붙여넣기 후 문단 수: {}", final_para_count);
-    for (i, p) in doc.document().sections[0].paragraphs.iter().enumerate() {
+    for (i, p) in doc.document.sections[0].paragraphs.iter().enumerate() {
         eprintln!(
             "  문단[{}]: text={:?}, chars={}",
             i,
-            p.text(),
-            p.text().chars().count()
+            p.text,
+            p.text.chars().count()
         );
     }
 
@@ -19813,7 +21689,7 @@ fn test_task228_highlight_data_analysis() {
 #[test]
 fn test_task228_highlight_render_tree() {
     let data = std::fs::read("samples/h-pen-01.hwp").expect("파일 읽기 실패");
-    let mut doc = crate::DocumentCore::from_bytes(&data).expect("파싱 실패");
+    let doc = crate::DocumentCore::from_bytes(&data).expect("파싱 실패");
     let svg = doc.render_page_svg_native(0).expect("SVG 렌더링 실패");
     // 형광펜 사각형 색상이 SVG에 포함되어야 함
     assert!(
@@ -19880,19 +21756,19 @@ fn test_task229_field_parsing() {
     let mut total_field_ranges = 0;
     for (si, section) in doc.sections.iter().enumerate() {
         for (pi, para) in section.paragraphs.iter().enumerate() {
-            if !para.field_ranges().is_empty() {
+            if !para.field_ranges.is_empty() {
                 eprintln!(
                     "[Task229] 구역[{}] 문단[{}] text=\"{}\" (len={})",
                     si,
                     pi,
-                    para.text(),
-                    para.text().chars().count()
+                    para.text,
+                    para.text.chars().count()
                 );
             }
-            for fr in &para.field_ranges() {
+            for fr in &para.field_ranges {
                 total_field_ranges += 1;
                 let field_text: String = para
-                    .text()
+                    .text
                     .chars()
                     .skip(fr.start_char_idx)
                     .take(fr.end_char_idx - fr.start_char_idx)
@@ -19978,7 +21854,7 @@ fn test_task229_field_svg_guide_text() {
                     if let Some(drawing) = s.drawing() {
                         if let Some(tb) = &drawing.text_box {
                             for tb_para in &tb.paragraphs {
-                                shape_field_count += tb_para.field_ranges().len();
+                                shape_field_count += tb_para.field_ranges.len();
                             }
                         }
                     }
@@ -19992,17 +21868,26 @@ fn test_task229_field_svg_guide_text() {
         shape_field_count
     );
 
-    let mut hwp_doc = HwpDocument::from_bytes(&data).expect("HwpDocument 생성 실패");
+    let hwp_doc = HwpDocument::from_bytes(&data).expect("HwpDocument 생성 실패");
     let svg = hwp_doc.render_page_svg_native(0).expect("SVG 렌더링 실패");
 
-    // SVG에 안내문 텍스트가 빨간색 기울임체로 렌더링되는지 확인
+    // 색과 기울임이 같은 안내문에 적용돼야 한다. 별도 글자의 스타일이나
+    // SVG 문자열의 우연한 일치로 통과하지 않으며, 합성 oblique도 기울임이다.
+    let painted = roxmltree::Document::parse(&svg).expect("안내문 SVG 파싱");
+    let guide: String = painted
+        .descendants()
+        .filter(|node| node.has_tag_name("text") && node.attribute("fill") == Some("#ff0000"))
+        .filter(|node| {
+            node.attribute("font-style").is_some_and(|style| {
+                style == "italic" || style.split_whitespace().next() == Some("oblique")
+            })
+        })
+        .filter_map(|node| node.text())
+        .collect();
     assert!(
-        svg.contains("ff0000"),
-        "SVG에 빨간색(#ff0000) 텍스트가 있어야 함"
+        guide.contains("여기에입력"),
+        "같은 안내문에 빨간색과 기울임이 함께 적용되어야 함: {guide:?}"
     );
-    assert!(svg.contains("italic"), "SVG에 기울임체 텍스트가 있어야 함");
-    assert!(svg.contains(">여</text>"), "SVG에 '여' 글자가 있어야 함");
-    assert!(svg.contains(">입</text>"), "SVG에 '입' 글자가 있어야 함");
 }
 
 // ─── Task 230: 필드 WASM API 테스트 ─────────────────────────
@@ -20145,13 +22030,13 @@ fn test_task231_field_survives_text_insert() {
     );
 
     // field_ranges 직접 확인
-    let para = &doc.document().sections[0].paragraphs[7];
-    eprintln!("[After] field_ranges: {:?}", para.field_ranges());
+    let para = &doc.document.sections[0].paragraphs[7];
+    eprintln!("[After] field_ranges: {:?}", para.field_ranges);
     assert!(
-        !para.field_ranges().is_empty(),
+        !para.field_ranges.is_empty(),
         "field_ranges가 비어있으면 안됨"
     );
-    let fr = &para.field_ranges()[0];
+    let fr = &para.field_ranges[0];
     assert_eq!(fr.start_char_idx, 7, "필드 시작은 7");
     assert_eq!(fr.end_char_idx, 8, "필드 끝은 8 (1글자 삽입 후)");
 }
@@ -20168,7 +22053,7 @@ fn test_task231_field_survives_ime_cycle() {
 
     // IME 1단계: "ㅁ" 삽입 (compositionLength=0이므로 삭제 없음)
     doc.insert_text_native(0, 7, 7, "ㅁ").expect("삽입 실패");
-    let fr = &doc.document().sections[0].paragraphs[7].field_ranges()[0];
+    let fr = &doc.document.sections[0].paragraphs[7].field_ranges[0];
     assert_eq!(
         (fr.start_char_idx, fr.end_char_idx),
         (7, 8),
@@ -20178,13 +22063,13 @@ fn test_task231_field_survives_ime_cycle() {
     // IME 2단계: "ㅁ" 삭제 → "마" 삽입 (delete→insert cycle)
     doc.delete_text_native(0, 7, 7, 1).expect("삭제 실패");
     // *** 핵심: 삭제 후 필드가 비어도 field_ranges가 유지되어야 함 ***
-    let para = &doc.document().sections[0].paragraphs[7];
-    eprintln!("[After delete] field_ranges: {:?}", para.field_ranges());
+    let para = &doc.document.sections[0].paragraphs[7];
+    eprintln!("[After delete] field_ranges: {:?}", para.field_ranges);
     assert!(
-        !para.field_ranges().is_empty(),
+        !para.field_ranges.is_empty(),
         "삭제 후에도 빈 필드 범위가 유지되어야 함"
     );
-    let fr = &para.field_ranges()[0];
+    let fr = &para.field_ranges[0];
     assert_eq!(
         (fr.start_char_idx, fr.end_char_idx),
         (7, 7),
@@ -20192,7 +22077,7 @@ fn test_task231_field_survives_ime_cycle() {
     );
 
     doc.insert_text_native(0, 7, 7, "마").expect("삽입 실패");
-    let fr = &doc.document().sections[0].paragraphs[7].field_ranges()[0];
+    let fr = &doc.document.sections[0].paragraphs[7].field_ranges[0];
     assert_eq!(
         (fr.start_char_idx, fr.end_char_idx),
         (7, 8),
@@ -20202,13 +22087,13 @@ fn test_task231_field_survives_ime_cycle() {
     // IME 3단계: "마" 삭제 → "만" 삽입
     doc.delete_text_native(0, 7, 7, 1).expect("삭제 실패");
     assert!(
-        !doc.document().sections[0].paragraphs[7]
-            .field_ranges()
+        !doc.document.sections[0].paragraphs[7]
+            .field_ranges
             .is_empty(),
         "3단계 삭제 후 필드 유지"
     );
     doc.insert_text_native(0, 7, 7, "만").expect("삽입 실패");
-    let fr = &doc.document().sections[0].paragraphs[7].field_ranges()[0];
+    let fr = &doc.document.sections[0].paragraphs[7].field_ranges[0];
     assert_eq!(
         (fr.start_char_idx, fr.end_char_idx),
         (7, 8),
@@ -20250,7 +22135,7 @@ fn test_task231_update_click_here_props_name_mapping() {
     let field_id = 1584999796u32;
 
     // 초기 상태: command에 Name 키 없음, CTRL_DATA에서 "회사명" 로드
-    let para = &doc.document().sections[0].paragraphs[7];
+    let para = &doc.document.sections[0].paragraphs[7];
     if let crate::model::control::Control::Field(f) = &para.controls[0] {
         assert_eq!(f.field_name(), Some("회사명"), "초기: CTRL_DATA 필드 이름");
         assert_eq!(
@@ -20270,7 +22155,7 @@ fn test_task231_update_click_here_props_name_mapping() {
     assert!(result.contains("\"ok\":true"), "업데이트 성공");
 
     // 업데이트 후: 이름은 ctrl_data_name에만, command에는 Name: 없음
-    let para = &doc.document().sections[0].paragraphs[7];
+    let para = &doc.document.sections[0].paragraphs[7];
     if let crate::model::control::Control::Field(f) = &para.controls[0] {
         eprintln!("[After update] command: {:?}", f.command);
         assert_eq!(
@@ -20322,7 +22207,7 @@ fn diag_dump_all_clickhere_commands() {
 
 fn dump_clickhere_fields(doc: &HwpDocument) {
     use crate::model::control::{Control, FieldType};
-    for (si, sec) in doc.document().sections.iter().enumerate() {
+    for (si, sec) in doc.document.sections.iter().enumerate() {
         for (pi, para) in sec.paragraphs.iter().enumerate() {
             for (ci, ctrl) in para.controls.iter().enumerate() {
                 if let Control::Field(f) = ctrl {
@@ -20363,7 +22248,7 @@ fn test_task231_field_roundtrip() {
 
     use crate::model::control::{Control, FieldType};
     // sec=0 para=7의 필드 확인
-    let para = &doc2.document().sections[0].paragraphs[7];
+    let para = &doc2.document.sections[0].paragraphs[7];
     let ctrl = &para.controls[0];
     if let Control::Field(f) = ctrl {
         assert_eq!(f.field_type, FieldType::ClickHere);
@@ -20386,21 +22271,18 @@ fn test_task231_field_roundtrip() {
         panic!("sec=0 para=7 ctrl=0이 Field가 아님: {:?}", ctrl);
     }
     // field_ranges 보존 확인
-    let orig_para = &doc.document().sections[0].paragraphs[7];
-    eprintln!(
-        "[roundtrip] orig field_ranges={:?}",
-        orig_para.field_ranges()
-    );
-    eprintln!("[roundtrip] reload field_ranges={:?}", para.field_ranges());
+    let orig_para = &doc.document.sections[0].paragraphs[7];
+    eprintln!("[roundtrip] orig field_ranges={:?}", orig_para.field_ranges);
+    eprintln!("[roundtrip] reload field_ranges={:?}", para.field_ranges);
     assert_eq!(
-        para.field_ranges().len(),
-        orig_para.field_ranges().len(),
+        para.field_ranges.len(),
+        orig_para.field_ranges.len(),
         "field_ranges 개수 보존"
     );
     for (i, (a, b)) in orig_para
-        .field_ranges()
+        .field_ranges
         .iter()
-        .zip(para.field_ranges().iter())
+        .zip(para.field_ranges.iter())
         .enumerate()
     {
         assert_eq!(
@@ -20426,7 +22308,7 @@ fn test_task231_field_roundtrip() {
 fn diag_para_text_field_markers() {
     let data = std::fs::read("samples/field-01.hwp").expect("파일 읽기 실패");
     let doc = HwpDocument::from_bytes(&data).expect("파싱");
-    let sec = &doc.document().sections[0];
+    let sec = &doc.document.sections[0];
 
     for (pi, para) in sec.paragraphs.iter().enumerate() {
         let has_field = para
@@ -20439,9 +22321,9 @@ fn diag_para_text_field_markers() {
 
         let serialized = crate::serializer::body_text::test_serialize_para_text(para);
 
-        eprintln!("\n[para={}] text={:?}", pi, para.text());
-        eprintln!("  field_ranges={:?}", para.field_ranges());
-        eprintln!("  char_offsets={:?}", para.char_offsets());
+        eprintln!("\n[para={}] text={:?}", pi, para.text);
+        eprintln!("  field_ranges={:?}", para.field_ranges);
+        eprintln!("  char_offsets={:?}", para.char_offsets);
 
         // 직렬화된 바이트에서 컨트롤 문자 위치 추출
         let code_units: Vec<u16> = serialized
@@ -20516,7 +22398,7 @@ fn test_task231_field_name_change_preserves_guide() {
     // 변경 후 command 확인
     {
         use crate::model::control::{Control, FieldType};
-        let para = &doc.document().sections[0].paragraphs[7];
+        let para = &doc.document.sections[0].paragraphs[7];
         if let Control::Field(f) = &para.controls[0] {
             eprintln!("[after update] command={:?}", f.command);
             eprintln!("[after update] ctrl_data_name={:?}", f.ctrl_data_name);
@@ -20530,7 +22412,7 @@ fn test_task231_field_name_change_preserves_guide() {
     let doc2 = HwpDocument::from_bytes(&saved).expect("다시 읽기 실패");
 
     use crate::model::control::{Control, FieldType};
-    let para = &doc2.document().sections[0].paragraphs[7];
+    let para = &doc2.document.sections[0].paragraphs[7];
     if let Control::Field(f) = &para.controls[0] {
         eprintln!("[reloaded] command={:?}", f.command);
         eprintln!("[reloaded] ctrl_data_name={:?}", f.ctrl_data_name);
@@ -20586,7 +22468,7 @@ fn diag_field06_vs_reference() {
         };
 
         // 1) 파싱된 모델에서 ClickHere 필드 정보 출력
-        for (si, sec) in doc.document().sections.iter().enumerate() {
+        for (si, sec) in doc.document.sections.iter().enumerate() {
             for (pi, para) in sec.paragraphs.iter().enumerate() {
                 for (ci, ctrl) in para.controls.iter().enumerate() {
                     if let Control::Field(f) = ctrl {
@@ -20772,7 +22654,7 @@ fn diag_field07_vs_field03h() {
         };
 
         // Section-level summary
-        for (si, sec) in doc.document().sections.iter().enumerate() {
+        for (si, sec) in doc.document.sections.iter().enumerate() {
             eprintln!("\n  Section {}: {} paragraphs", si, sec.paragraphs.len());
             eprintln!(
                 "    section_def page_def: {}x{}",
@@ -20805,10 +22687,10 @@ fn diag_field07_vs_field03h() {
                         pi,
                         para.char_count,
                         para.control_mask,
-                        if para.text().len() > 40 {
-                            format!("{}...", &para.text()[..40])
+                        if para.text.len() > 40 {
+                            format!("{}...", &para.text[..40])
                         } else {
-                            para.text().to_owned()
+                            para.text.clone()
                         },
                         para.controls.len()
                     );
@@ -20835,13 +22717,13 @@ fn diag_field07_vs_field03h() {
                 eprintln!("    has_para_text: {}", para.has_para_text);
                 eprintln!(
                     "    text({} chars): {:?}",
-                    para.text().chars().count(),
-                    para.text()
+                    para.text.chars().count(),
+                    para.text
                 );
                 eprintln!(
                     "    char_offsets({} entries): {:?}",
-                    para.char_offsets().len(),
-                    para.char_offsets()
+                    para.char_offsets.len(),
+                    para.char_offsets
                 );
 
                 // PARA_CHAR_SHAPE
@@ -20871,8 +22753,8 @@ fn diag_field07_vs_field03h() {
                 }
 
                 // field_ranges
-                eprintln!("    field_ranges({} entries):", para.field_ranges().len());
-                for (i, fr) in para.field_ranges().iter().enumerate() {
+                eprintln!("    field_ranges({} entries):", para.field_ranges.len());
+                for (i, fr) in para.field_ranges.iter().enumerate() {
                     eprintln!(
                         "      [{}] start_char={} end_char={} ctrl_idx={}",
                         i, fr.start_char_idx, fr.end_char_idx, fr.control_idx
@@ -21449,7 +23331,7 @@ fn diag_field07_vs_field03h() {
     if let Ok(data) = std::fs::read("saved/field-07.hwp") {
         if let Ok(doc) = HwpDocument::from_bytes(&data) {
             // Find the E-Mail paragraph
-            for sec in &doc.document().sections {
+            for sec in &doc.document.sections {
                 for para in &sec.paragraphs {
                     let has_email = para.controls.iter().any(|c| {
                         if let Control::Field(f) = c {
@@ -21585,9 +23467,9 @@ fn diag_field10_comparison() {
             continue;
         };
 
-        eprintln!("  Sections: {}", doc.document().sections.len());
+        eprintln!("  Sections: {}", doc.document.sections.len());
 
-        for (si, sec) in doc.document().sections.iter().enumerate() {
+        for (si, sec) in doc.document.sections.iter().enumerate() {
             eprintln!(
                 "\n  --- Section {} ({} paragraphs) ---",
                 si,
@@ -21659,7 +23541,7 @@ fn diag_field10_comparison() {
                 continue;
             }
         };
-        for sec_idx in 0..doc.document().sections.len() {
+        for sec_idx in 0..doc.document.sections.len() {
             let Ok(section_data) = cfb.read_body_text_section(sec_idx as u32, true, false) else {
                 eprintln!("  Section {} read error", sec_idx);
                 continue;
@@ -21897,7 +23779,7 @@ fn diag_raw_tail_dump() {
         };
         let doc = HwpDocument::from_bytes(&data).expect("파싱");
         eprintln!("\n=== {} ===", path);
-        for (si, sec) in doc.document().sections.iter().enumerate() {
+        for (si, sec) in doc.document.sections.iter().enumerate() {
             fn check_para(si: usize, loc: &str, para: &crate::model::paragraph::Paragraph) {
                 for ctrl in &para.controls {
                     if let crate::model::control::Control::Field(f) = ctrl {
@@ -21939,7 +23821,7 @@ fn diag_memo_controls() {
         let data = std::fs::read(path).expect("read");
         let doc = HwpDocument::from_bytes(&data).expect("parse");
         eprintln!("\n=== {} ===", path);
-        for (si, sec) in doc.document().sections.iter().enumerate() {
+        for (si, sec) in doc.document.sections.iter().enumerate() {
             for (pi, para) in sec.paragraphs.iter().enumerate() {
                 if para.controls.is_empty() {
                     continue;
@@ -21961,6 +23843,8 @@ fn diag_memo_controls() {
                         crate::model::control::Control::PageNumberPos(_) => "PageNumPos",
                         crate::model::control::Control::PageHide(_) => "PageHide",
                         crate::model::control::Control::Bookmark(_) => "Bookmark",
+                        crate::model::control::Control::IndexMark(_) => "IndexMark",
+                        crate::model::control::Control::PageNumCtrl(_) => "PageNumCtrl",
                         crate::model::control::Control::Hyperlink(_) => "Hyperlink",
                         crate::model::control::Control::Ruby(_) => "Ruby",
                         crate::model::control::Control::CharOverlap(_) => "CharOverlap",
@@ -21982,8 +23866,8 @@ fn diag_memo_controls() {
                 }
                 eprintln!();
                 // field_ranges 정보
-                let chars: Vec<char> = para.text().chars().collect();
-                for (fri, fr) in para.field_ranges().iter().enumerate() {
+                let chars: Vec<char> = para.text.chars().collect();
+                for (fri, fr) in para.field_ranges.iter().enumerate() {
                     let field_text: String =
                         if fr.start_char_idx < fr.end_char_idx && fr.end_char_idx <= chars.len() {
                             chars[fr.start_char_idx..fr.end_char_idx].iter().collect()
@@ -21998,7 +23882,7 @@ fn diag_memo_controls() {
                 eprintln!(
                     "    para.text({} chars): {:?}",
                     chars.len(),
-                    &para.text()[..para.text().len().min(80)]
+                    &para.text[..para.text.len().min(80)]
                 );
             }
         }
@@ -22021,32 +23905,14 @@ fn test_page13_enter_propagation() {
     let mut before_pages: Vec<(usize, usize, usize)> = Vec::new(); // (first_pi, last_pi, item_count)
     for page in &doc.pagination[0].pages {
         let items = &page.column_contents[0].items;
-        let first = items
-            .first()
-            .map(|it| match it {
-                PageItem::FullParagraph { para_index }
-                | PageItem::Table { para_index, .. }
-                | PageItem::PartialParagraph { para_index, .. }
-                | PageItem::PartialTable { para_index, .. }
-                | PageItem::Shape { para_index, .. } => *para_index,
-            })
-            .unwrap_or(0);
-        let last = items
-            .last()
-            .map(|it| match it {
-                PageItem::FullParagraph { para_index }
-                | PageItem::Table { para_index, .. }
-                | PageItem::PartialParagraph { para_index, .. }
-                | PageItem::PartialTable { para_index, .. }
-                | PageItem::Shape { para_index, .. } => *para_index,
-            })
-            .unwrap_or(0);
+        let first = items.first().map(PageItem::para_index).unwrap_or(0);
+        let last = items.last().map(PageItem::para_index).unwrap_or(0);
         before_pages.push((first, last, items.len()));
     }
 
     // page 13 (idx=12)의 pi=199 앞에서 엔터
     eprintln!("=== splitParagraph(0, 199, 0) ===");
-    let result = doc.split_paragraph_native(0, 199, 0).unwrap();
+    let result = doc.split_paragraph_native(0, 199, 0, None).unwrap();
     assert!(result.contains("\"ok\":true"));
 
     let pages_after = doc.pagination[0].pages.len();
@@ -22056,26 +23922,8 @@ fn test_page13_enter_propagation() {
     let mut last_diff_page = 0;
     for (pidx, page) in doc.pagination[0].pages.iter().enumerate() {
         let items = &page.column_contents[0].items;
-        let first = items
-            .first()
-            .map(|it| match it {
-                PageItem::FullParagraph { para_index }
-                | PageItem::Table { para_index, .. }
-                | PageItem::PartialParagraph { para_index, .. }
-                | PageItem::PartialTable { para_index, .. }
-                | PageItem::Shape { para_index, .. } => *para_index,
-            })
-            .unwrap_or(0);
-        let last = items
-            .last()
-            .map(|it| match it {
-                PageItem::FullParagraph { para_index }
-                | PageItem::Table { para_index, .. }
-                | PageItem::PartialParagraph { para_index, .. }
-                | PageItem::PartialTable { para_index, .. }
-                | PageItem::Shape { para_index, .. } => *para_index,
-            })
-            .unwrap_or(0);
+        let first = items.first().map(PageItem::para_index).unwrap_or(0);
+        let last = items.last().map(PageItem::para_index).unwrap_or(0);
 
         let before = before_pages.get(pidx);
         let changed = before
@@ -22128,20 +23976,8 @@ fn test_page13_enter_propagation() {
             .get(pidx)
             .map(|p| &p.column_contents[0].items);
 
-        let pi1_first = items1.and_then(|i| i.first()).map(|it| match it {
-            PageItem::FullParagraph { para_index }
-            | PageItem::Table { para_index, .. }
-            | PageItem::PartialParagraph { para_index, .. }
-            | PageItem::PartialTable { para_index, .. }
-            | PageItem::Shape { para_index, .. } => *para_index,
-        });
-        let pi2_first = items2.and_then(|i| i.first()).map(|it| match it {
-            PageItem::FullParagraph { para_index }
-            | PageItem::Table { para_index, .. }
-            | PageItem::PartialParagraph { para_index, .. }
-            | PageItem::PartialTable { para_index, .. }
-            | PageItem::Shape { para_index, .. } => *para_index,
-        });
+        let pi1_first = items1.and_then(|i| i.first()).map(PageItem::para_index);
+        let pi2_first = items2.and_then(|i| i.first()).map(PageItem::para_index);
         let count1 = items1.map(|i| i.len()).unwrap_or(0);
         let count2 = items2.map(|i| i.len()).unwrap_or(0);
 
@@ -22176,8 +24012,8 @@ fn test_page12_enter_table_placement_scan() {
         doc.convert_to_editable_native().unwrap();
         doc.paginate();
 
-        let text_len = doc.document().sections[0].paragraphs[split_pi]
-            .text()
+        let text_len = doc.document.sections[0].paragraphs[split_pi]
+            .text
             .chars()
             .count();
         let offset = text_len; // 문단 끝에서 분할
@@ -22195,7 +24031,9 @@ fn test_page12_enter_table_placement_scan() {
             table_pi_before, has_table_before
         );
 
-        let result = doc.split_paragraph_native(0, split_pi, offset).unwrap();
+        let result = doc
+            .split_paragraph_native(0, split_pi, offset, None)
+            .unwrap();
         assert!(
             result.contains("\"ok\":true"),
             "split failed at pi={}: {}",
@@ -22237,7 +24075,7 @@ fn test_page12_enter_table_placement_scan() {
                         para_index,
                         control_index,
                     } => {
-                        let text = &doc.document().sections[0].paragraphs[*para_index].text();
+                        let text = &doc.document.sections[0].paragraphs[*para_index].text;
                         eprintln!(
                             "    Table pi={} ci={} text='{}'",
                             para_index,
@@ -22246,7 +24084,7 @@ fn test_page12_enter_table_placement_scan() {
                         );
                     }
                     PageItem::FullParagraph { para_index } => {
-                        let text = &doc.document().sections[0].paragraphs[*para_index].text();
+                        let text = &doc.document.sections[0].paragraphs[*para_index].text;
                         let display: String = if text.is_empty() {
                             "(빈)".to_string()
                         } else {
@@ -22303,7 +24141,7 @@ fn test_page12_enter_table_placement() {
     );
 
     // pi=199 앞에서 엔터 (pi=199를 분할하여 빈 문단 삽입)
-    let result = doc.split_paragraph_native(0, 199, 0).unwrap();
+    let result = doc.split_paragraph_native(0, 199, 0, None).unwrap();
     assert!(result.contains("\"ok\":true"), "split failed: {}", result);
 
     let pages_after = doc.pagination[0].pages.len();
@@ -22355,7 +24193,7 @@ fn test_split_paragraph_page_count_stability() {
     eprintln!("  pages_before = {}", pages_before);
 
     // pi=199 앞에서 엔터 (offset=0으로 분할)
-    let result = doc.split_paragraph_native(0, 199, 0).unwrap();
+    let result = doc.split_paragraph_native(0, 199, 0, None).unwrap();
     assert!(result.contains("\"ok\":true"), "split failed: {}", result);
 
     let pages_after = doc.pagination.iter().map(|r| r.pages.len()).sum::<usize>();
@@ -22383,17 +24221,17 @@ fn test_logical_offset_insert_after_inline_table() {
 
     // Enter로 새 문단 생성 (기존 컨트롤이 있는 pi=0 대신 깨끗한 pi=1 사용)
     doc.insert_text_native(0, 0, 0, "test").unwrap();
-    doc.split_paragraph_native(0, 0, 4).unwrap();
+    doc.split_paragraph_native(0, 0, 4, None).unwrap();
 
     // pi=1에 "abc" 입력
     doc.insert_text_native(0, 1, 0, "abc").unwrap();
-    let para = &doc.document().sections[0].paragraphs[1];
-    assert_eq!(para.text(), "abc");
+    let para = &doc.document.sections[0].paragraphs[1];
+    assert_eq!(para.text, "abc");
     eprintln!("  pi=1 controls={} (표 삽입 전)", para.controls.len());
 
     // offset=3 위치에 인라인 TAC 2×2 표 삽입
     let result = doc
-        .create_table_ex_native(0, 1, 3, 2, 2, true, Some(&[6777, 6777]))
+        .create_table_ex_native(0, 1, 3, 2, 2, true, Some(&[6777, 6777]), None)
         .unwrap();
     eprintln!("  createTableEx result: {}", result);
     // logicalOffset: "abc"(3) + [표](1) = 4
@@ -22403,12 +24241,12 @@ fn test_logical_offset_insert_after_inline_table() {
         result
     );
 
-    let para = &doc.document().sections[0].paragraphs[1];
+    let para = &doc.document.sections[0].paragraphs[1];
     eprintln!(
         "  text='{}' controls={} char_offsets={:?}",
-        para.text(),
+        para.text,
         para.controls.len(),
-        para.char_offsets()
+        para.char_offsets
     );
 
     // 논리적 길이: "abc"(3) + [표](1) = 4
@@ -22425,14 +24263,13 @@ fn test_logical_offset_insert_after_inline_table() {
     assert_eq!(text_off, 3, "text_off=3 예상 (abc 뒤)");
 
     doc.insert_text_native(0, 1, text_off, "XYZ").unwrap();
-    let para = &doc.document().sections[0].paragraphs[1];
+    let para = &doc.document.sections[0].paragraphs[1];
     assert_eq!(
-        para.text(),
-        "abcXYZ",
+        para.text, "abcXYZ",
         "표 뒤에 XYZ 삽입 예상, 실제: '{}'",
-        para.text()
+        para.text
     );
-    eprintln!("  삽입 후 text='{}' ✓", para.text());
+    eprintln!("  삽입 후 text='{}' ✓", para.text);
 
     // 논리적 길이: "abcXYZ"(6) + [표](1) = 7
     let logical_len2 = crate::document_core::helpers::logical_paragraph_length(para);
@@ -22459,27 +24296,26 @@ fn test_logical_offset_insert_after_inline_table() {
 
     // ── 핵심 검증: charOffset > text_len으로 직접 삽입 ──
     // 새 문서에서 "가나다" + [표] 구조 생성, charOffset=4로 삽입
-    doc.split_paragraph_native(0, 1, 6).unwrap(); // pi=2 생성
+    doc.split_paragraph_native(0, 1, 6, None).unwrap(); // pi=2 생성
     doc.insert_text_native(0, 2, 0, "가나다").unwrap();
-    doc.create_table_ex_native(0, 2, 3, 1, 1, true, Some(&[5000]))
+    doc.create_table_ex_native(0, 2, 3, 1, 1, true, Some(&[5000]), None)
         .unwrap();
-    let para2 = &doc.document().sections[0].paragraphs[2];
-    let tl = para2.text().chars().count();
+    let para2 = &doc.document.sections[0].paragraphs[2];
+    let tl = para2.text.chars().count();
     eprintln!(
         "  pi=2: text='{}' len={} controls={}",
-        para2.text(),
+        para2.text,
         tl,
         para2.controls.len()
     );
     // charOffset=4 (> text_len=3) → 표 뒤에 삽입
     doc.insert_text_native(0, 2, 4, "라마바").unwrap();
-    let para2 = &doc.document().sections[0].paragraphs[2];
-    eprintln!("  charOffset=4 삽입 후: '{}'", para2.text());
+    let para2 = &doc.document.sections[0].paragraphs[2];
+    eprintln!("  charOffset=4 삽입 후: '{}'", para2.text);
     assert_eq!(
-        para2.text(),
-        "가나다라마바",
+        para2.text, "가나다라마바",
         "표 뒤에 '라마바' 삽입, 실제: '{}'",
-        para2.text()
+        para2.text
     );
 
     eprintln!("  논리적 오프셋 테스트 통과 ✓");
@@ -22496,25 +24332,21 @@ fn test_create_inline_tac_table() {
     // 1. pi=0에 "TC #20" 입력
     doc.insert_text_native(0, 0, 0, "TC #20").unwrap();
     // 2. Enter → pi=1 생성
-    doc.split_paragraph_native(0, 0, 6).unwrap();
+    doc.split_paragraph_native(0, 0, 6, None).unwrap();
     // 3. pi=1에 "tacglkj 표 3 배치 시작" 입력
     doc.insert_text_native(0, 1, 0, "tacglkj 표 3 배치 시작")
         .unwrap();
 
-    let text_len = doc.document().sections[0].paragraphs[1]
-        .text()
-        .chars()
-        .count();
+    let text_len = doc.document.sections[0].paragraphs[1].text.chars().count();
     eprintln!(
         "  pi=1 text='{}' len={}",
-        doc.document().sections[0].paragraphs[1].text(),
-        text_len
+        doc.document.sections[0].paragraphs[1].text, text_len
     );
 
     // 4. pi=1, char_offset=text_len 위치에 인라인 TAC 2×2 표 생성
     // 열 폭: 6777 HU × 2 = 13554 HU (tac-case-001.hwp과 동일)
     let result = doc
-        .create_table_ex_native(0, 1, text_len, 2, 2, true, Some(&[6777, 6777]))
+        .create_table_ex_native(0, 1, text_len, 2, 2, true, Some(&[6777, 6777]), None)
         .unwrap();
     eprintln!("  createTableEx result: {}", result);
     assert!(
@@ -22524,16 +24356,16 @@ fn test_create_inline_tac_table() {
     );
 
     // 5. 표 뒤에 "4 tacglkj 표 다음" 텍스트 추가
-    let para = &doc.document().sections[0].paragraphs[1];
-    let new_text_offset = para.text().chars().count();
+    let para = &doc.document.sections[0].paragraphs[1];
+    let new_text_offset = para.text.chars().count();
     doc.insert_text_native(0, 1, new_text_offset, "4 tacglkj 표 다음")
         .unwrap();
 
     // 6. 검증
-    let para = &doc.document().sections[0].paragraphs[1];
+    let para = &doc.document.sections[0].paragraphs[1];
     eprintln!(
         "  pi=1 final text='{}' controls={}",
-        para.text(),
+        para.text,
         para.controls.len()
     );
 
@@ -22562,11 +24394,10 @@ fn test_create_inline_tac_table() {
         .unwrap();
 
     // Enter → pi=2
-    let pi1_len = doc.document().sections[0].paragraphs[1]
-        .text()
-        .chars()
-        .count();
-    doc.split_paragraph_native(0, 1, pi1_len).unwrap();
+    let pi1_len = crate::document_core::helpers::logical_paragraph_length(
+        &doc.document.sections[0].paragraphs[1],
+    );
+    doc.split_paragraph_native(0, 1, pi1_len, None).unwrap();
     // pi=2에 텍스트
     doc.insert_text_native(0, 2, 0, "tacglkj 가나 옮").unwrap();
 
@@ -22577,19 +24408,15 @@ fn test_create_inline_tac_table() {
     assert_eq!(page_count, 1, "1페이지 문서 예상");
 
     // 텍스트에 표가 포함된 인라인 배치 확인
-    let para = &doc.document().sections[0].paragraphs[1];
-    assert!(!para.text().is_empty(), "pi=1에 텍스트가 있어야 함");
+    let para = &doc.document.sections[0].paragraphs[1];
+    assert!(!para.text.is_empty(), "pi=1에 텍스트가 있어야 함");
     assert_eq!(para.controls.len(), 1, "pi=1에 인라인 표 1개");
 
     // is_tac_table_inline 확인
     let seg_w = para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
     if let crate::model::control::Control::Table(t) = &para.controls[0] {
-        let is_inline = crate::renderer::height_measurer::is_tac_table_inline(
-            t,
-            seg_w,
-            &para.text(),
-            &para.controls,
-        );
+        let is_inline =
+            crate::renderer::height_measurer::is_tac_table_inline_in_para(t, seg_w, para);
         eprintln!("  is_tac_table_inline: {} (seg_w={})", is_inline, seg_w);
         assert!(is_inline, "인라인 TAC 표로 판별되어야 함");
     }
@@ -22664,4 +24491,2364 @@ fn test_reflow_linesegs_empty_document_returns_zero() {
     let mut doc = HwpDocument::create_empty();
     let count = doc.reflow_linesegs();
     assert_eq!(count, 0);
+}
+
+#[test]
+fn test_create_blank_document_clears_previous_hwpx_validation_warnings() {
+    let bytes = std::fs::read("samples/hwpx_sample2.hwpx").expect("HWPX 샘플 읽기");
+    let mut doc = HwpDocument::new(&bytes).expect("HWPX 샘플 로드");
+
+    let before: Value = serde_json::from_str(&doc.get_validation_warnings()).expect("경고 JSON");
+    assert!(
+        before["count"].as_u64().unwrap_or(0) > 0,
+        "재현 샘플은 HWPX validation warning이 있어야 함: {before}"
+    );
+    assert_eq!(doc.get_source_format(), "hwpx");
+
+    doc.create_blank_document_native()
+        .expect("새 문서 생성 성공");
+
+    let after: Value = serde_json::from_str(&doc.get_validation_warnings()).expect("경고 JSON");
+    assert_eq!(
+        after["count"].as_u64(),
+        Some(0),
+        "새 문서는 이전 HWPX warning을 물려받으면 안 됨: {after}"
+    );
+    assert_eq!(doc.get_source_format(), "hwp");
+}
+
+#[test]
+fn test_hml_source_format_is_reported_without_reusing_hwp_save_path() {
+    let bytes = br#"<?xml version="1.0" encoding="UTF-8"?>
+<HWPML Style="embed" SubVersion="9.0.1.0" Version="2.9">
+  <HEAD SecCnt="1" />
+  <BODY><SECTION Id="0"><P ParaShape="0" Style="0"><TEXT CharShape="0"><CHAR>HML</CHAR></TEXT></P></SECTION></BODY>
+  <TAIL />
+</HWPML>"#;
+    let doc = HwpDocument::new(bytes).expect("HML 문서를 열어야 한다");
+
+    assert_eq!(doc.get_source_format(), "hml");
+}
+
+#[test]
+fn test_hml_save_state_is_one_canonical_dto_for_hml_and_non_hml() {
+    let lawful = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT><CHAR>ok</CHAR></TEXT></P></SECTION></BODY><TAIL/></HWPML>"#;
+    let mut doc = HwpDocument::new(lawful).expect("lawful HML");
+    let state: Value = serde_json::from_str(&doc.get_hml_save_state()).expect("save state JSON");
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "sourceFormat": "hml",
+            "hmlSavable": true,
+            "blockers": [],
+        })
+    );
+
+    doc.create_blank_document_native()
+        .expect("non-HML blank document");
+    let state: Value = serde_json::from_str(&doc.get_hml_save_state()).expect("save state JSON");
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "sourceFormat": "hwp",
+            "hmlSavable": false,
+            "blockers": [{
+                "code": "HML_SOURCE_REQUIRED",
+                "xmlPath": "/HWPML",
+                "message": "HML 원본 문서만 HML로 저장할 수 있습니다",
+                "preserved": false,
+            }],
+        })
+    );
+}
+
+#[test]
+fn test_hml_open_metadata_exposes_import_warnings() {
+    let bytes = include_bytes!("../../samples/hml/formatting_table.hml");
+    let doc = HwpDocument::new(bytes).expect("real HML fixture should open");
+    let metadata: Value =
+        serde_json::from_str(&doc.get_hml_open_metadata()).expect("HML metadata JSON");
+
+    assert_eq!(metadata["format"], "hml");
+    assert_eq!(metadata["hwpmlVersion"], "2.91");
+    assert_eq!(metadata["encoding"], "utf-8");
+    assert_eq!(metadata["resourceCount"], 0);
+    assert_eq!(metadata["hmlSavable"], true);
+    assert_eq!(metadata["saveBlockers"], serde_json::json!([]));
+    assert!(metadata["warnings"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|warning| warning["xmlPath"] == "/HWPML/TAIL/SCRIPTCODE")
+    }));
+}
+
+#[test]
+fn test_hml_open_metadata_escapes_special_characters_as_valid_json() {
+    let bytes = include_bytes!("../../samples/hml/formatting_table.hml");
+    let mut doc = HwpDocument::new(bytes).expect("real HML fixture should open");
+    let special = "2.91\"\\\n한글\t";
+    let metadata = doc
+        .core
+        .hml_metadata
+        .as_mut()
+        .expect("HML metadata should exist");
+    metadata.hwpml_version = Some(special.to_string());
+    metadata.warnings[0].message = special.to_string();
+
+    let json: Value = serde_json::from_str(&doc.get_hml_open_metadata())
+        .expect("metadata must remain valid JSON");
+
+    assert_eq!(json["hwpmlVersion"], special);
+    assert_eq!(json["warnings"][0]["message"], special);
+}
+
+#[test]
+fn test_export_hml_binding_preserves_edit_and_fragment() {
+    let bytes = include_bytes!("../../samples/hml/formatting_table.hml");
+    let mut doc = HwpDocument::new(bytes).expect("real HML fixture should open");
+    let (section_index, paragraph_index) = doc
+        .document()
+        .sections
+        .iter()
+        .enumerate()
+        .find_map(|(section_index, section)| {
+            section
+                .paragraphs
+                .iter()
+                .position(|paragraph| !paragraph.text.is_empty())
+                .map(|paragraph_index| (section_index, paragraph_index))
+        })
+        .expect("fixture should contain text");
+    doc.insert_text_native(section_index, paragraph_index, 0, "WASM_EDIT_")
+        .expect("apply public edit");
+
+    let exported = doc.export_hml().expect("exportHml should succeed");
+
+    assert_eq!(
+        crate::parser::detect_format(&exported),
+        crate::parser::FileFormat::Hml
+    );
+    assert!(String::from_utf8_lossy(&exported).contains("<SCRIPTCODE"));
+    let reparsed = DocumentCore::from_bytes(&exported).expect("exportHml output should reparse");
+    assert!(
+        reparsed.document().sections[section_index].paragraphs[paragraph_index]
+            .text
+            .starts_with("WASM_EDIT_")
+    );
+}
+
+#[test]
+fn test_export_hml_error_message_exposes_blocker_codes() {
+    let fixture = std::str::from_utf8(include_bytes!("../../samples/hml/formatting_table.hml"))
+        .expect("fixture is UTF-8");
+    let lossy = fixture.replacen("Type=\"None\"", "Type=\"Dash\"", 1);
+    let doc = HwpDocument::new(lossy.as_bytes()).expect("lossy HML should import");
+    let error = doc
+        .core
+        .export_hml_native()
+        .expect_err("lossy import must block exportHml");
+    let blocker = &error.blockers()[0];
+
+    let message = super::format_hml_export_error(&error);
+
+    assert!(message.contains(blocker.code), "{message}");
+    assert!(message.contains(&blocker.xml_path), "{message}");
+    assert!(message.contains(&blocker.message), "{message}");
+}
+
+#[test]
+fn test_hml_open_metadata_uses_shared_preflight_for_import_and_ir_loss() {
+    let fixture = std::str::from_utf8(include_bytes!("../../samples/hml/formatting_table.hml"))
+        .expect("fixture is UTF-8");
+    let lossy = fixture.replacen("Type=\"None\"", "Type=\"Dash\"", 1);
+    let import_loss = HwpDocument::new(lossy.as_bytes()).expect("lossy HML should import");
+    let import_json: Value =
+        serde_json::from_str(&import_loss.get_hml_open_metadata()).expect("metadata JSON");
+    assert_eq!(import_json["hmlSavable"], false);
+    assert!(import_json["saveBlockers"]
+        .as_array()
+        .is_some_and(|blockers| {
+            blockers.iter().any(|blocker| {
+                blocker["code"] == "UNSUPPORTED_ATTRIBUTE"
+                    && blocker["xmlPath"]
+                        == "/HWPML/HEAD/MAPPINGTABLE/BORDERFILLLIST/BORDERFILL/LEFTBORDER"
+                    && blocker["message"]
+                        .as_str()
+                        .is_some_and(|message| !message.is_empty())
+            })
+        }));
+
+    let mut edited_ir = HwpDocument::new(fixture.as_bytes()).expect("lawful HML should import");
+    edited_ir.document_mut().sections[0].paragraphs[0].column_type =
+        crate::model::paragraph::ColumnBreakType::Section;
+    let ir_json: Value =
+        serde_json::from_str(&edited_ir.get_hml_open_metadata()).expect("metadata JSON");
+    assert_eq!(ir_json["hmlSavable"], false);
+    assert!(ir_json["saveBlockers"].as_array().is_some_and(|blockers| {
+        blockers.iter().any(|blocker| {
+            blocker["code"] == "HML_UNSUPPORTED_IR"
+                && blocker["xmlPath"]
+                    .as_str()
+                    .is_some_and(|path| !path.is_empty())
+                && blocker["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+        })
+    }));
+}
+
+#[test]
+fn test_hml_open_metadata_reports_mixed_import_and_ir_loss() {
+    let fixture = std::str::from_utf8(include_bytes!("../../samples/hml/formatting_table.hml"))
+        .expect("fixture is UTF-8");
+    let lossy = fixture.replacen("Type=\"None\"", "Type=\"Dash\"", 1);
+    let mut doc = HwpDocument::new(lossy.as_bytes()).expect("lossy HML should import");
+    doc.document_mut().sections[0].paragraphs[0].column_type =
+        crate::model::paragraph::ColumnBreakType::Section;
+
+    let metadata: Value =
+        serde_json::from_str(&doc.get_hml_open_metadata()).expect("metadata JSON");
+    let blockers = metadata["saveBlockers"]
+        .as_array()
+        .expect("save blockers array");
+
+    assert_eq!(metadata["hmlSavable"], false);
+    assert!(blockers
+        .iter()
+        .any(|blocker| blocker["code"] == "UNSUPPORTED_ATTRIBUTE"));
+    assert!(blockers
+        .iter()
+        .any(|blocker| blocker["code"] == "HML_UNSUPPORTED_IR"));
+}
+
+#[test]
+fn test_reflow_linesegs_keeps_hwpx_sample2_page_count_for_textrun_warnings() {
+    let bytes = std::fs::read("samples/hwpx_sample2.hwpx").expect("HWPX 샘플 읽기");
+    let mut doc = HwpDocument::new(&bytes).expect("HWPX 샘플 로드");
+
+    let before_page_count = doc.page_count();
+    let before: Value = serde_json::from_str(&doc.get_validation_warnings()).expect("경고 JSON");
+    assert_eq!(before_page_count, 29);
+    assert_eq!(before["count"].as_u64(), Some(151));
+
+    let reflowed = doc.reflow_linesegs();
+
+    assert_eq!(
+        reflowed, 0,
+        "LinesegTextRunReflow 경고는 페이지 수를 바꿀 수 있어 자동 보정하지 않음"
+    );
+    assert_eq!(
+        doc.page_count(),
+        before_page_count,
+        "권장 보정으로 HWPX 페이지 수가 바뀌면 안 됨"
+    );
+}
+
+// ---------- #1413: insertPictureEx(options object) 동치 ----------
+
+/// `insertPictureEx`(options JSON + image_data)가 positional `insertPicture` 와
+/// 동일하게 동작해야 한다. 같은 입력으로 두 문서에 각각 삽입 → 렌더 SVG 의 이미지
+/// 수와 반환 JSON 의 paraIdx/controlIdx 가 일치.
+#[test]
+fn task1413_insert_picture_ex_equivalent_to_positional() {
+    fn png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+    fn count_images(svg: &str) -> usize {
+        svg.matches("<image").count()
+    }
+
+    // positional 경로
+    let mut doc_pos = HwpDocument::create_empty();
+    let res_pos = doc_pos
+        .insert_picture(
+            0,
+            0,
+            0,
+            "",
+            &png(),
+            4000,
+            3000,
+            100,
+            80,
+            "png",
+            "",
+            None,
+            None,
+        )
+        .expect("positional insertPicture");
+
+    // *Ex 경로 — 동일 입력을 options JSON 으로
+    let mut doc_ex = HwpDocument::create_empty();
+    let options = r#"{"sectionIdx":0,"paraIdx":0,"charOffset":0,"cellPath":"",
+        "width":4000,"height":3000,"naturalWidthPx":100,"naturalHeightPx":80,
+        "extension":"png","description":""}"#;
+    let res_ex = doc_ex
+        .insert_picture_ex(options, &png())
+        .expect("insertPictureEx");
+
+    // 반환 JSON 동치 (paraIdx/controlIdx)
+    assert_eq!(res_pos, res_ex, "*Ex 반환이 positional 과 동일해야 함");
+
+    // 렌더 결과 동치 (이미지 수)
+    let svg_pos = doc_pos.render_page_svg_native(0).expect("svg pos");
+    let svg_ex = doc_ex.render_page_svg_native(0).expect("svg ex");
+    assert_eq!(
+        count_images(&svg_pos),
+        count_images(&svg_ex),
+        "*Ex 렌더 이미지 수가 positional 과 동일해야 함"
+    );
+    assert_eq!(count_images(&svg_ex), 1, "그림 1개 삽입");
+}
+
+/// options JSON 의 키 누락 시 positional default 와 동일 처리 (description/extension/
+/// paperOffset 부재).
+#[test]
+fn task1413_insert_picture_ex_optional_keys_default() {
+    fn png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+    // optional 키(extension/description/paperOffset/cellPath) 생략 — 본문 inline 삽입.
+    let mut doc = HwpDocument::create_empty();
+    let res = doc
+        .insert_picture_ex(
+            r#"{"sectionIdx":0,"paraIdx":0,"width":4000,"height":3000,"naturalWidthPx":100,"naturalHeightPx":80}"#,
+            &png(),
+        )
+        .expect("insertPictureEx with optional keys omitted");
+    assert!(
+        res.contains("\"ok\":true") || res.contains("paraIdx"),
+        "삽입 성공: {res}"
+    );
+}
+
+// ---------- #1413 2단계: 고인자(9~11) *Ex 동치 ----------
+
+/// splitTableCellInto vs splitTableCellIntoEx 동치.
+#[test]
+fn task1413_split_table_cell_into_ex_equivalent() {
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos
+        .split_table_cell_into(0, 0, 0, 0, 0, 2, 2, true, false)
+        .expect("positional splitTableCellInto");
+
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex
+        .split_table_cell_into_ex(
+            r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"row":0,"col":0,
+                "nRows":2,"mCols":2,"equalRowHeight":true,"mergeFirst":false}"#,
+        )
+        .expect("splitTableCellIntoEx");
+    assert_eq!(res_pos, res_ex, "*Ex 가 positional 과 동일 반환");
+}
+
+/// splitTableCellsInRange vs splitTableCellsInRangeEx 동치.
+#[test]
+fn task1413_split_table_cells_in_range_ex_equivalent() {
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos
+        .split_table_cells_in_range(0, 0, 0, 0, 0, 0, 0, 2, 2, true)
+        .expect("positional splitTableCellsInRange");
+
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex
+        .split_table_cells_in_range_ex(
+            r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"startRow":0,"startCol":0,
+                "endRow":0,"endCol":0,"nRows":2,"mCols":2,"equalRowHeight":true}"#,
+        )
+        .expect("splitTableCellsInRangeEx");
+    assert_eq!(res_pos, res_ex, "*Ex 가 positional 과 동일 반환");
+}
+
+/// insertClickHereFieldInCell vs insertClickHereFieldInCellEx 동치.
+#[test]
+fn task1413_insert_click_here_field_in_cell_ex_equivalent() {
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos
+        .insert_click_here_field_in_cell_api(0, 0, 0, 0, 0, 0, false, "안내", "메모", "이름", true)
+        .expect("positional insertClickHereFieldInCell");
+
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex
+        .insert_click_here_field_in_cell_ex(
+            r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,
+                "charOffset":0,"isTextbox":false,"guide":"안내","memo":"메모","name":"이름","editable":true}"#,
+        )
+        .expect("insertClickHereFieldInCellEx");
+    assert_eq!(res_pos, res_ex, "*Ex 가 positional 과 동일 반환");
+}
+
+/// moveVertical vs moveVerticalEx 동치 (본문 — parentParaIdx 생략 = MAX).
+#[test]
+fn task1413_move_vertical_ex_equivalent() {
+    let mut doc_pos = HwpDocument::create_empty();
+    doc_pos
+        .insert_text_native(0, 0, 0, "첫째 줄\n둘째 줄\n셋째 줄")
+        .expect("텍스트 삽입");
+    let res_pos = doc_pos
+        .move_vertical(0, 0, 2, 1, 10.0, u32::MAX, 0, 0, 0)
+        .expect("positional moveVertical");
+
+    let mut doc_ex = HwpDocument::create_empty();
+    doc_ex
+        .insert_text_native(0, 0, 0, "첫째 줄\n둘째 줄\n셋째 줄")
+        .expect("텍스트 삽입");
+    let res_ex = doc_ex
+        .move_vertical_ex(
+            r#"{"sectionIdx":0,"paraIdx":0,"charOffset":2,"delta":1,"preferredX":10.0}"#,
+        )
+        .expect("moveVerticalEx");
+    assert_eq!(
+        res_pos, res_ex,
+        "*Ex 가 positional 과 동일 반환 (본문 이동)"
+    );
+}
+
+// ---------- #1413 3단계: 8인자 군 *Ex 동치 ----------
+
+#[test]
+fn task1413_set_page_hide_ex_equivalent() {
+    let mut doc_pos = HwpDocument::create_empty();
+    let res_pos = doc_pos
+        .set_page_hide(0, 0, true, false, true, false, true, false)
+        .expect("positional setPageHide");
+    let mut doc_ex = HwpDocument::create_empty();
+    let res_ex = doc_ex
+        .set_page_hide_ex(
+            r#"{"sec":0,"para":0,"hideHeader":true,"hideFooter":false,"hideMaster":true,
+                "hideBorder":false,"hideFill":true,"hidePageNum":false}"#,
+        )
+        .expect("setPageHideEx");
+    assert_eq!(res_pos, res_ex);
+}
+
+#[test]
+fn task1413_set_char_shape_id_in_cell_ex_equivalent() {
+    // char_shape_id=0 이 유효하려면 char_shapes 가 최소 1개 등록돼 있어야 한다
+    // (없으면 native 가 "범위 초과" Err → wasm JsValue 변환 패닉). 정상 입력으로 비교.
+    let mut doc_pos = create_doc_with_table();
+    doc_pos
+        .document
+        .doc_info
+        .char_shapes
+        .push(crate::model::style::CharShape::default());
+    let res_pos = doc_pos.set_char_shape_id_in_cell(0, 0, 0, 0, 0, 0, 0, 0);
+    let mut doc_ex = create_doc_with_table();
+    doc_ex
+        .document
+        .doc_info
+        .char_shapes
+        .push(crate::model::style::CharShape::default());
+    let res_ex = doc_ex.set_char_shape_id_in_cell_ex(
+        r#"{"secIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,
+            "startOffset":0,"endOffset":0,"charShapeId":0}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_get_selection_rects_in_cell_ex_equivalent() {
+    let doc = create_doc_with_table();
+    let res_pos = doc.get_selection_rects_in_cell(0, 0, 0, 0, 0, 0, 0, 0);
+    let res_ex = doc.get_selection_rects_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"startCellParaIdx":0,
+            "startCharOffset":0,"endCellParaIdx":0,"endCharOffset":0}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_export_selection_in_cell_html_ex_equivalent() {
+    let doc = create_doc_with_table();
+    let res_pos = doc.export_selection_in_cell_html(0, 0, 0, 0, 0, 0, 0, 0);
+    let res_ex = doc.export_selection_in_cell_html_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"startCellParaIdx":0,
+            "startCharOffset":0,"endCellParaIdx":0,"endCharOffset":0}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_delete_range_in_cell_ex_equivalent() {
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos.delete_range_in_cell(0, 0, 0, 0, 0, 0, 0, 0);
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex.delete_range_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"startCellParaIdx":0,
+            "startCharOffset":0,"endCellParaIdx":0,"endCharOffset":0}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_copy_selection_in_cell_ex_equivalent() {
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos.copy_selection_in_cell(0, 0, 0, 0, 0, 0, 0, 0);
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex.copy_selection_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"startCellParaIdx":0,
+            "startCharOffset":0,"endCellParaIdx":0,"endCharOffset":0}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_apply_char_format_in_cell_ex_equivalent() {
+    let props = r#"{"bold":true}"#;
+    let mut doc_pos = create_doc_with_table();
+    let res_pos = doc_pos.apply_char_format_in_cell(0, 0, 0, 0, 0, 0, 0, props);
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex.apply_char_format_in_cell_ex(
+        r#"{"secIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,
+            "startOffset":0,"endOffset":0,"props":{"bold":true}}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+#[test]
+fn task1413_insert_click_here_field_by_path_ex_equivalent() {
+    // 유효 cell path(표 para 0, control 0, cell 0)로 셀 안에 삽입. positional 과 *Ex 동치.
+    // (빈 path 는 native 에서 에러 → wasm JsValue 변환 패닉이라 정상 path 를 쓴다.)
+    let path = r#"[{"controlIndex":0,"cellIndex":0,"cellParaIndex":0}]"#;
+    let mut doc_pos = create_doc_with_table();
+    let res_pos =
+        doc_pos.insert_click_here_field_by_path_api(0, 0, path, 0, "안내", "메모", "이름", true);
+    let mut doc_ex = create_doc_with_table();
+    let res_ex = doc_ex.insert_click_here_field_by_path_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"path":"[{\"controlIndex\":0,\"cellIndex\":0,\"cellParaIndex\":0}]","charOffset":0,"guide":"안내","memo":"메모","name":"이름","editable":true}"#,
+    );
+    assert_eq!(format!("{res_pos:?}"), format!("{res_ex:?}"));
+}
+
+// ---------- #1413 4단계: 7인자 군 *Ex 동치 (13개) ----------
+
+// 표 셀(para0/control0/cell0)에 정상 동작하는 *InCell 류. 반환 동일성 비교.
+#[test]
+fn task1413_insert_text_in_cell_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.insert_text_in_cell(0, 0, 0, 0, 0, 0, "텍스트");
+    let mut b = create_doc_with_table();
+    let re = b.insert_text_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"text":"텍스트"}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+#[test]
+fn task1413_get_text_in_cell_ex_equivalent() {
+    let a = create_doc_with_table();
+    let rp = a.get_text_in_cell(0, 0, 0, 0, 0, 0, 1);
+    let re = a.get_text_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"count":1}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+#[test]
+fn task1413_delete_text_in_cell_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.delete_text_in_cell(0, 0, 0, 0, 0, 0, 1);
+    let mut b = create_doc_with_table();
+    let re = b.delete_text_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"count":1}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+#[test]
+fn task1413_paste_html_in_cell_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.paste_html_in_cell(0, 0, 0, 0, 0, 0, "<p>x</p>");
+    let mut b = create_doc_with_table();
+    let re = b.paste_html_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"html":"<p>x</p>"}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+#[test]
+fn task1413_merge_table_cells_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.merge_table_cells(0, 0, 0, 0, 0, 0, 1);
+    let mut b = create_doc_with_table();
+    let re = b.merge_table_cells_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"startRow":0,"startCol":0,"endRow":0,"endCol":1}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+#[test]
+fn task1413_insert_click_here_field_ex_equivalent() {
+    let mut a = HwpDocument::create_empty();
+    a.insert_text_native(0, 0, 0, "abc").unwrap();
+    let rp = a.insert_click_here_field_api(0, 0, 0, "안내", "메모", "이름", true);
+    let mut b = HwpDocument::create_empty();
+    b.insert_text_native(0, 0, 0, "abc").unwrap();
+    let re = b.insert_click_here_field_ex(
+        r#"{"sectionIdx":0,"paraIdx":0,"charOffset":0,"guide":"안내","memo":"메모","name":"이름","editable":true}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+}
+
+// bool/String 반환 (JsValue 변환 없음 — 패닉 무관).
+#[test]
+fn task1413_set_active_field_in_cell_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.set_active_field_in_cell_api(0, 0, 0, 0, 0, 0, false);
+    let mut b = create_doc_with_table();
+    let re = b.set_active_field_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"isTextbox":false}"#,
+    );
+    assert_eq!(rp, re);
+}
+
+#[test]
+fn task1413_get_field_info_at_in_cell_ex_equivalent() {
+    let a = create_doc_with_table();
+    let rp = a.get_field_info_at_in_cell_api(0, 0, 0, 0, 0, 0, false);
+    let re = a.get_field_info_at_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"isTextbox":false}"#,
+    );
+    assert_eq!(rp, re);
+}
+
+#[test]
+fn task1413_remove_field_at_in_cell_ex_equivalent() {
+    let mut a = create_doc_with_table();
+    let rp = a.remove_field_at_in_cell_api(0, 0, 0, 0, 0, 0, false);
+    let mut b = create_doc_with_table();
+    let re = b.remove_field_at_in_cell_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"cellIdx":0,"cellParaIdx":0,"charOffset":0,"isTextbox":false}"#,
+    );
+    assert_eq!(rp, re);
+}
+
+fn issue9678_formula_options_reject_invalid_addresses_before_writing() {
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_native(0, 0, 0, 1, 3).unwrap();
+    for (cell_idx, text) in [(0, "keep"), (1, "7"), (2, "5")] {
+        doc.insert_text_in_cell_native(0, 0, 0, cell_idx, 0, 0, text)
+            .unwrap();
+    }
+    let cell_text =
+        |doc: &HwpDocument, idx| doc.get_text_in_cell_native(0, 0, 0, idx, 0, 0, 4).unwrap();
+    let original = serde_json::json!({
+        "sectionIdx": 0, "parentParaIdx": 0, "controlIdx": 0, "targetRow": 0,
+        "targetCol": 0, "formula": "=SUM(B1:C1)", "writeResult": true
+    });
+    for field in [
+        "sectionIdx",
+        "parentParaIdx",
+        "controlIdx",
+        "targetRow",
+        "targetCol",
+    ] {
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let result = doc.evaluate_table_formula_options(&missing.to_string());
+        assert!(result.is_err(), "accepted missing {field}");
+    }
+    for value in [
+        Value::Null,
+        (-1).into(),
+        0.5.into(),
+        "0".into(),
+        4294967296u64.into(),
+        3.into(),
+    ] {
+        let mut invalid = original.clone();
+        invalid["targetCol"] = value;
+        let result = doc.evaluate_table_formula_options(&invalid.to_string());
+        assert!(result.is_err(), "accepted {invalid}");
+    }
+    let mut invalid_flag = original.clone();
+    invalid_flag["writeResult"] = "true".into();
+    assert!(doc
+        .evaluate_table_formula_options(&invalid_flag.to_string())
+        .is_err());
+    let mut nested_address = original.clone();
+    nested_address.as_object_mut().unwrap().remove("targetCol");
+    nested_address["nested"] = serde_json::json!({"targetCol": 0});
+    assert!(doc
+        .evaluate_table_formula_options(&nested_address.to_string())
+        .is_err());
+    assert!(doc
+        .evaluate_table_formula_options(r#"[0,0,0,0,0,"=1+1",true]"#)
+        .is_err());
+    assert!(doc.evaluate_table_formula_options("{").is_err());
+    assert_eq!(
+        [cell_text(&doc, 0), cell_text(&doc, 1), cell_text(&doc, 2)],
+        ["keep", "7", "5"]
+    );
+
+    let mut read_only = original.clone();
+    read_only.as_object_mut().unwrap().remove("writeResult");
+    let result = doc
+        .evaluate_table_formula_options(&read_only.to_string())
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["result"].as_f64(),
+        Some(12.0)
+    );
+    assert_eq!(cell_text(&doc, 0), "keep");
+
+    doc.evaluate_table_formula_options(&original.to_string())
+        .unwrap();
+    assert_eq!(
+        [cell_text(&doc, 0), cell_text(&doc, 1), cell_text(&doc, 2)],
+        ["12", "7", "5"]
+    );
+}
+
+#[test]
+fn task1413_evaluate_table_formula_ex_equivalent_and_issue_4135_rendering() {
+    issue9678_formula_options_reject_invalid_addresses_before_writing();
+    let mut a = create_doc_with_table();
+    let rp = a.evaluate_table_formula(0, 0, 0, 0, 0, "=1+1", false);
+    let mut b = create_doc_with_table();
+    let re = b.evaluate_table_formula_ex(
+        r#"{"sectionIdx":0,"parentParaIdx":0,"controlIdx":0,"targetRow":0,"targetCol":0,"formula":"=1+1","writeResult":false}"#,
+    );
+    assert_eq!(format!("{rp:?}"), format!("{re:?}"));
+
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_native(0, 0, 0, 2, 4)
+        .expect("2행 4열 표 생성");
+
+    for (cell_idx, text) in [
+        (0, "10"),
+        (1, "20"),
+        (2, "30"),
+        (4, "1"),
+        (5, "2"),
+        (6, "3"),
+    ] {
+        doc.insert_text_in_cell_native(0, 0, 0, cell_idx, 0, 0, text)
+            .expect("계산 원본 셀 입력");
+    }
+
+    let first: Value = serde_json::from_str(
+        &doc.evaluate_table_formula(0, 0, 0, 0, 3, "=SUM(A1:C1)", true)
+            .expect("첫 행 합계"),
+    )
+    .expect("첫 행 합계 JSON");
+    let second: Value = serde_json::from_str(
+        &doc.evaluate_table_formula(0, 0, 0, 1, 3, "=SUM(A2:C2)", true)
+            .expect("둘째 행 합계"),
+    )
+    .expect("둘째 행 합계 JSON");
+
+    assert_eq!(first["result"].as_f64(), Some(60.0));
+    assert_eq!(second["result"].as_f64(), Some(6.0));
+
+    let svg = doc.render_page_svg_native(0).expect("합계 결과 SVG");
+    assert!(
+        svg.matches(">0</text>").count() >= 4,
+        "10, 20, 30과 결과 60의 0까지 모두 렌더링되어야 한다"
+    );
+}
+
+#[test]
+fn update_style_dirties_docinfo_for_hwp5_save() {
+    use crate::model::style::Style;
+    let mut doc = HwpDocument::create_empty();
+    if doc.document.doc_info.styles.is_empty() {
+        doc.document.doc_info.styles.push(Style::default());
+    }
+    doc.document.doc_info.styles.push(Style {
+        local_name: "OLD".to_string(),
+        ..Default::default()
+    });
+    let sid = (doc.document.doc_info.styles.len() - 1) as u32;
+    // parsed 문서처럼 DocInfo 원본 스트림을 채운다(clean 상태): 무효화가 없으면 저장이 원본 반환.
+    doc.document.doc_info.raw_stream = Some(vec![0xAB; 64]);
+    doc.document.doc_info.raw_stream_dirty = false;
+
+    assert!(doc.update_style(sid, r#"{"name":"NEW"}"#));
+
+    assert!(
+        doc.document.doc_info.raw_stream_dirty,
+        "update_style 후 raw_stream_dirty=true 여야 이름 변경이 .hwp 저장에 반영된다"
+    );
+    let bytes = crate::serializer::doc_info::serialize_doc_info(
+        &doc.document.doc_info,
+        &doc.document.doc_properties,
+    );
+    assert_ne!(
+        bytes,
+        vec![0xAB; 64],
+        "serialize_doc_info 가 여전히 원본 스트림을 반환"
+    );
+}
+
+#[test]
+fn delete_style_invalidates_docinfo_and_sections() {
+    use crate::model::style::Style;
+    let mut doc = HwpDocument::create_empty();
+    if doc.document.doc_info.styles.is_empty() {
+        doc.document.doc_info.styles.push(Style::default());
+    }
+    doc.document.doc_info.styles.push(Style::default());
+    let sid = (doc.document.doc_info.styles.len() - 1) as u32;
+    doc.document.sections[0].paragraphs[0].style_id = sid as u8;
+    doc.document.doc_info.raw_stream = Some(vec![0xAB; 64]);
+    doc.document.doc_info.raw_stream_dirty = false;
+    doc.document.sections[0].raw_stream = Some(vec![0xCD; 64]);
+
+    assert!(doc.delete_style(sid));
+
+    assert!(
+        doc.document.doc_info.raw_stream_dirty,
+        "delete_style 후 DocInfo raw_stream_dirty=true 여야 한다"
+    );
+    assert!(
+        doc.document.sections[0].raw_stream.is_none(),
+        "문단 style_id 재배정이 반영되도록 섹션 raw_stream 이 무효화돼야 한다"
+    );
+}
+
+/// [#2557] 스타일 이름에 역슬래시/개행/탭이 있어도 방출 JSON 이 파싱 가능해야 한다.
+///
+/// 종전엔 큰따옴표만 이스케이프해 깨진 JSON 이 나왔고, TS 측은 가드 없이
+/// JSON.parse 하므로(wasm-bridge.ts:1957, :2025) 예외가 났다. getStyleAt 은 커서
+/// 이동마다 호출되어 해당 문서에서 키 입력마다 편집기가 멈춘다.
+#[test]
+fn style_json_survives_backslash_and_control_chars() {
+    let mut doc = HwpDocument::create_empty();
+    {
+        let styles = &mut doc.core.document.doc_info.styles;
+        if styles.is_empty() {
+            styles.push(crate::model::style::Style::default());
+        }
+        styles[0].local_name = "a\\b\nc\td\"e".to_string();
+        styles[0].english_name = "x\\y\nz".to_string();
+    }
+
+    let list = doc.get_style_list();
+    let parsed: Value = serde_json::from_str(&list)
+        .expect("스타일 이름에 역슬래시/개행이 있어도 유효한 JSON 이어야 함");
+    assert_eq!(
+        parsed[0]["name"].as_str().unwrap(),
+        "a\\b\nc\td\"e",
+        "이스케이프 왕복 후 원래 이름이 복원돼야 함"
+    );
+
+    let at = doc.get_style_at(0, 0);
+    serde_json::from_str::<Value>(&at)
+        .expect("getStyleAt 도 유효한 JSON 이어야 함(커서 이동마다 호출됨)");
+}
+
+#[test]
+fn local_body_replace_exposes_stable_edit_before_full_pagination() {
+    use crate::renderer::render_tree::{RenderNode, RenderNodeType};
+
+    fn contains_text(node: &RenderNode, needle: &str) -> bool {
+        if let RenderNodeType::TextRun(run) = &node.node_type {
+            if run.text.contains(needle) {
+                return true;
+            }
+        }
+        node.children
+            .iter()
+            .any(|child| contains_text(child, needle))
+    }
+
+    let mut doc = HwpDocument::create_empty();
+    doc.insert_text_native(0, 0, 0, "나")
+        .expect("seed non-empty body paragraph");
+    doc.build_page_render_tree(0).expect("warm page tree");
+
+    let raw = doc
+        .replace_body_text_local_native(0, 0, 1, 0, "가")
+        .expect("stable local insert");
+    let result: Value = serde_json::from_str(&raw).expect("local result json");
+
+    assert_eq!(result["charOffset"].as_u64(), Some(2));
+    assert_eq!(result["affectedPageIndex"].as_u64(), Some(0));
+    assert_eq!(result["documentPaginationPending"].as_bool(), Some(false));
+    assert_eq!(result["flowChanged"].as_bool(), Some(false));
+    assert_eq!(
+        doc.get_text_range_native(0, 0, 0, 2)
+            .expect("immediate text"),
+        "나가"
+    );
+
+    let updated_tree = doc.build_page_render_tree(0).expect("transient page tree");
+    assert!(
+        contains_text(&updated_tree.root, "가"),
+        "the updated page must expose the local edit immediately"
+    );
+
+    let deleted_raw = doc
+        .replace_body_text_local_native(0, 0, 1, 1, "")
+        .expect("stable local delete");
+    let deleted: Value = serde_json::from_str(&deleted_raw).expect("delete result json");
+    assert_eq!(deleted["charOffset"].as_u64(), Some(1));
+    assert_eq!(deleted["affectedPageIndex"].as_u64(), Some(0));
+    assert_eq!(deleted["documentPaginationPending"].as_bool(), Some(false));
+    assert_eq!(deleted["flowChanged"].as_bool(), Some(false));
+    assert_eq!(
+        doc.get_text_range_native(0, 0, 0, 1).expect("deleted text"),
+        "나"
+    );
+}
+
+#[test]
+fn local_body_replace_applies_ime_replacement_as_one_final_state() {
+    let mut doc = HwpDocument::create_empty();
+    doc.replace_body_text_local_native(0, 0, 0, 0, "ㅎ")
+        .expect("initial composition");
+    let raw = doc
+        .replace_body_text_local_native(0, 0, 0, 1, "하")
+        .expect("composition replacement");
+    let result: Value = serde_json::from_str(&raw).expect("replace result json");
+
+    assert_eq!(result["charOffset"].as_u64(), Some(1));
+    assert_eq!(
+        doc.get_text_range_native(0, 0, 0, 1)
+            .expect("final composition"),
+        "하"
+    );
+}
+
+#[test]
+fn local_body_replace_paginates_immediately_at_flow_boundary() {
+    let mut doc = HwpDocument::create_empty();
+    let mut boundary = None;
+
+    for offset in 0..512 {
+        let raw = doc
+            .replace_body_text_local_native(0, 0, offset, 0, "가")
+            .expect("sequential local insert");
+        let result: Value = serde_json::from_str(&raw).expect("flow result json");
+        if result["flowChanged"].as_bool() == Some(true) {
+            boundary = Some(result);
+            break;
+        }
+    }
+
+    let result = boundary.expect("a body line-flow boundary within 512 characters");
+    assert_eq!(result["documentPaginationPending"].as_bool(), Some(false));
+    assert_eq!(result["flowChanged"].as_bool(), Some(true));
+    assert_eq!(
+        doc.page_count(),
+        doc.pagination
+            .iter()
+            .map(|section| section.pages.len())
+            .sum::<usize>() as u32
+    );
+}
+
+// ─── Local resize materialized cell dimensions ─────────────────────────────
+
+#[test]
+fn local_resize_is_rejected_before_source_mutation() {
+    let mut doc = HwpDocument::create_empty();
+    let table_result = doc.create_table_native(0, 0, 0, 3, 3).expect("표 생성");
+    let table_para_idx = issue_1481_json_usize(&table_result, "paraIdx");
+    let before = format!("{:#?}", doc.document());
+
+    for payload in [
+        r#"[{"cellIdx":4,"widthDelta":900,"localResize":true,"renderWidth":2700}]"#,
+        "[{\"cellIdx\":4,\"widthDelta\":900,\"localResize\":\ntrue,\"renderWidth\":2700}]",
+        r#"[{"cellIdx":4,"widthDelta":900,"localResize":   true,"renderWidth":2700}]"#,
+    ] {
+        let error = doc
+            .resize_table_cells_native(0, table_para_idx, 0, payload)
+            .expect_err("file formats cannot preserve an independent row edit");
+        assert!(error.to_string().contains("HWP/HWPX"));
+        assert_eq!(format!("{:#?}", doc.document()), before, "{payload}");
+    }
+}
+
+fn table_control_paras(doc: &HwpDocument) -> Vec<usize> {
+    use crate::model::control::Control;
+    doc.document.sections[0]
+        .paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(_, paragraph)| {
+            paragraph
+                .controls
+                .iter()
+                .any(|control| matches!(control, Control::Table(_)))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+#[test]
+fn split_table_divides_rows_and_inherits_attrs() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 3).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    let (orig_width, orig_border) = {
+        let t = issue_1481_table(&doc, para_idx);
+        (t.common.width, t.border_fill_id)
+    };
+
+    doc.split_table_native(0, para_idx, 0, 2)
+        .expect("표 나누기");
+
+    let tables = table_control_paras(&doc);
+    assert_eq!(tables.len(), 2, "나누면 표가 두 개여야 한다");
+
+    let front = issue_1481_table(&doc, tables[0]);
+    assert_eq!(front.row_count, 2, "앞 표는 커서 행 이전까지");
+    assert_eq!(front.cells.len(), 6);
+    assert!(front.cells.iter().all(|c| c.row < 2));
+
+    let back = issue_1481_table(&doc, tables[1]);
+    assert_eq!(back.row_count, 2, "뒤 표는 커서 행부터");
+    assert_eq!(back.cells.len(), 6);
+    assert!(
+        back.cells.iter().all(|c| c.row < 2),
+        "뒤 표 셀 row 는 0 부터 재배열되어야 한다"
+    );
+    assert_eq!(back.common.width, orig_width, "뒤 표는 앞 표 폭 상속");
+    assert_eq!(back.border_fill_id, orig_border, "뒤 표는 앞 표 속성 상속");
+}
+
+#[test]
+fn split_table_at_first_row_is_rejected() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 3, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    assert!(
+        doc.split_table_native(0, para_idx, 0, 0).is_err(),
+        "첫 행에서는 표 나누기가 거부되어야 한다 (한컴 동일)"
+    );
+}
+
+#[test]
+fn split_then_merge_round_trips_rows() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 5, 3).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    doc.split_table_native(0, para_idx, 0, 3).expect("나누기");
+    let tables = table_control_paras(&doc);
+    assert_eq!(tables.len(), 2);
+
+    doc.merge_table_with_next_native(0, tables[0], 0)
+        .expect("붙이기");
+
+    let tables = table_control_paras(&doc);
+    assert_eq!(tables.len(), 1, "붙이면 표가 하나여야 한다");
+    let t = issue_1481_table(&doc, tables[0]);
+    assert_eq!(t.row_count, 5, "행 수 원복");
+    assert_eq!(t.cells.len(), 15);
+    // 이어붙인 행들의 row 재배열 검증
+    for r in 0..5u16 {
+        assert_eq!(
+            t.cells.iter().filter(|c| c.row == r).count(),
+            3,
+            "행 {r} 셀 수"
+        );
+    }
+}
+
+#[test]
+fn merge_rejects_when_paragraph_between_has_content() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, para_idx, 0, 2).expect("나누기");
+
+    let tables = table_control_paras(&doc);
+    let between = tables[0] + 1;
+    assert!(between < tables[1], "나눈 사이에 문단이 있어야 한다");
+    doc.document.sections[0].paragraphs[between]
+        .text
+        .push_str("사이 내용");
+
+    assert!(
+        doc.merge_table_with_next_native(0, tables[0], 0).is_err(),
+        "표 사이에 내용이 있으면 붙이기가 거부되어야 한다 (한컴 동일)"
+    );
+}
+
+#[test]
+fn split_table_recomputes_corrupted_row_sizes() {
+    // 파싱이 불완전한 문서는 row_sizes 가 row_count 와 어긋날 수 있다. 그 상태로
+    // 나누면 산술 분할(drain/truncate)은 어긋남을 양쪽 표로 전파해 직렬화를
+    // 깨뜨린다 — 나누기는 양쪽 row_sizes 를 실제 셀에서 재계산해야 한다.
+    use crate::model::control::Control;
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 3).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    for c in &mut doc.document.sections[0].paragraphs[para_idx].controls {
+        if let Control::Table(t) = c {
+            t.row_sizes = vec![1]; // 손상 재현: 4행인데 항목 1개
+        }
+    }
+
+    doc.split_table_native(0, para_idx, 0, 2)
+        .expect("표 나누기");
+
+    for &p in &table_control_paras(&doc) {
+        let t = issue_1481_table(&doc, p);
+        assert_eq!(
+            t.row_sizes.len(),
+            t.row_count as usize,
+            "row_sizes 길이는 row_count 와 일치해야 한다"
+        );
+        for r in 0..t.row_count {
+            assert_eq!(
+                t.row_sizes[r as usize] as usize,
+                t.cells.iter().filter(|c| c.row == r).count(),
+                "행 {r} 의 row_sizes 는 실제 셀 수여야 한다"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_failure_leaves_back_table_intact() {
+    // 검증이 뒤 표 제거 이후에 이뤄지면, 실패한 붙이기가 뒤 표를 문서에서
+    // 지워 버린다 — 모든 검증은 문서 변형 전에 끝나야 한다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, para_idx, 0, 2).expect("나누기");
+    assert_eq!(table_control_paras(&doc).len(), 2);
+
+    assert!(
+        doc.merge_table_with_next_native(0, para_idx, 7).is_err(),
+        "잘못된 control_idx 는 거부되어야 한다"
+    );
+    assert_eq!(
+        table_control_paras(&doc).len(),
+        2,
+        "실패한 붙이기가 뒤 표를 지우면 안 된다"
+    );
+    let back = issue_1481_table(&doc, table_control_paras(&doc)[1]);
+    assert_eq!(back.row_count, 2, "뒤 표 내용 보존");
+}
+
+#[test]
+fn merge_rejects_corrupted_back_row_overflow_before_mutation() {
+    // 손상 문서의 뒤 표에 row=u16::MAX 셀이 있으면 `cell.row += front_rows` 가
+    // debug panic / release wraparound 를 일으킨다. row_count 합 검증만으로는
+    // 못 걸러내므로, 셀·zone 실측 최대 행 기준으로 변형 전에 거부해야 한다.
+    use crate::model::control::Control;
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, para_idx, 0, 2).expect("나누기");
+    let tables = table_control_paras(&doc);
+    assert_eq!(tables.len(), 2);
+
+    for c in &mut doc.document.sections[0].paragraphs[tables[1]].controls {
+        if let Control::Table(t) = c {
+            t.cells[0].row = u16::MAX; // 손상 재현
+        }
+    }
+
+    assert!(
+        doc.merge_table_with_next_native(0, tables[0], 0).is_err(),
+        "행 오버플로를 일으킬 손상 표는 거부되어야 한다"
+    );
+    assert_eq!(
+        table_control_paras(&doc).len(),
+        2,
+        "거부된 붙이기가 뒤 표를 지우면 안 된다"
+    );
+}
+
+#[test]
+fn split_connects_new_paragraph_vpos_to_flow() {
+    // [Task #2299 계약] 새로 삽입한 문단(사이 빈 문단·뒤 표 host)의 LineSeg 가
+    // placeholder vpos(0)로 남으면, 직렬화 시 가짜 단/쪽 경계로 기록되고 이후
+    // 편집의 vpos 재계산이 이를 저장 경계로 오인해 고착시킨다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 3).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    doc.split_table_native(0, para_idx, 0, 2)
+        .expect("표 나누기");
+
+    let paras = &doc.document.sections[0].paragraphs;
+    for (label, idx) in [("사이 문단", para_idx + 1), ("뒤 표 host", para_idx + 2)] {
+        let vpos = paras[idx].line_segs.first().map(|l| l.vertical_pos);
+        assert!(
+            vpos.is_some_and(|v| v > 0),
+            "{label}(문단 {idx})의 vertical_pos 는 흐름에 연결되어야 한다 (실제 {vpos:?})"
+        );
+    }
+}
+
+#[test]
+fn split_updates_dimensions_without_raw_ctrl_data() {
+    // HWPX 파서는 표의 raw_ctrl_data 를 비워 두므로, 크기 갱신이 raw 존재에
+    // 의존하면 나뉜 두 표가 모두 원본 전체 크기(common.height)로 남는다.
+    use crate::model::control::Control;
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 3).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    let orig_height = issue_1481_table(&doc, para_idx).common.height;
+    for c in &mut doc.document.sections[0].paragraphs[para_idx].controls {
+        if let Control::Table(t) = c {
+            t.raw_ctrl_data = Vec::new(); // HWPX 파스 문서 재현
+        }
+    }
+
+    doc.split_table_native(0, para_idx, 0, 2)
+        .expect("표 나누기");
+
+    let tables = table_control_paras(&doc);
+    let front = issue_1481_table(&doc, tables[0]);
+    let back = issue_1481_table(&doc, tables[1]);
+    assert!(
+        front.common.height < orig_height && back.common.height < orig_height,
+        "raw_ctrl_data 가 없어도 나뉜 표의 common.height 는 재계산되어야 한다 \
+         (원본 {orig_height}, 앞 {}, 뒤 {})",
+        front.common.height,
+        back.common.height
+    );
+}
+
+#[test]
+fn split_assigns_unique_nonzero_instance_ids() {
+    // instance_id 는 저장소 계약상 고유 비-0 이어야 한다 (create_table_native 의
+    // "비-0 필수", html_table_import 의 "고유한 비-0 값"). 0 으로 두면 두 번
+    // 나눴을 때 0 짜리 표 두 개가 생겨 동일-ID 충돌이 재현된다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 6, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    doc.split_table_native(0, para_idx, 0, 4)
+        .expect("1차 나누기");
+    doc.split_table_native(0, para_idx, 0, 2)
+        .expect("2차 나누기");
+
+    fn stored_instance_id(t: &crate::model::table::Table) -> u32 {
+        use crate::model::shape::common_obj_offsets;
+        if t.raw_ctrl_data.len() >= common_obj_offsets::INSTANCE_ID.end {
+            u32::from_le_bytes(
+                t.raw_ctrl_data[common_obj_offsets::INSTANCE_ID]
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            t.common.instance_id
+        }
+    }
+    let ids: Vec<u32> = table_control_paras(&doc)
+        .iter()
+        .map(|&p| stored_instance_id(issue_1481_table(&doc, p)))
+        .collect();
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        assert_ne!(*id, 0, "instance_id 는 비-0 이어야 한다: {ids:?}");
+    }
+    let unique: std::collections::HashSet<u32> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), 3, "instance_id 는 서로 달라야 한다: {ids:?}");
+}
+
+#[test]
+fn split_row_index_conversion_rejects_u16_overflow() {
+    // WASM 경계의 u32 → u16 캐스팅이 묵시적 절단이면 65537 이 1 로 바뀌어
+    // 요청 밖 행에서 표가 나뉜다 — 명시적 오류여야 한다.
+    assert!(super::row_index_from_u32(65537).is_err());
+    assert!(super::row_index_from_u32(u32::MAX).is_err());
+    assert_eq!(super::row_index_from_u32(3).unwrap(), 3u16);
+    assert_eq!(super::row_index_from_u32(65535).unwrap(), u16::MAX);
+}
+
+#[test]
+fn split_table_rejects_when_vertical_merge_crosses_cut() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    // row1~row2 를 세로 병합 (col0) — 분할선(2)을 가로지르게 만든다.
+    doc.merge_table_cells_native(0, para_idx, 0, 1, 0, 2, 0)
+        .expect("세로 병합");
+
+    assert!(
+        doc.split_table_native(0, para_idx, 0, 2).is_err(),
+        "세로 병합 셀이 걸친 위치에서는 나누기가 거부되어야 한다 (한컴 동일)"
+    );
+    // 걸치지 않는 위치(1)는 허용
+    doc.split_table_native(0, para_idx, 0, 3)
+        .expect("병합 아래 경계에서는 나뉘어야 한다");
+}
+
+#[test]
+fn split_table_survives_hwp_save_reload() {
+    // 나눈 문서를 HWP 로 저장해 다시 열어도 표 두 개가 그대로여야 한다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 5, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, para_idx, 0, 2).expect("나누기");
+
+    let bytes = doc.export_hwp_native().expect("HWP 저장");
+    let reloaded = HwpDocument::from_bytes(&bytes).expect("재파싱");
+
+    let tables = table_control_paras(&reloaded);
+    assert_eq!(tables.len(), 2, "저장-재열기 후에도 표 두 개");
+    let front = issue_1481_table(&reloaded, tables[0]);
+    let back = issue_1481_table(&reloaded, tables[1]);
+    assert_eq!((front.row_count, back.row_count), (2, 3));
+    assert_eq!(front.cells.len(), 4);
+    assert_eq!(back.cells.len(), 6);
+}
+
+#[test]
+fn split_then_column_resize_still_works() {
+    // 나눈 뒤에도 칸 전체 리사이즈(Ctrl 경로)가 각 표에 독립적으로 적용돼야 한다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, para_idx, 0, 2).expect("나누기");
+    let tables = table_control_paras(&doc);
+
+    let before = issue_1481_table(&doc, tables[1]).cells[0].width;
+    // 뒤 표 col0 전체 +300
+    let updates: Vec<String> = issue_1481_table(&doc, tables[1])
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.col == 0)
+        .map(|(i, _)| format!(r#"{{"cellIdx":{i},"widthDelta":300}}"#))
+        .collect();
+    doc.resize_table_cells_native(0, tables[1], 0, &format!("[{}]", updates.join(",")))
+        .expect("리사이즈");
+
+    let back = issue_1481_table(&doc, tables[1]);
+    assert_eq!(back.cells[0].width, before + 300, "뒤 표 리사이즈 반영");
+    let front = issue_1481_table(&doc, tables[0]);
+    assert_eq!(
+        front.cells[0].width, before,
+        "앞 표는 영향 없음 (따로 놀지도, 같이 끌려가지도 않게)"
+    );
+}
+
+// ─── 표 나누기/붙이기 확장 케이스 매트릭스 ──────────────────────────
+
+#[test]
+fn split_at_last_row_leaves_one_row_back() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 3)
+        .expect("마지막 행 나누기");
+    let t = table_control_paras(&doc);
+    assert_eq!(issue_1481_table(&doc, t[0]).row_count, 3);
+    assert_eq!(issue_1481_table(&doc, t[1]).row_count, 1, "뒤 표 1행");
+}
+
+#[test]
+fn split_two_row_table_minimal() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 2, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 1).expect("2행 표 나누기");
+    let t = table_control_paras(&doc);
+    assert_eq!(issue_1481_table(&doc, t[0]).row_count, 1);
+    assert_eq!(issue_1481_table(&doc, t[1]).row_count, 1);
+}
+
+#[test]
+fn split_single_row_table_always_rejected() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 1, 3).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    assert!(doc.split_table_native(0, p, 0, 0).is_err());
+    assert!(
+        doc.split_table_native(0, p, 0, 1).is_err(),
+        "범위 초과도 거부"
+    );
+}
+
+#[test]
+fn split_preserves_cell_text_on_both_sides() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 3, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    {
+        use crate::model::control::Control;
+        let para = &mut doc.document.sections[0].paragraphs[p];
+        if let Some(Control::Table(t)) = para.controls.get_mut(0) {
+            t.cells[0].paragraphs[0].text = "앞머리".to_string();
+            t.cells[5].paragraphs[0].text = "뒤꼬리".to_string();
+        }
+    }
+    doc.split_table_native(0, p, 0, 1).expect("나누기");
+    let t = table_control_paras(&doc);
+    assert_eq!(
+        issue_1481_table(&doc, t[0]).cells[0].paragraphs[0].text,
+        "앞머리"
+    );
+    let back = issue_1481_table(&doc, t[1]);
+    let tail = back
+        .cells
+        .iter()
+        .find(|c| c.paragraphs[0].text == "뒤꼬리")
+        .expect("뒤 표에 텍스트 보존");
+    assert_eq!(tail.row, 1, "원래 row2 가 뒤 표 row1 로 재배열");
+}
+
+#[test]
+fn split_allows_horizontal_merge_and_preserves_span() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 3, 3).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    // row2 에서 가로 병합 (분할과 무관한 축)
+    doc.merge_table_cells_native(0, p, 0, 2, 0, 2, 1)
+        .expect("가로 병합");
+    doc.split_table_native(0, p, 0, 2)
+        .expect("가로 병합은 나누기 허용");
+    let t = table_control_paras(&doc);
+    let back = issue_1481_table(&doc, t[1]);
+    assert!(back.cells.iter().any(|c| c.col_span == 2), "colSpan 보존");
+}
+
+#[test]
+fn split_allowed_when_vertical_merge_ends_at_cut() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.merge_table_cells_native(0, p, 0, 0, 0, 1, 0)
+        .expect("row0~1 세로 병합");
+    // 병합이 row1 에서 끝나므로 경계(2)는 가로지르지 않는다
+    doc.split_table_native(0, p, 0, 2)
+        .expect("경계 정확히 아래는 허용");
+}
+
+#[test]
+fn split_twice_makes_three_tables() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 6, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 4).expect("1차");
+    let t = table_control_paras(&doc);
+    doc.split_table_native(0, t[0], 0, 2)
+        .expect("2차 (앞 표 재분할)");
+    let t = table_control_paras(&doc);
+    assert_eq!(t.len(), 3);
+    let rows: Vec<u16> = t
+        .iter()
+        .map(|p| issue_1481_table(&doc, *p).row_count)
+        .collect();
+    assert_eq!(rows, vec![2, 2, 2]);
+}
+
+#[test]
+fn split_survives_snapshot_undo_roundtrip() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    let snap = doc.save_snapshot();
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    assert_eq!(table_control_paras(&doc).len(), 2);
+    doc.restore_snapshot(snap).expect("스냅샷 복원");
+    assert_eq!(
+        table_control_paras(&doc).len(),
+        1,
+        "undo(스냅샷 복원) 후 원복"
+    );
+    assert_eq!(issue_1481_table(&doc, p).row_count, 4);
+}
+
+#[test]
+fn split_inherits_repeat_header_and_keeps_caption_front_only() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 3, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    {
+        use crate::model::control::Control;
+        use crate::model::shape::Caption;
+        let para = &mut doc.document.sections[0].paragraphs[p];
+        if let Some(Control::Table(t)) = para.controls.get_mut(0) {
+            t.repeat_header = true;
+            t.caption = Some(Caption::default());
+        }
+    }
+    doc.split_table_native(0, p, 0, 1).expect("나누기");
+    let t = table_control_paras(&doc);
+    let front = issue_1481_table(&doc, t[0]);
+    let back = issue_1481_table(&doc, t[1]);
+    assert!(
+        front.repeat_header && back.repeat_header,
+        "제목행 반복 속성 상속"
+    );
+    assert!(front.caption.is_some(), "캡션은 앞 표 유지");
+    assert!(back.caption.is_none(), "뒤 표는 캡션 없음");
+}
+
+#[test]
+fn split_row_sizes_partitioned() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 5, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    let orig = issue_1481_table(&doc, p).row_sizes.clone();
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    let front = issue_1481_table(&doc, t[0]);
+    let back = issue_1481_table(&doc, t[1]);
+    if !orig.is_empty() {
+        assert_eq!(front.row_sizes.len(), 2);
+        assert_eq!(back.row_sizes.len(), 3);
+    }
+}
+
+#[test]
+fn split_invalid_targets_rejected() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 3, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    assert!(
+        doc.split_table_native(0, p + 99, 0, 1).is_err(),
+        "없는 문단"
+    );
+    assert!(doc.split_table_native(0, p, 7, 1).is_err(), "없는 컨트롤");
+    assert!(doc.split_table_native(3, p, 0, 1).is_err(), "없는 구역");
+}
+
+#[test]
+fn split_survives_hwpx_save_reload() {
+    // create_empty 문서는 HWPX ID 맵 미등록으로 원래 export 불가(기존 한계) —
+    // 실물 빈 문서를 기반으로 검증한다.
+    let root = env!("CARGO_MANIFEST_DIR");
+    let bytes =
+        std::fs::read(format!("{root}/samples/253E164F57A1BC6934-empty.hwp")).expect("샘플");
+    let mut doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let baseline = table_control_paras(&doc).len(); // 샘플 자체 표 수
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표 생성");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let out = doc.export_hwpx_native().expect("HWPX 저장");
+    let reloaded = HwpDocument::from_bytes(&out).expect("재파싱");
+    let tables = table_control_paras(&reloaded);
+    let shapes: Vec<(u16, u16, usize)> = tables
+        .iter()
+        .map(|p| {
+            let t = issue_1481_table(&reloaded, *p);
+            (t.row_count, t.col_count, t.cells.len())
+        })
+        .collect();
+    assert_eq!(
+        tables.len(),
+        baseline + 2,
+        "HWPX 왕복: 샘플 원본 표 + 나눈 두 표 전부 생존 — 실제: {shapes:?}"
+    );
+    assert_eq!(
+        shapes.iter().filter(|s| **s == (2, 2, 4)).count(),
+        2,
+        "나눈 2×2 두 표가 보존되어야 한다: {shapes:?}"
+    );
+}
+
+#[test]
+fn merge_different_col_counts_keeps_rows_intact() {
+    // 한컴 명세: 칸 수 달라도 붙는다. 각 행은 자기 칸 배치를 유지한다.
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 2, 2).expect("2열 표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    // 2열 표를 나눈 뒤, 뒤 표에 열 추가해 3열로 만들고 다시 붙인다
+    doc.split_table_native(0, p, 0, 1).expect("나누기");
+    let t = table_control_paras(&doc);
+    doc.insert_table_column_native(0, t[1], 0, 1, true)
+        .expect("열 추가");
+    assert_eq!(issue_1481_table(&doc, t[1]).col_count, 3);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("칸 수 다른 붙이기");
+    let t = table_control_paras(&doc);
+    let m = issue_1481_table(&doc, t[0]);
+    assert_eq!(m.col_count, 3, "col_count 는 큰 쪽");
+    assert_eq!(
+        m.cells.iter().filter(|c| c.row == 0).count(),
+        2,
+        "앞 행은 2칸 유지"
+    );
+    assert_eq!(
+        m.cells.iter().filter(|c| c.row == 1).count(),
+        3,
+        "뒤 행은 3칸 유지"
+    );
+}
+
+#[test]
+fn merge_three_tables_sequentially() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 6, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 4).expect("1차 나누기");
+    let t = table_control_paras(&doc);
+    doc.split_table_native(0, t[0], 0, 2).expect("2차 나누기");
+    // 3개 → 앞에서 두 번 붙여 1개
+    let t = table_control_paras(&doc);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("1차 붙이기");
+    let t = table_control_paras(&doc);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("2차 붙이기");
+    let t = table_control_paras(&doc);
+    assert_eq!(t.len(), 1);
+    assert_eq!(issue_1481_table(&doc, t[0]).row_count, 6, "6행 원복");
+}
+
+#[test]
+fn merge_rejected_at_document_end_without_next_table() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 2, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    assert!(
+        doc.merge_table_with_next_native(0, p, 0).is_err(),
+        "다음 표 없음 → 거부"
+    );
+}
+
+#[test]
+fn merge_allows_whitespace_only_paragraph_between() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    // 사이 문단에 표(컨트롤)를 넣으면... 그 자체가 다음 표가 되므로,
+    // 대신 텍스트 아닌 컨트롤 존재 케이스: 사이 문단에 빈 문자열 + 컨트롤 흉내로
+    // 텍스트를 넣는 기존 케이스와 구분해 공백만 있는 문단은 허용되는지 확인.
+    let between = t[0] + 1;
+    doc.document.sections[0].paragraphs[between].text = "   ".to_string();
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("공백뿐인 문단은 빈 문단으로 취급 (한컴: 빈칸 허용)");
+}
+
+#[test]
+fn merge_keeps_front_caption() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    {
+        use crate::model::control::Control;
+        use crate::model::shape::Caption;
+        let para = &mut doc.document.sections[0].paragraphs[p];
+        if let Some(Control::Table(t)) = para.controls.get_mut(0) {
+            t.caption = Some(Caption::default());
+        }
+    }
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("붙이기");
+    let t = table_control_paras(&doc);
+    assert!(
+        issue_1481_table(&doc, t[0]).caption.is_some(),
+        "앞 캡션 유지"
+    );
+}
+
+#[test]
+fn merge_then_split_again_roundtrip() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 5, 3).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("붙이기");
+    let t = table_control_paras(&doc);
+    doc.split_table_native(0, t[0], 0, 2).expect("재나누기");
+    let t = table_control_paras(&doc);
+    assert_eq!(t.len(), 2);
+    assert_eq!(issue_1481_table(&doc, t[1]).row_count, 3);
+}
+
+#[test]
+fn merge_survives_hwp_save_reload() {
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    doc.merge_table_with_next_native(0, t[0], 0)
+        .expect("붙이기");
+    let bytes = doc.export_hwp_native().expect("저장");
+    let reloaded = HwpDocument::from_bytes(&bytes).expect("재파싱");
+    let t = table_control_paras(&reloaded);
+    assert_eq!(t.len(), 1);
+    assert_eq!(issue_1481_table(&reloaded, t[0]).row_count, 4);
+}
+
+#[test]
+fn merge_rejects_when_nontable_control_between() {
+    use crate::model::control::{Control, Hyperlink};
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    let p = issue_1481_json_usize(&created, "paraIdx");
+    doc.split_table_native(0, p, 0, 2).expect("나누기");
+    let t = table_control_paras(&doc);
+    let between = t[0] + 1;
+    doc.document.sections[0].paragraphs[between]
+        .controls
+        .push(Control::Hyperlink(Hyperlink {
+            url: "https://example.com".into(),
+            text: "링크".into(),
+        }));
+    assert!(
+        doc.merge_table_with_next_native(0, t[0], 0).is_err(),
+        "사이 문단에 컨트롤이 있으면 거부"
+    );
+}
+
+#[test]
+fn create_empty_table_hwpx_export_known_limitation() {
+    // 기존 한계 고정: create_empty 문서는 HWPX ID 맵(charPr/paraPr/style 0)
+    // 미등록으로 표 유무와 무관하게 export 가 거부된다. split 탓이 아님을
+    // 대조 실험으로 봉인해 둔다 (해소되면 이 테스트를 뒤집을 것).
+    let mut doc = HwpDocument::create_empty();
+    doc.create_table_native(0, 0, 0, 4, 2).expect("표");
+    assert!(doc.export_hwpx_native().is_err());
+}
+
+/// 코퍼스 전수 스윕: samples 의 모든 HWP 문서 × 모든 최상위 표 × 분할점
+/// {1, 중간, 마지막} 에서 나누기→불변식 검증→붙이기→원본 대조.
+///
+/// 무겁기 때문에 기본 제외 — 실행: `cargo test ... corpus_split_join_sweep -- --ignored`
+#[test]
+#[ignore]
+fn corpus_split_join_sweep_all_samples() {
+    use crate::model::control::Control;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut files: Vec<_> = std::fs::read_dir(format!("{root}/samples"))
+        .expect("samples 디렉터리")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|path| !is_deferred_exam_document(path.to_string_lossy().as_ref()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hwp"))
+        .filter(|p| !exam_fixtures::is_exam_fixture(p))
+        .collect();
+    files.sort();
+
+    #[derive(Clone, PartialEq, Debug)]
+    struct TableSig {
+        rows: u16,
+        cols: u16,
+        cells: Vec<(u16, u16, u16, u16, String)>, // (row, col, rspan, cspan, 첫문단 텍스트)
+    }
+    fn sig(t: &crate::model::table::Table) -> TableSig {
+        TableSig {
+            rows: t.row_count,
+            cols: t.col_count,
+            cells: t
+                .cells
+                .iter()
+                .map(|c| {
+                    (
+                        c.row,
+                        c.col,
+                        c.row_span,
+                        c.col_span,
+                        c.paragraphs
+                            .first()
+                            .map(|p| p.text.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    let (mut docs, mut tables, mut splits_ok, mut rejected, mut merged_ok) =
+        (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut failures: Vec<String> = Vec::new();
+
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        // 암호 문서 등 파싱 불가는 건너뜀
+        let Ok(probe) = HwpDocument::from_bytes(&bytes) else {
+            continue;
+        };
+        docs += 1;
+
+        // 최상위 표 위치 수집 (섹션 0 한정 — 파일당 비용 통제)
+        let table_locs: Vec<(usize, usize, u16)> = probe.document.sections[0]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .flat_map(|(pi, para)| {
+                para.controls.iter().enumerate().filter_map(move |(ci, c)| {
+                    if let Control::Table(t) = c {
+                        Some((pi, ci, t.row_count))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        for (pi, ci, rows) in table_locs {
+            if rows < 2 {
+                continue;
+            }
+            tables += 1;
+            let cuts: Vec<u16> = {
+                let mut c = vec![1, rows / 2, rows - 1];
+                c.dedup();
+                c.retain(|x| *x >= 1 && *x < rows);
+                c
+            };
+            for cut in cuts {
+                let mut doc = HwpDocument::from_bytes(&bytes).expect("재파싱");
+                let orig = sig(
+                    match doc.document.sections[0].paragraphs[pi].controls.get(ci) {
+                        Some(Control::Table(t)) => t,
+                        _ => continue,
+                    },
+                );
+                match doc.split_table_native(0, pi, ci, cut) {
+                    Err(e) => {
+                        // 허용된 거부 사유만 인정
+                        let msg = format!("{e:?}");
+                        if msg.contains("세로로 합쳐진") || msg.contains("첫 번째 줄") {
+                            rejected += 1;
+                        } else {
+                            failures.push(format!("{name} 표(p{pi}) cut{cut}: 예상 밖 거부 {msg}"));
+                        }
+                        continue;
+                    }
+                    Ok(_) => splits_ok += 1,
+                }
+                // 불변식: 나눈 두 표의 시그니처 합 = 원본
+                let front = sig(
+                    match doc.document.sections[0].paragraphs[pi].controls.get(ci) {
+                        Some(Control::Table(t)) => t,
+                        _ => {
+                            failures.push(format!("{name} p{pi} cut{cut}: 앞 표 소실"));
+                            continue;
+                        }
+                    },
+                );
+                if front.rows != cut {
+                    failures.push(format!(
+                        "{name} p{pi} cut{cut}: 앞 행수 {}≠{cut}",
+                        front.rows
+                    ));
+                }
+                // 붙여서 원본과 대조
+                if let Err(e) = doc.merge_table_with_next_native(0, pi, ci) {
+                    failures.push(format!("{name} p{pi} cut{cut}: 붙이기 실패 {e:?}"));
+                    continue;
+                }
+                let merged = sig(
+                    match doc.document.sections[0].paragraphs[pi].controls.get(ci) {
+                        Some(Control::Table(t)) => t,
+                        _ => {
+                            failures.push(format!("{name} p{pi} cut{cut}: 병합 표 소실"));
+                            continue;
+                        }
+                    },
+                );
+                if merged != orig {
+                    failures.push(format!(
+                        "{name} p{pi} cut{cut}: 라운드트립 불일치 (rows {}→{}, cells {}→{})",
+                        orig.rows,
+                        merged.rows,
+                        orig.cells.len(),
+                        merged.cells.len()
+                    ));
+                } else {
+                    merged_ok += 1;
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "[corpus sweep] 문서 {docs} · 표 {tables} · 나누기 성공 {splits_ok} · 정당 거부 {rejected} · 라운드트립 일치 {merged_ok} · 실패 {}",
+        failures.len()
+    );
+    for f in failures.iter().take(20) {
+        eprintln!("  FAIL {f}");
+    }
+    assert!(failures.is_empty(), "{}건 실패 (위 로그)", failures.len());
+}
+
+#[test]
+fn split_rejects_corrupted_cell_row_span_overflow_before_mutation() {
+    // `row + row_span`을 u16으로 더하면 debug에서는 panic, release에서는
+    // wrap한다. 손상 입력은 나누기 전 명시적 오류로 막고 원본 표를 남겨야 한다.
+    use crate::model::control::Control;
+    let mut doc = HwpDocument::create_empty();
+    let created = doc.create_table_native(0, 0, 0, 2, 2).expect("표 생성");
+    let para_idx = issue_1481_json_usize(&created, "paraIdx");
+
+    for control in &mut doc.document.sections[0].paragraphs[para_idx].controls {
+        if let Control::Table(table) = control {
+            table.row_count = u16::MAX;
+            let cell = table.cells.first_mut().expect("셀");
+            cell.row = u16::MAX - 2;
+            cell.row_span = 3;
+        }
+    }
+
+    assert!(
+        doc.split_table_native(0, para_idx, 0, u16::MAX - 1)
+            .is_err(),
+        "손상된 row/span은 panic 대신 오류여야 한다"
+    );
+    assert_eq!(
+        table_control_paras(&doc),
+        vec![para_idx],
+        "실패는 표를 추가하지 않는다"
+    );
+    let table = issue_1481_table(&doc, para_idx);
+    assert_eq!(table.row_count, u16::MAX, "실패는 기존 표를 바꾸지 않는다");
+    assert_eq!(table.cells[0].row, u16::MAX - 2);
+    assert_eq!(table.cells[0].row_span, 3);
+}
+
+/// [#4149 조사] Enter→Delete 왕복(내용 무변경 복원)이 셀 문단의 저장 line_segs 를
+/// 보존하는지 계측한다. 두 원천을 분리한다:
+///
+///   A) 무편집 divergence — 로드 직후 저장 segs vs `reflow_cell_paragraph` 재계산.
+///      다르면 그 문단은 "한 번이라도 건드리는 순간" 한컴 원본 줄바꿈 증거를 잃는
+///      잠재 모집단이다.
+///   B) 왕복 실측 — split→merge(내용 복원) 전후 저장 segs 대조. 불변식
+///      "무변경 편집 왕복은 레이아웃 보존" 위반의 직접 증거.
+///
+/// 구조상 왕복 결과는 reflow 결과와 같아야 하므로 B의 변경 집합은 A의 divergence
+/// 집합과 일치할 것으로 기대한다 — 일치하면 원인은 왕복 경로가 아니라 "reflow 가
+/// 원본 줄바꿈과 다르다"로 좁혀진다. 요약은 --nocapture 로 출력.
+#[test]
+fn issue4149_cell_lineseg_roundtrip_survey() {
+    let path = "samples/issue1949_giant_cell_nested_tables_perf.hwp";
+    let bytes = std::fs::read(path).expect("issue1949 샘플 읽기");
+
+    // (ppi, ci, cell, para) — 최외곽 표, 다줄(>=2 segs), UTF-16 4자 이상
+    fn survey(doc: &HwpDocument) -> Vec<(usize, usize, usize, usize)> {
+        let mut out = Vec::new();
+        for (ppi, para) in doc.document.sections[0].paragraphs.iter().enumerate() {
+            for (ci, ctrl) in para.controls.iter().enumerate() {
+                if let Control::Table(t) = ctrl {
+                    for (cell_idx, cell) in t.cells.iter().enumerate() {
+                        for (cp, p) in cell.paragraphs.iter().enumerate() {
+                            if p.line_segs.len() >= 2 && p.text.encode_utf16().count() >= 4 {
+                                out.push((ppi, ci, cell_idx, cp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn cell_para<'a>(doc: &'a HwpDocument, t: (usize, usize, usize, usize)) -> &'a Paragraph {
+        match &doc.document.sections[0].paragraphs[t.0].controls[t.1] {
+            Control::Table(tbl) => &tbl.cells[t.2].paragraphs[t.3],
+            _ => panic!("표가 아님"),
+        }
+    }
+    // 줄바꿈 증거(text_start 수열)와 기하(vpos/width)를 분리해 본다
+    fn breaks(p: &Paragraph) -> Vec<u32> {
+        p.line_segs.iter().map(|s| s.text_start).collect()
+    }
+    fn geom(p: &Paragraph) -> Vec<(i32, i32, i32)> {
+        p.line_segs
+            .iter()
+            .map(|s| (s.vertical_pos, s.segment_width, s.line_height))
+            .collect()
+    }
+
+    // ── A) 무편집: 저장 segs vs reflow 재계산 ─────────────────────────────
+    let mut doc_a = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let targets = survey(&doc_a);
+    assert!(!targets.is_empty(), "다줄 셀 문단이 없으면 계측 무의미");
+    let (mut a_same, mut a_breaks, mut a_geom_only) = (0usize, 0usize, 0usize);
+    let mut a_break_examples = Vec::new();
+    let mut a_divergent = std::collections::HashSet::new();
+    for &t in &targets {
+        let before = (breaks(cell_para(&doc_a, t)), geom(cell_para(&doc_a, t)));
+        doc_a.reflow_cell_paragraph(0, t.0, t.1, t.2, t.3);
+        let after = (breaks(cell_para(&doc_a, t)), geom(cell_para(&doc_a, t)));
+        if before.0 != after.0 {
+            a_breaks += 1;
+            a_divergent.insert(t);
+            if a_break_examples.len() < 3 {
+                a_break_examples.push((t, before.0.clone(), after.0.clone()));
+            }
+        } else if before.1 != after.1 {
+            a_geom_only += 1;
+            a_divergent.insert(t);
+        } else {
+            a_same += 1;
+        }
+    }
+    println!(
+        "[#4149-A] 무편집 다줄 셀 문단 {}개: 보존 {} / 줄바꿈 divergence {} / 기하만 {}",
+        targets.len(),
+        a_same,
+        a_breaks,
+        a_geom_only
+    );
+    for (t, b, a) in &a_break_examples {
+        println!(
+            "[#4149-A] 예시 ppi{} ci{} cell{} para{}: 저장 {:?} → 재계산 {:?}",
+            t.0, t.1, t.2, t.3, b, a
+        );
+    }
+
+    // ── B) 왕복: split(중간)→merge 전후 저장 segs ────────────────────────
+    let mut doc_b = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let roundtrip_targets: Vec<_> = targets.iter().copied().take(12).collect();
+    let (mut b_same, mut b_breaks, mut b_geom_only) = (0usize, 0usize, 0usize);
+    let mut b_matches_a = true;
+    for &t in &roundtrip_targets {
+        let p = cell_para(&doc_b, t);
+        let text_before = p.text.clone();
+        let (bk_before, gm_before) = (breaks(p), geom(p));
+        let mid = (text_before.encode_utf16().count() / 2).max(1);
+        doc_b
+            .split_paragraph_in_cell_native(0, t.0, t.1, t.2, t.3, mid, None)
+            .expect("split");
+        doc_b
+            .merge_paragraph_in_cell_native(0, t.0, t.1, t.2, t.3 + 1)
+            .expect("merge");
+        let p = cell_para(&doc_b, t);
+        assert_eq!(
+            p.text, text_before,
+            "왕복 후 텍스트 복원은 전제 (ppi{} cell{})",
+            t.0, t.2
+        );
+        let changed = if bk_before != breaks(p) {
+            b_breaks += 1;
+            true
+        } else if gm_before != geom(p) {
+            b_geom_only += 1;
+            true
+        } else {
+            b_same += 1;
+            false
+        };
+        if changed != a_divergent.contains(&t) {
+            b_matches_a = false;
+            println!(
+                "[#4149-B] 예외: ppi{} ci{} cell{} para{} — 왕복 변경={} vs A divergence={}",
+                t.0,
+                t.1,
+                t.2,
+                t.3,
+                changed,
+                a_divergent.contains(&t)
+            );
+        }
+    }
+    println!(
+        "[#4149-B] Enter→Delete 왕복 {}개: 보존 {} / 줄바꿈 변경 {} / 기하만 변경 {}",
+        roundtrip_targets.len(),
+        b_same,
+        b_breaks,
+        b_geom_only
+    );
+    println!(
+        "[#4149-B] 왕복 변경 집합 == A divergence 집합: {} — true 면 왕복 자체는 reflow 를 \
+         충실히 따르고, 원인은 reflow vs 한컴 원본 줄바꿈 차이로 좁혀진다",
+        b_matches_a
+    );
+}
+
+/// [조사] 거대 셀 문서 타이핑 지연의 진짜 병목 분해 — getCursorRectInCell 60ms 의
+/// 내부 귀속. 브라우저 트레이스(조합 업데이트마다 getCursorRectInCell 56~60ms)의
+/// wasm 안쪽을 페이즈별로 실측한다:
+///   1) find_pages_for_cell_position (페이지 좁히기)
+///   2) build_page_tree (uncached — LayoutEngine::build_render_tree 포함)
+///   3) get_cursor_rect_in_cell_native 전체
+///   4) 거대 표가 없는 쪽의 build_page_tree (차등 — 표 레이아웃 귀속 증거)
+#[test]
+fn issue4149_adjacent_giant_cell_cursor_rect_latency_decomposition() {
+    use std::time::Instant;
+    let bytes =
+        std::fs::read("samples/issue1949_giant_cell_nested_tables_perf.hwp").expect("샘플 읽기");
+    let doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let pages = doc.page_count();
+    println!("[cursor-rect] 총 {pages}쪽");
+
+    // 캐럿 좌표: 브라우저 실측과 동일 (ppi0 ci2 cell2 para6 off5)
+    let t = Instant::now();
+    let cand = doc
+        .find_pages_for_cell_position(0, 0, 2, 2, Some((6, 5)))
+        .expect("페이지 좁히기");
+    println!(
+        "[cursor-rect] 1) find_pages_for_cell_position={:?} → {:?}",
+        t.elapsed(),
+        cand
+    );
+
+    let target_page = cand[0];
+    for i in 0..3 {
+        let t = Instant::now();
+        let _ = doc.build_page_tree(target_page).expect("페이지 트리");
+        println!(
+            "[cursor-rect] 2) build_page_tree(p{target_page}) #{i}={:?}",
+            t.elapsed()
+        );
+    }
+    // find_page(구성 조회)만 분리 — 나머지가 LayoutEngine::build_render_tree 귀속
+    for i in 0..2 {
+        let t = Instant::now();
+        let _ = doc.find_page(target_page).expect("find_page");
+        println!(
+            "[cursor-rect] 2b) find_page(p{target_page}) #{i}={:?}",
+            t.elapsed()
+        );
+    }
+    // 차등: 마지막 쪽 (다른 내용 구성)
+    let last = pages - 1;
+    let t = Instant::now();
+    let _ = doc.build_page_tree(last).expect("페이지 트리");
+    println!(
+        "[cursor-rect] 4) build_page_tree(p{last})={:?}",
+        t.elapsed()
+    );
+
+    for i in 0..3 {
+        let t = Instant::now();
+        let _ = doc
+            .get_cursor_rect_in_cell_native(0, 0, 2, 2, 6, 5)
+            .expect("커서 rect");
+        println!(
+            "[cursor-rect] 3) get_cursor_rect_in_cell_native #{i}={:?}",
+            t.elapsed()
+        );
+    }
+}
+
+/// [조사] 프로파일링용 핫루프 — macOS `sample` 로 build_render_tree 내부 귀속.
+/// `--ignored` 로만 실행.
+#[test]
+#[ignore]
+fn issue4149_adjacent_cursor_rect_profile_loop() {
+    let bytes =
+        std::fs::read("samples/issue1949_giant_cell_nested_tables_perf.hwp").expect("샘플 읽기");
+    let doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let _ = doc.page_count();
+    let _ = doc.find_pages_for_cell_position(0, 0, 2, 2, Some((6, 5)));
+    eprintln!("[profile-loop] 시작 pid={}", std::process::id());
+    for _ in 0..600 {
+        let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 6, 5);
+    }
+    eprintln!("[profile-loop] 끝");
+}
+
+/// [조사] deferred 편집 직후 첫 캐럿 질의 ~20ms 의 귀속 — find_pages vs 나머지.
+#[test]
+fn issue4149_deferred_edit_first_cursor_query_decomposition() {
+    use std::time::Instant;
+    let bytes =
+        std::fs::read("samples/issue1949_giant_cell_nested_tables_perf.hwp").expect("샘플 읽기");
+    let mut doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let _ = doc.page_count();
+    // 웜업
+    let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 6, 5);
+    let t = Instant::now();
+    let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 6, 5);
+    println!("[deferred-q] 웜 질의={:?}", t.elapsed());
+
+    // cp29: 다줄 텍스트 문단 (조사 실측 [0,46,84,...]) — 실타이핑 대표 사례.
+    // cp6(공백 스페이서)은 삽입이 spacer 클래스를 바꿔 정당 evict 되는 반례다.
+    doc.insert_text_in_cell_deferred_pagination(0, 0, 2, 2, 29, 5, "X")
+        .expect("deferred insert");
+    let t = Instant::now();
+    let pages = doc
+        .find_pages_for_cell_position(0, 0, 2, 2, Some((29, 6)))
+        .expect("pages");
+    println!(
+        "[deferred-q] 편집 직후 find_pages={:?} → {:?}",
+        t.elapsed(),
+        pages
+    );
+    let t = Instant::now();
+    let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 29, 6);
+    println!("[deferred-q] 편집 직후 rect(질의1)={:?}", t.elapsed());
+    let t = Instant::now();
+    let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 29, 6);
+    println!("[deferred-q] rect(질의2)={:?}", t.elapsed());
+}
+
+/// [조사] deferred 편집 후 cell_units 재계산 11ms 의 내부 귀속 — sample 용 핫루프.
+#[test]
+#[ignore]
+fn issue4149_deferred_units_rebuild_profile_loop() {
+    let bytes =
+        std::fs::read("samples/issue1949_giant_cell_nested_tables_perf.hwp").expect("샘플 읽기");
+    let mut doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let _ = doc.page_count();
+    let _ = doc.get_cursor_rect_in_cell_native(0, 0, 2, 2, 6, 5);
+    eprintln!("[units-loop] 시작 pid={}", std::process::id());
+    for i in 0..400 {
+        let ch = if i % 2 == 0 { "X" } else { "" };
+        if ch.is_empty() {
+            let _ = doc.delete_text_in_cell_deferred_pagination(0, 0, 2, 2, 6, 5, 1);
+        } else {
+            let _ = doc.insert_text_in_cell_deferred_pagination(0, 0, 2, 2, 6, 5, ch);
+        }
+        let _ = doc.find_pages_for_cell_position(0, 0, 2, 2, Some((6, 5)));
+    }
+    eprintln!("[units-loop] 끝");
+}
+
+/// [#4167] units 지문의 실문서 계약: 텍스트 문단 제자리 타이핑은 지문 불변(캐시
+/// 보존 → find_pages µs 급), 공백 스페이서 문단에 글자 삽입은 클래스 전이로 지문
+/// 변경(정당 evict). cp6 은 공백 5자 스페이서, cp29 는 다줄 텍스트 문단이다.
+#[test]
+fn issue4167_units_fingerprint_doc_contract() {
+    use crate::renderer::layout::LayoutEngine;
+    let bytes =
+        std::fs::read("samples/issue1949_giant_cell_nested_tables_perf.hwp").expect("샘플 읽기");
+    let mut doc = HwpDocument::from_bytes(&bytes).expect("파싱");
+    let _ = doc.page_count();
+    let para = |doc: &HwpDocument, cp: usize| -> Paragraph {
+        match &doc.document.sections[0].paragraphs[0].controls[2] {
+            Control::Table(t) => t.cells[2].paragraphs[cp].clone(),
+            _ => panic!("표가 아님"),
+        }
+    };
+
+    // 텍스트 문단: 삽입 전후 지문 불변 (원본 tag 잔여 비트는 마스킹됨)
+    let text_before = para(&doc, 29);
+    doc.insert_text_in_cell_deferred_pagination(0, 0, 2, 2, 29, 5, "X")
+        .expect("insert");
+    let text_after = para(&doc, 29);
+    assert_eq!(
+        LayoutEngine::cell_paragraph_units_fingerprint(&text_before),
+        LayoutEngine::cell_paragraph_units_fingerprint(&text_after),
+        "텍스트 문단 제자리 삽입은 units 지문 불변이어야 한다 (#4167 스킵 전제)"
+    );
+
+    // 스페이서 문단: 삽입이 trim-empty 클래스를 바꿔 지문 변경
+    let spacer_before = para(&doc, 6);
+    assert!(
+        spacer_before.text.trim().is_empty(),
+        "cp6 은 공백 스페이서 전제"
+    );
+    doc.insert_text_in_cell_deferred_pagination(0, 0, 2, 2, 6, 5, "X")
+        .expect("insert");
+    let spacer_after = para(&doc, 6);
+    assert_ne!(
+        LayoutEngine::cell_paragraph_units_fingerprint(&spacer_before),
+        LayoutEngine::cell_paragraph_units_fingerprint(&spacer_after),
+        "스페이서 → 텍스트 전이는 지문이 변해 evict 되어야 한다"
+    );
+}
+
+/// [#4576] 핫패치 무효화 계약 — 원본 IR 이 그대로여도 파생본을 못 믿게 된 상황을
+/// 표현할 수 있어야 한다.
+///
+/// 렌더러 코드가 교체되면 `pagination`·`composed`·측정 캐시에 남은 값은 패치 이전
+/// 코드의 산출물이다. 원본 IR 은 한 글자도 안 바뀌었으므로 `dirty_sections` 도
+/// `section_revisions` 도 오르지 않고, 그래서 억지로 `paginate()` 를 불러도 깨끗한
+/// 구역을 건너뛴다 — 새 코드가 낸 숫자를 옛 코드가 잡은 페이지 박스에 그리는 혼합물이
+/// 남는다.
+///
+/// 이 테스트는 "패치 이전 코드가 만든 파생본"을 원본을 건드리지 않고 흉내 낸다:
+/// 메모된 조합·페이지네이션·측정 결과만 지금 코드가 같은 원본에서 절대 만들지 않을
+/// 값으로 바꾼다. 그 상태에서 `paginate()` 는 아무것도 되돌리지 못해야 하고(게이트가
+/// 살아 있다는 확인), `rebuild_derived_state()` 는 셋 다 원본에서 다시 만들어야 한다.
+#[test]
+fn issue_4576_rebuild_derived_state_recomputes_composition_and_pagination() {
+    let mut doc = HwpDocument::create_empty();
+    // 여러 쪽·여러 줄이 나오도록 본문을 채운다 (한 문단이 여러 페이지에 걸친다).
+    let body = "가나다라마바사아자차카타파하".repeat(400);
+    doc.insert_text_native(0, 0, 0, &body).expect("본문 삽입");
+
+    let baseline_pages = doc.page_count();
+    assert!(
+        baseline_pages >= 2,
+        "여러 쪽 문서를 전제로 한다 (실측 {baseline_pages}쪽)"
+    );
+    let baseline_tree = doc
+        .build_page_tree(0)
+        .expect("기준 페이지 트리")
+        .root
+        .to_json();
+    let baseline_height = doc.measured_sections[0].fallback_paragraphs[0].total_height;
+    let baseline_lines = doc.composed[0][0].lines.len();
+
+    // --- 패치 이전 코드의 파생본을 흉내 낸다 (원본 IR 은 손대지 않는다) ---
+    doc.composed[0][0].lines[0].runs[0].text = "옛 조합 규칙".to_string();
+    doc.pagination[0].pages.pop().expect("마지막 쪽 제거");
+    doc.measured_sections[0].fallback_paragraphs[0].total_height = 1.0;
+
+    doc.invalidate_page_tree_cache();
+    assert_ne!(
+        doc.build_page_tree(0)
+            .expect("오염된 페이지 트리")
+            .root
+            .to_json(),
+        baseline_tree,
+        "조합 오염이 페이지 트리에 실제로 보여야 테스트가 의미를 갖는다"
+    );
+    assert_eq!(
+        doc.page_count(),
+        baseline_pages - 1,
+        "페이지네이션 오염이 쪽 수에 보여야 한다"
+    );
+
+    // 문서가 안 바뀌었으므로 강제 재조판은 아무것도 되돌리지 못한다 (#4576 의 전제).
+    doc.paginate();
+    assert_eq!(
+        doc.page_count(),
+        baseline_pages - 1,
+        "깨끗한 구역을 건너뛰므로 paginate() 만으로는 페이지네이션이 복구되지 않는다"
+    );
+    assert_eq!(
+        doc.composed[0][0].lines[0].runs[0].text, "옛 조합 규칙",
+        "paginate() 는 조합을 다시 만들지 않는다"
+    );
+    assert_eq!(
+        doc.measured_sections[0].fallback_paragraphs[0].total_height, 1.0,
+        "paginate() 는 깨끗한 구역의 측정 캐시를 다시 만들지 않는다"
+    );
+
+    // --- 무효화 계약: 원본에서 파생 상태를 전부 다시 만든다 ---
+    doc.core.rebuild_derived_state();
+
+    assert_eq!(
+        doc.page_count(),
+        baseline_pages,
+        "페이지네이션이 원본에서 다시 만들어져야 한다"
+    );
+    assert_ne!(
+        doc.composed[0][0].lines[0].runs[0].text, "옛 조합 규칙",
+        "조합이 원본에서 다시 만들어져야 한다"
+    );
+    assert_eq!(
+        doc.composed[0][0].lines.len(),
+        baseline_lines,
+        "조합 결과의 줄 수가 원본 기준으로 돌아와야 한다"
+    );
+    assert_eq!(
+        doc.measured_sections[0].fallback_paragraphs[0].total_height, baseline_height,
+        "측정 캐시가 원본에서 다시 만들어져야 한다"
+    );
+    assert_eq!(
+        doc.build_page_tree(0)
+            .expect("복구 후 페이지 트리")
+            .root
+            .to_json(),
+        baseline_tree,
+        "페이지 트리가 기준선과 같아야 한다 (옛 코드 잔재 없음)"
+    );
 }

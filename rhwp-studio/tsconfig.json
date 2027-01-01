@@ -3,6 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
@@ -14,7 +15,8 @@
     "types": ["chrome"],
     "paths": {
       "@/*": ["./src/*"],
-      "@wasm/*": ["../pkg/*"]
+      "@wasm/*": ["../pkg/*"],
+      "@rhwp/hwpctrl/studio-plugin": ["./types/rhwp-hwpctrl-plugin.d.ts"]
     }
   },
   "include": ["src"]

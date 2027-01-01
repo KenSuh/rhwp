@@ -1,6 +1,9 @@
 <p align="center">
-  <img src="assets/logo/logo-256.png" alt="rhwp logo" width="128" />
+  <img src="https://raw.githubusercontent.com/edwardkim/rhwp/main/assets/logo/logo-256.png" alt="rhwp logo" width="128" />
 </p>
+
+> See the [0.9.3 release notes](https://github.com/edwardkim/rhwp/blob/v0.9.3/mydocs/release/release_notes_v0.9.3_EN.md) for changes, credits and support limits. Availability may vary by channel.
+
 
 <h1 align="center">rhwp</h1>
 
@@ -15,13 +18,14 @@
   <a href="https://www.npmjs.com/package/@rhwp/core"><img src="https://img.shields.io/npm/v/@rhwp/core?label=npm" alt="npm" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=edwardkim.rhwp-vscode"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code" /></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75%2B-orange.svg" alt="Rust" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.93.1-orange.svg" alt="Rust" /></a>
   <a href="https://webassembly.org/"><img src="https://img.shields.io/badge/WebAssembly-Ready-blue.svg" alt="WASM" /></a>
 </p>
 
 <p align="center">
-  <a href="https://oosmetrics.com/repo/edwardkim/rhwp"><img src="https://api.oosmetrics.com/api/v1/badge/achievement/921c34bc-4dd3-4409-ba2e-2d99c8b4a9b6.svg" alt="Top 2 in WebAssembly by originality - 2026-04-21" /></a>
-  <a href="https://oosmetrics.com/repo/edwardkim/rhwp"><img src="https://api.oosmetrics.com/api/v1/badge/achievement/fd1e3217-b99a-4ec2-8cba-98429f3d91c7.svg" alt="Top 2 in Editors by originality - 2026-04-21" /></a>
+  <a href="https://chromewebstore.google.com/detail/pgakpjflombjmehnebnbpnalhegaanag"><img src="https://img.shields.io/chrome-web-store/v/pgakpjflombjmehnebnbpnalhegaanag?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white" alt="Chrome Web Store" /></a>
+  <a href="https://microsoftedge.microsoft.com/addons/detail/rhwp/nfkdfobhmanddlhdbclkpoanbccpigcn"><img src="https://img.shields.io/badge/Edge%20Add--ons-Store-0078D7" alt="Edge Add-ons" /></a>
+  <a href="https://addons.mozilla.org/firefox/addon/rhwp-free-hwp-editor/"><img src="https://img.shields.io/amo/v/rhwp-free-hwp-editor?label=Firefox%20Add-ons&logo=firefoxbrowser&logoColor=white" alt="Firefox Add-ons" /></a>
 </p>
 
 <p align="center">
@@ -30,7 +34,7 @@
 
 ---
 
-Open **HWP files anywhere**. Free, no installation required.
+Open **HWP/HWPX files and supported HML documents anywhere**. Free, no installation required.
 
 **HWP** is the dominant document format in South Korea — used by government agencies, schools, courts, and most organizations. Until now, there has been no viable open-source solution to read or edit these files.
 
@@ -39,106 +43,58 @@ rhwp changes that. Built with Rust and compiled to WebAssembly, it renders HWP d
 > **[Live Demo](https://edwardkim.github.io/rhwp/)** | **[VS Code Extension](https://marketplace.visualstudio.com/items?itemName=edwardkim.rhwp-vscode)** | **[Open VSX](https://open-vsx.org/extension/edwardkim/rhwp-vscode)**
 
 <p align="center">
-  <img src="assets/screenshots/render-example-1.png" alt="rhwp rendering example — KTX route map" width="700" />
+  <img src="https://raw.githubusercontent.com/edwardkim/rhwp/main/assets/screenshots/render-example-1.png" alt="rhwp rendering example — KTX route map" width="700" />
 </p>
+
+## 0.9.3 release and PDF developer guide
+
+Import PDF into editable HWP/HWPX through the CLI, Rust, WASM and Studio. Default codecs include
+JBIG2, JPEG 2000 and ICC, with password authentication, resource profiles and cancellable page progress.
+Follow the [PDF quick start](https://github.com/edwardkim/rhwp/blob/v0.9.3/mydocs/manual/pdf_developer_onboarding_EN.md) for builds, conversion and Worker hosting.
+See [0.9.3 release notes and credits](https://github.com/edwardkim/rhwp/blob/v0.9.3/mydocs/release/release_notes_v0.9.3_EN.md).
+**crates.io distribution started with 0.9.0** for Rust library and CLI users. Add
+`rhwp = "0.9.3"` to `Cargo.toml` or install the CLI with `cargo install rhwp --version 0.9.3 --locked --bin rhwp`.
+See the [Rust API, features and CLI guide](https://github.com/edwardkim/rhwp/blob/v0.9.3/packaging/crates-io/README_PACKAGE.md).
+Add `--features native-skia` for PNG/PDF export, Sixel or Kitty graphics.
 
 ## Roadmap
 
 Build the skeleton solo, grow the muscle together, complete it as a public good.
 
-```
-0.5 ──── 1.0 ──── 2.0 ──── 3.0
-Foundation  Typeset   Collab    Complete
-```
+The project is currently **v0.9.3 — systematizing the v1.0 typesetting engine** while also
+growing its v2.0 collaboration foundation with more than 40 external contributors and two
+collaborators. The single [project roadmap](https://github.com/edwardkim/rhwp/blob/devel/ROADMAP.md) explains what each version aims to achieve,
+how overlapping work is tracked, how completion is judged, and where the detailed AI-agent roadmap
+fits. It also defines which work belongs in the rhwp upstream and which product-specific work should
+grow in downstream projects. It is maintained in Korean as the source of truth.
 
-| Phase | Direction | Strategy |
-|-------|-----------|----------|
-| **0.5 → 1.0** | Systematize the typesetting engine on a read/write foundation | Build core architecture solo, keep it solid |
-| **1.0 → 2.0** | Open community participation on top of an AI-driven typesetting pipeline | Lower the barrier to contribution |
-| **2.0 → 3.0** | Let community-built features elevate rhwp to a public asset | Reach parity with Hancom |
+## Current Milestone
 
-> The reason for completing the skeleton alone through v0.5.0 is simple — when the community arrives, the core architecture must already be solid so that direction does not drift.
-
-## Milestones
-
-### v0.5.0 ~ v0.7.x — Foundation (current)
+### v0.5.0 ~ v0.8.x — Foundation
 
 > Reverse-engineering complete, read/write foundation established
 
 - HWP 5.0 / HWPX parser, rendering for paragraphs, tables, equations, images, charts
+- HML (HWPML 2.9/2.91) import: text, formatting, tables, rectangle text boxes, and supported equations; loss-safe HML/HWP/HWPX save
 - Pagination (multi-column split, table row split), headers/footers, master pages, footnotes
-- SVG export (CLI) + Canvas rendering (WASM/Web)
+- SVG/PNG/PDF export (CLI) + Canvas/CanvasKit rendering (WASM/Web)
 - Web editor + hwpctl-compatible API (30 Actions, Field API)
-- 935+ tests
+- 3,400+ Rust tests + studio unit/e2e/visual-regression CI
 
-#### Recent Changes (v0.7.3 / extension v0.2.1, 2026-04-21)
+> HML support is limited to HWPML 2.9/2.91 structures verified by the current real-file corpus.
+> Supported equations can be imported and edited; HML-origin documents can be saved back to HML
+> after a preservation preflight. Pictures and embedded/external resources remain blocked from lossy save.
 
-**rhwp-studio (library 0.7.3)**
-- HWPX-source documents: save disabled with user notification ([#196](https://github.com/edwardkim/rhwp/issues/196)) — prevents data loss until the HWPX→HWP full converter ([#197](https://github.com/edwardkim/rhwp/issues/197)) lands
-- HWPX→HWP IR mapping adapter assets preserved ([#178](https://github.com/edwardkim/rhwp/issues/178)) — rhwp self-roundtrip 100% recovered; Hancom compatibility deferred to #197
-- HWPX interleaved control char-offset fix for linebreak/embedded controls ([#213](https://github.com/edwardkim/rhwp/pull/213) by @jskang / [@yl-star7](https://github.com/yl-star7))
-- OLE / Chart / EMF native rendering — `<hp:pic>` placeholders, OOXML chart SVG, and native Skia-free EMF → SVG converter for the first time (external contribution by [@planet6897](https://github.com/planet6897) — PR [#221](https://github.com/edwardkim/rhwp/pull/221), 14-stage work)
-- HWPX SVG snapshot regression harness ([#173](https://github.com/edwardkim/rhwp/issues/173)) with `UPDATE_GOLDEN=1` regeneration (external contribution by [@seunghan91](https://github.com/seunghan91) — PR [#181](https://github.com/edwardkim/rhwp/pull/181))
-- Polygon resize + drag preview + shape-click-to-front (external contribution by [@bapdodi](https://github.com/bapdodi) — PR [#215](https://github.com/edwardkim/rhwp/pull/215))
-- Rotated shape resize cursor improvement + Flip handling (external contribution by [@bapdodi](https://github.com/bapdodi) — PR [#192](https://github.com/edwardkim/rhwp/pull/192))
-- HWP image effects (grayscale/black-and-white) reflected in SVG (external contribution by [@marsimon](https://github.com/marsimon) — PR [#149](https://github.com/edwardkim/rhwp/pull/149))
-- Windows CFB path separator fix (external contribution by [@dreamworker0](https://github.com/dreamworker0) — PR [#152](https://github.com/edwardkim/rhwp/pull/152))
-- HWPX Serializer — Document IR → HWPX save (external contribution by [@seunghan91](https://github.com/seunghan91) — PR [#170](https://github.com/edwardkim/rhwp/pull/170))
-- HWPX ZIP entry decompression cap + strikeout shape whitelist (external contribution by [@seunghan91](https://github.com/seunghan91) — PR [#153](https://github.com/edwardkim/rhwp/pull/153), PR [#154](https://github.com/edwardkim/rhwp/pull/154))
-- Shape resize width/height clamp (external contribution by [@seunghan91](https://github.com/seunghan91) — PR [#163](https://github.com/edwardkim/rhwp/pull/163))
-- Mobile dropdown menu icon/label overlap fix (external contribution by [@seunghan91](https://github.com/seunghan91) — PR [#161](https://github.com/edwardkim/rhwp/pull/161))
+#### Release history
 
-**rhwp-chrome / Edge extension (v0.2.1)**
-- Chrome Web Store and Microsoft Edge Add-ons approved (2026-04-21)
-- Restored "remember last save location" for general file downloads while the extension is active ([#198](https://github.com/edwardkim/rhwp/issues/198))
-- Options page CSP fix ([#166](https://github.com/edwardkim/rhwp/issues/166))
-- CodeQL alert #16 (shell injection in build.mjs) resolved via `execFileSync` migration
-- HWP files: `Ctrl+S` overwrites the same file directly (external contribution by [@ahnbu](https://github.com/ahnbu) — PR [#189](https://github.com/edwardkim/rhwp/pull/189))
-- Thumbnail loading spinner cleanup + options CSP compatibility (external contribution by [@postmelee](https://github.com/postmelee) — PR [#168](https://github.com/edwardkim/rhwp/pull/168))
-- Block empty viewer tab on DEXT5-style download handlers
-
-**rhwp-firefox extension (v0.1.1, AMO submission pending)**
-- Firefox MV3 port of rhwp-chrome with `browser.*` namespace, Event Page background, and CSP-compatible options (external contribution by [@postmelee](https://github.com/postmelee) — PR [#169](https://github.com/edwardkim/rhwp/pull/169))
-- `__APP_VERSION__` regression fix in `vite.config.ts` (external contribution by [@postmelee](https://github.com/postmelee) — PR [#209](https://github.com/edwardkim/rhwp/pull/209))
-- Shared `rhwp-shared/sw/download-interceptor-common.js` module with #198 blacklist / MIME logic wired into Firefox's `onCreated`+`onChanged` dual-callback flow (external contribution by [@postmelee](https://github.com/postmelee) — PR [#214](https://github.com/edwardkim/rhwp/pull/214))
-
-**rhwp-safari extension (v0.2.1)**
-- Content-script `init()` gate split to honor hoverPreview / autoOpen independently from showBadges (external contribution by [@postmelee](https://github.com/postmelee) — PR [#224](https://github.com/edwardkim/rhwp/pull/224))
-
-**Thanks to contributors**
-This release cycle: [@ahnbu](https://github.com/ahnbu), [@bapdodi](https://github.com/bapdodi), [@dreamworker0](https://github.com/dreamworker0), [@marsimon](https://github.com/marsimon), [@postmelee](https://github.com/postmelee), [@seunghan91](https://github.com/seunghan91), [@seo-rii](https://github.com/seo-rii), [@planet6897](https://github.com/planet6897), [@yl-star7](https://github.com/yl-star7)
-
-### v1.0.0 — Typesetting Engine
-
-> AI-driven typesetting pipeline, skeleton complete
-
-- Systematic dynamic reflow on edit (LINE_SEG recomputation + pagination integration)
-- AI-driven document generation and editing pipeline
-- Document typesetting quality on par with Hancom's viewer
-
-### v2.0.0 — Collaboration
-
-> Community fills out the feature surface — growing the muscle
-
-- Plugin / extension architecture, real-time collaborative editing
-- Additional output formats (PDF, DOCX, etc.)
-
-### v3.0.0 — Completion
-
-> On par with Hancom, a full public asset
-
-- Complete HWP feature coverage, accessibility (a11y), mobile support
-- Ready for front-line use in government and public institutions
-
-See the [roadmap document](mydocs/eng/report/rhwp-milestone.md) for details.
-
----
+Per-cycle changes (including contributor credits) are recorded in [CHANGELOG_EN.md](https://github.com/edwardkim/rhwp/blob/v0.9.3/CHANGELOG_EN.md).
 
 ## Features
 
 ### Parsing
 - HWP 5.0 binary format (OLE2 Compound File)
 - HWPX (Open XML-based format)
+- HML (HWPML 2.9/2.91) — limited to corpus-verified structures
 - Sections, paragraphs, tables, textboxes, images, equations, charts
 - Header/footer, master pages, footnotes/endnotes
 
@@ -169,9 +125,21 @@ See the [roadmap document](mydocs/eng/report/rhwp-milestone.md) for details.
 - vpos-based paragraph position correction
 
 ### Output
-- SVG export (CLI)
-- Canvas rendering (WASM/Web)
+- SVG export (CLI, legacy + layer replay)
+- PNG export (native Skia, `--features native-skia`)
+- PDF export: SVG compatibility by default (`--text-as-paths`, byte-reproducible), native Skia direct opt-in (`--features native-skia`, `--backend direct`)
+- Canvas rendering (WASM/Web) + opt-in document-scoped Canvas2D/CanvasKit auto selection
+- Save: native HWP editing, semantics-preserving HWPX/HML save, HWPX → HWP conversion
 - Debug overlay (paragraph/table boundaries + indices + y-coordinates)
+
+### Multi-Renderer Backends
+- Shared paint IR: `PageRenderTree` → `PageLayerTree` (Rust `DocumentCore::build_page_layer_tree`, WASM `getPageLayerTree`) — `schemaVersion: 1`, compatible changes stay additive
+- Backends: legacy/layered SVG, Canvas2D, CanvasKit direct replay, native Skia PNG/direct PDF (`--features native-skia`)
+- Studio, browser extension/embed, and VS Code viewer surfaces keep Canvas2D as the compatibility default. An explicit Studio-family `?renderer=auto` request pins only documents with a complete, eligible bounded preflight and available required fonts to CanvasKit. Paragraph/control marks and preflight, initialization, resource-preparation, or runtime failures pin the whole revision to Canvas2D. `?renderer=canvas2d` and `?renderer=canvaskit` remain explicit overrides.
+- Text IR v2: font-blob-proof-gated GlyphRun/GlyphOutline sidecars — unproven cases always fall back to `TextRun` (compatibility contract)
+- Visual regression CI: render-diff (Canvas family + report-only PDF diff), shared replay-plane ordering (background → behindText → flow → inFrontOfText) across all four backends
+- Direct PDF uses the print profile and a CSS-px-to-PDF-point `72/96` transform. Lossy gradient/pattern/shadow/connector/image-adjustment payloads fail with guidance to use the SVG backend; only Raw SVG uses the bounded `--raster-dpi` fallback.
+- Selected direct/compatibility PDF rasters are hard-gated at 2%; the broader browser/compatibility PDF comparison remains report-only.
 
 ### Web Editor
 - Text editing (insert, delete, undo/redo)
@@ -227,17 +195,53 @@ const doc = new HwpDocument(new Uint8Array(await resp.arrayBuffer()));
 document.getElementById('viewer').innerHTML = doc.renderPageSvg(0);
 ```
 
+For large documents, viewer hosts can use `doc.setRenderCacheLimit(8)` to limit retained pages and
+`doc.releasePageCache(pageIndex)` to evict a page that leaves the viewport. `doc.clearRenderCaches()`
+releases all render caches while keeping the document open. A page limit of `0` retains the existing byte budgets.
+WebAssembly linear memory may not shrink immediately after eviction; subsequent renders can reuse freed memory.
+
 | Package | Purpose | Install |
 |---------|---------|---------|
 | [@rhwp/editor](https://www.npmjs.com/package/@rhwp/editor) | Full editor UI (iframe embed) | `npm i @rhwp/editor` |
 | [@rhwp/core](https://www.npmjs.com/package/@rhwp/core) | WASM parser/renderer (API) | `npm i @rhwp/core` |
 
+## Install — CLI & MCP without building
+
+Grab a platform binary from [Releases](https://github.com/edwardkim/rhwp/releases/latest) —
+every release ships linux x86_64, macOS (x86_64/aarch64) and windows x86_64 archives
+plus `SHA256SUMS.txt` for integrity verification.
+
+```bash
+tar xzf rhwp-v*-linux-x86_64.tar.gz          # unzip on Windows
+sha256sum -c SHA256SUMS.txt --ignore-missing # optional integrity check
+./rhwp capabilities                          # first call — machine-readable self-description of every command
+```
+
+Put it on your PATH and the MCP snippet below works as-is.
+
+## Use with AI Agents (MCP)
+
+rhwp embeds an MCP (Model Context Protocol) server — one line of config lets
+Claude Code and other MCP hosts read, search, fill and convert HWP/HWPX files:
+
+```jsonc
+// .mcp.json
+{ "mcpServers": { "rhwp": { "command": "rhwp", "args": ["mcp-serve"] } } }
+```
+
+The `rhwp` executable from the Install section above is all you need — no
+source build. Start with `hwp_info` → `hwp_search` → `hwp_fill_fields`; for
+large documents use the `hwp_open` → `hwp_doc_*` session tools to query and
+edit without re-parsing. Full tool map:
+[MCP integration guide](https://github.com/edwardkim/rhwp/blob/v0.9.3/mydocs/manual/mcp_integration_guide.md) (Korean).
+CLI-only? `rhwp capabilities` is the single machine-readable entry point.
+
 ## Quick Start (Build from Source)
 
-New contributors: start with the [onboarding guide](mydocs/eng/manual/onboarding_guide.md). It covers project architecture, debugging tools, and the development workflow at a glance.
+New contributors: start with the [onboarding guide](https://github.com/edwardkim/rhwp/blob/devel/mydocs/eng/manual/onboarding_guide.md). It covers project architecture, debugging tools, and the development workflow at a glance.
 
 ### Requirements
-- Rust 1.75+
+- Rust 1.93.1 (pinned by `rust-toolchain.toml`)
 - Docker (for WASM build)
 - Node.js 18+ (for web editor)
 
@@ -246,7 +250,7 @@ New contributors: start with the [onboarding guide](mydocs/eng/manual/onboarding
 ```bash
 cargo build                    # Development build
 cargo build --release          # Release build
-cargo test                     # Run tests (935+ tests)
+cargo test                     # Run tests (3,400+ tests)
 ```
 
 ### WASM Build
@@ -281,6 +285,14 @@ rhwp export-svg sample.hwp -p 0                    # Export specific page (0-ind
 rhwp export-svg sample.hwp --debug-overlay         # Debug overlay (paragraph/table boundaries)
 ```
 
+### PNG / PDF Export
+
+```bash
+rhwp export-png sample.hwp -o out/                 # PNG (requires --features native-skia build)
+rhwp export-pdf sample.hwp -o out.pdf              # PDF (byte-reproducible)
+rhwp export-pdf sample.hwp --text-as-paths         # Text as vector paths (font-free)
+```
+
 ### Document Inspection
 
 ```bash
@@ -313,11 +325,14 @@ src/
 │   ├── layout/                # Layout (paragraph, table, shapes, cells)
 │   ├── pagination/            # Pagination engine
 │   ├── equation/              # Equation parser/layout/renderer
+│   ├── typeset.rs             # Typeset engine (main pagination)
 │   ├── svg.rs                 # SVG output
-│   └── web_canvas.rs          # Canvas output
-├── emf/                       # EMF parser + SVG converter (since v0.7.3)
-├── ooxml_chart/               # OOXML chart parser + SVG renderer (since v0.7.3)
-├── serializer/                # HWP file serializer (save)
+│   ├── web_canvas.rs          # Canvas output
+│   └── skia/                  # Native Skia PNG/PDF (--features native-skia)
+├── paint/                     # PageLayerTree paint IR + replay planes
+├── emf/                       # EMF parser + SVG converter
+├── ooxml_chart/               # OOXML chart parser + SVG renderer
+├── serializer/                # HWP/HWPX/HML serializer (save)
 └── wasm_api.rs                # WASM bindings
 
 rhwp-studio/                   # Web editor (TypeScript + Vite)
@@ -336,12 +351,14 @@ rhwp-safari/                   # Safari Web Extension
 rhwp-shared/                   # Shared code between browser extensions
 
 mydocs/                        # Project documentation (Korean)
-├── orders/                    # Daily task tracking
-├── plans/                     # Task plans and implementation specs
+├── orders/                    # Daily task tracking (archives/: past months)
+├── plans/                     # Task plans (archives/: completed)
+├── working/ report/           # Stage reports / final reports
+├── pr/                        # External PR review records (archives/)
 ├── feedback/                  # Code review feedback
-├── tech/                      # Technical documents
-└── manual/                    # Manuals and guides
-mydocs/eng/                    # English translations (724 files)
+├── tech/ manual/              # Technical docs / guides
+└── troubleshootings/          # Troubleshooting records
+mydocs/eng/                    # English translations
 
 scripts/                       # Build & quality tools
 ├── metrics.sh                 # Code quality metrics collection
@@ -362,11 +379,11 @@ This project takes the opposite approach. A human **task director** maintains fu
 |--|-------------|-------------|
 | **Human role** | Accept AI output | Direct, review, decide |
 | **Planning** | None — "just build it" | Written plan → approval → execution |
-| **Quality gate** | Hope it works | 935 tests + Clippy + CI + code review |
+| **Quality gate** | Hope it works | 3,400+ tests + Clippy + CI + code review |
 | **Debugging** | Ask AI to fix AI's bugs | Human diagnoses, AI implements fix |
 | **Architecture** | Emergent (accidental) | Deliberate (CQRS, dependency direction) |
-| **Documentation** | None | 724 files of process records |
-| **Outcome** | Fragile, hard to maintain | Production-grade, 100K+ lines |
+| **Documentation** | None | 10,000+ files of process records |
+| **Outcome** | Fragile, hard to maintain | Production-grade, 450K+ lines |
 
 AI is a force multiplier, but a multiplier amplifies whatever process you already have. No process × AI = fast chaos. Good process × AI = extraordinary output.
 
@@ -384,24 +401,26 @@ Makes architectural decisions →    Executes with precision
 Judges quality & correctness  ←    Generates code, docs, tests
 ```
 
-The `mydocs/` directory (724 files, English translations in `mydocs/eng/`) contains the complete development record: daily task logs, implementation plans, code review feedback, technical research documents, and debugging records.
+The `mydocs/` directory (10,000+ files, English translations in `mydocs/eng/`) contains the complete development record: daily task logs, implementation plans, code review feedback, technical research documents, and debugging records.
 
 > `mydocs/` is not documentation about the code — it is documentation about **how to build software with AI**. It is an open-source methodology.
 
-**[Hyper-Waterfall Methodology](mydocs/eng/manual/hyper_waterfall.md)** — macro-level waterfall + micro-level agile, both made possible at once by AI.
+**[Hyper-Waterfall Methodology](https://github.com/edwardkim/rhwp/blob/devel/mydocs/eng/manual/hyper_waterfall.md)** — macro-level waterfall + micro-level agile, both made possible at once by AI.
 
 ### Git Workflow
 
 ```
 local/task{N}  ──commit──commit──┐
-                                  ├─→ devel merge (grouped by related tasks)
-                                  ├─→ main merge + tag (release time)
+                                  ├─→ local/devel merge (per work unit)
+                                  ├─→ devel merge + push (after verification)
+                                  ├─→ main merge + tag (release time, PR-based)
 ```
 
 | Branch | Purpose |
 |--------|---------|
-| `main` | Release (tags: v0.5.0 etc.) |
-| `devel` | Development integration |
+| `main` | Release (tags: v0.8.0 etc.) |
+| `devel` | Development integration (remote push target) |
+| `local/devel` | Local working branch of devel |
 | `local/task{N}` | GitHub Issue-numbered task branch |
 
 ### Task Management
@@ -477,9 +496,36 @@ graph TB
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Contributions are welcome. Please note the following first:
+
+- **Target branch for PRs is `devel`**, not `main`. Although the GitHub default branch is `main`, all contributor PRs go to `devel`.
+- **Check first**: Look at [open issues](https://github.com/edwardkim/rhwp/issues) and [open PRs](https://github.com/edwardkim/rhwp/pulls) to avoid duplicating in-progress work.
+- **Issue close is by maintainer**: Submit only the PR for completed work. The maintainer will close the issue when the PR is merged.
+- **Hancom PDFs are not authoritative ground truth**: PDF output differs across Hancom tools (Editor / Viewer / Hancom Docs), versions (2010 / 2020 / 2022), and output paths (Hancom-native / OS print). See the [Hancom PDF Environment Dependency wiki](https://github.com/edwardkim/rhwp/wiki/한컴-PDF-환경-의존성) for environment-specific comparison data and PR review guidance.
+
+For the full contribution flow (fork → branch → commit → PR), see [CONTRIBUTING.md](https://github.com/edwardkim/rhwp/blob/devel/CONTRIBUTING.md).
 
 Questions and ideas are welcome on [Discussions](https://github.com/edwardkim/rhwp/discussions).
+
+### Wiki Resources
+
+Authoritative resources useful to contributors and fork users are organized in the [Wiki](https://github.com/edwardkim/rhwp/wiki):
+
+- [Hancom PDF Environment Dependency](https://github.com/edwardkim/rhwp/wiki/한컴-PDF-환경-의존성) — PDF differences across Hancom tools / versions / OS, and PR verification guidance
+- [HWP 5.0 Spec Errata](https://github.com/edwardkim/rhwp/wiki/HWP-5.0-Spec-Errata) — HWP 5.0 spec errata
+- [Understanding HWP LINE_SEG vpos](https://github.com/edwardkim/rhwp/wiki/HWP-LINE_SEG-vpos-이해)
+- [HWP Tab Leader Rendering](https://github.com/edwardkim/rhwp/wiki/HWP-Tab-Leader-Rendering)
+- [Export API Guide](https://github.com/edwardkim/rhwp/wiki/Export-API-사용-가이드) — exportHwp / exportHwpx APIs
+- [Cloudflared for rhwp-studio external HTTPS access](https://github.com/edwardkim/rhwp/wiki/Cloudflared-로-rhwp-studio-외부-HTTPS-접근)
+- [Hyper-Waterfall Document Guide](https://github.com/edwardkim/rhwp/wiki/Hyper‐Waterfall-문서-체계-가이드)
+- [Investigation PR Guide](https://github.com/edwardkim/rhwp/wiki/Investigation-PR-가이드)
+- [Legal FAQ](https://github.com/edwardkim/rhwp/wiki/Legal-FAQ)
+
+## Acknowledgments
+
+![Contributor support: OpenAI](https://img.shields.io/badge/Contributor%20support-OpenAI-64748b?style=flat-square)
+
+We thank OpenAI for supporting rhwp contributors in their development and maintenance work.
 
 ## Notice
 

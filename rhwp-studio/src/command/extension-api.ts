@@ -1,73 +1,39 @@
-import type { CommandDef } from './types';
-import type { CommandRegistry } from './registry';
+// 임베드 호스트용 확장 커맨드·메뉴 표면 — upstream `AutomationHost` 위의 얇은 어댑터다.
+import type { AutomationHost } from '@/automation/host';
+import type { ExtCommandDef } from '@/automation/types';
 import type { CommandDispatcher } from './dispatcher';
+import type { CommandDef } from './types';
 
-/**
- * 고객사 확장 API
- *
- * 고객사(외부)에서 커스텀 커맨드를 등록하고 메뉴 항목을 추가/제거할 수 있다.
- * 확장 커맨드 ID는 반드시 `ext:` 접두사를 사용해야 한다.
- */
 export class StudioExtensionAPI {
   constructor(
-    private registry: CommandRegistry,
-    private dispatcher: CommandDispatcher,
-    private menuContainer: HTMLElement,
+    private readonly automation: AutomationHost,
+    private readonly dispatcher: CommandDispatcher,
   ) {}
 
-  /** 확장 커맨드 등록 (ID는 반드시 ext: 접두사 필요) */
+  /** 확장 커맨드 등록. ID 는 `ext:` 로 시작해야 하고, 아니면 던진다. */
   registerCommand(def: CommandDef): void {
-    if (!def.id.startsWith('ext:')) {
-      throw new Error(`확장 커맨드 ID는 "ext:" 접두사가 필요합니다: ${def.id}`);
-    }
-    this.registry.register(def);
+    this.automation.registerCommand(def as ExtCommandDef);
   }
 
-  /** 확장 커맨드 제거 */
   removeCommand(id: string): void {
-    if (!id.startsWith('ext:')) return;
-    this.registry.unregister(id);
+    this.automation.unregisterCommand(id);
   }
 
-  /** 커맨드 실행 */
+  /** 대화상자를 여는 커맨드도 실행한다 — 사용자가 화면 앞에 있는 통합이다. */
   executeCommand(commandId: string, params?: Record<string, unknown>): boolean {
     return this.dispatcher.dispatch(commandId, params);
   }
 
-  /** 메뉴에 항목 추가 */
+  /** 없는 메뉴·커맨드는 경고만 남긴다. 메뉴 하나가 빠졌다고 호스트 시작이 멈추면 안 된다. */
   addMenuItem(menuId: string, commandId: string, position?: 'top' | 'bottom'): void {
-    const menuItem = this.menuContainer.querySelector(
-      `.menu-item[data-menu="${menuId}"] .md-body`,
-    );
-    if (!menuItem) {
-      console.warn(`[ExtensionAPI] 메뉴를 찾을 수 없습니다: ${menuId}`);
-      return;
-    }
-
-    const def = this.registry.get(commandId);
-    if (!def) {
-      console.warn(`[ExtensionAPI] 미등록 커맨드: ${commandId}`);
-      return;
-    }
-
-    const item = document.createElement('div');
-    item.className = 'md-item';
-    item.dataset.cmd = commandId;
-    item.innerHTML = `<span class="md-label">${def.label}</span>`;
-    if (def.shortcutLabel) {
-      item.innerHTML += `<span class="md-shortcut">${def.shortcutLabel}</span>`;
-    }
-
-    if (position === 'top') {
-      menuItem.prepend(item);
-    } else {
-      menuItem.appendChild(item);
+    try {
+      this.automation.addMenuItem({ menuId, commandId, position });
+    } catch (error) {
+      console.warn('[ExtensionAPI]', error);
     }
   }
 
-  /** 메뉴에서 항목 제거 */
   removeMenuItem(commandId: string): void {
-    const item = this.menuContainer.querySelector(`.md-item[data-cmd="${commandId}"]`);
-    item?.remove();
+    this.automation.removeMenuItem(commandId);
   }
 }

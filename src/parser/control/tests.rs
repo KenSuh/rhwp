@@ -77,7 +77,7 @@ fn test_parse_table_basic() {
         assert_eq!(table.cells.len(), 1);
         assert_eq!(table.cells[0].width, 10000);
         assert_eq!(table.cells[0].paragraphs.len(), 1);
-        assert_eq!(table.cells[0].paragraphs[0].text(), "test");
+        assert_eq!(table.cells[0].paragraphs[0].text, "test");
     } else {
         panic!("Expected Table control");
     }
@@ -103,10 +103,47 @@ fn test_parse_header_control() {
     if let Control::Header(header) = ctrl {
         assert_eq!(header.apply_to, HeaderFooterApply::Both);
         assert_eq!(header.paragraphs.len(), 1);
-        assert_eq!(header.paragraphs[0].text(), "머리말");
+        assert_eq!(header.paragraphs[0].text, "머리말");
     } else {
         panic!("Expected Header control");
     }
+}
+
+/// [#2648] 머리말 LIST_HEADER 레코드 페이로드(list_attr/text_width/text_height/
+/// text_ref/num_ref)가 파싱돼야 한다. 종전엔 레코드 뒤 문단만 읽고 페이로드
+/// 자체는 무시해 이 필드들이 항상 0 이었다.
+#[test]
+fn test_parse_header_control_reads_list_header_layout_fields() {
+    let mut ctrl_data = Vec::new();
+    ctrl_data.extend_from_slice(&0u32.to_le_bytes()); // attr: Both
+
+    let mut list_data = Vec::new();
+    list_data.extend_from_slice(&1u16.to_le_bytes()); // n_paragraphs
+    list_data.extend_from_slice(&0x0002_0000u32.to_le_bytes()); // list_attr (비영)
+    list_data.extend_from_slice(&0u16.to_le_bytes()); // 예약
+    list_data.extend_from_slice(&5000u32.to_le_bytes()); // text_width
+    list_data.extend_from_slice(&3000u32.to_le_bytes()); // text_height
+    list_data.push(7); // text_ref
+    list_data.push(9); // num_ref
+    list_data.extend_from_slice(&0u16.to_le_bytes()); // ext_flags
+    list_data.extend_from_slice(&[0u8; 14]); // 예약
+
+    let child_records = vec![
+        make_record(tags::HWPTAG_LIST_HEADER, 2, list_data),
+        make_record(tags::HWPTAG_PARA_HEADER, 3, make_para_header_data(6)),
+        make_record(tags::HWPTAG_PARA_TEXT, 4, make_para_text_data("머리말")),
+    ];
+
+    let ctrl = parse_header_control(&ctrl_data, &child_records);
+    let Control::Header(header) = ctrl else {
+        panic!("Expected Header control");
+    };
+    assert_eq!(header.list_attr, 0x0002_0000, "list_attr 이 보존돼야 함");
+    assert_eq!(header.text_width, 5000, "text_width 가 보존돼야 함");
+    assert_eq!(header.text_height, 3000, "text_height 가 보존돼야 함");
+    assert_eq!(header.text_ref, 7, "text_ref 가 보존돼야 함");
+    assert_eq!(header.num_ref, 9, "num_ref 가 보존돼야 함");
+    assert_eq!(header.paragraphs.len(), 1);
 }
 
 #[test]
@@ -126,11 +163,17 @@ fn test_parse_footer_control() {
 
 #[test]
 fn test_parse_footnote_control() {
+    // [Task #1050] CTRL_FOOTNOTE payload (size=20):
+    // number(UInt4) + before(WChar) + after(WChar) + numberShape(UInt4) + instanceId(UInt4)
     let mut ctrl_data = Vec::new();
-    ctrl_data.extend_from_slice(&3u16.to_le_bytes()); // number = 3
+    ctrl_data.extend_from_slice(&3u32.to_le_bytes()); // number = 3 (UInt4)
+    ctrl_data.extend_from_slice(&0u16.to_le_bytes()); // before = 0
+    ctrl_data.extend_from_slice(&0x0029u16.to_le_bytes()); // after = ')'
+    ctrl_data.extend_from_slice(&0u32.to_le_bytes()); // numberShape = 0
+    ctrl_data.extend_from_slice(&42u32.to_le_bytes()); // instanceId = 42
 
     let child_records = vec![
-        make_record(tags::HWPTAG_LIST_HEADER, 2, vec![0; 6]),
+        make_record(tags::HWPTAG_LIST_HEADER, 2, vec![0; 16]),
         make_record(tags::HWPTAG_PARA_HEADER, 3, make_para_header_data(5)),
         make_record(tags::HWPTAG_PARA_TEXT, 4, make_para_text_data("각주")),
     ];
@@ -138,8 +181,10 @@ fn test_parse_footnote_control() {
     let ctrl = parse_footnote_control(&ctrl_data, &child_records);
     if let Control::Footnote(fn_) = ctrl {
         assert_eq!(fn_.number, 3);
+        assert_eq!(fn_.after_decoration_letter, 0x0029);
+        assert_eq!(fn_.instance_id, 42);
         assert_eq!(fn_.paragraphs.len(), 1);
-        assert_eq!(fn_.paragraphs[0].text(), "각주");
+        assert_eq!(fn_.paragraphs[0].text, "각주");
     } else {
         panic!("Expected Footnote control");
     }
@@ -202,7 +247,7 @@ fn test_parse_hidden_comment() {
     let ctrl = parse_hidden_comment_control(&child_records);
     if let Control::HiddenComment(comment) = ctrl {
         assert_eq!(comment.paragraphs.len(), 1);
-        assert_eq!(comment.paragraphs[0].text(), "메모");
+        assert_eq!(comment.paragraphs[0].text, "메모");
     } else {
         panic!("Expected HiddenComment control");
     }
@@ -407,11 +452,11 @@ fn dump_bookreview_section1_controls() {
         );
 
         for (pi, para) in section.paragraphs.iter().enumerate() {
-            let text_preview: String = para.text().chars().take(60).collect();
+            let text_preview: String = para.text.chars().take(60).collect();
             eprintln!(
                 "\n  Para[{}]: text_len={}, controls={}, text={:?}",
                 pi,
-                para.text().len(),
+                para.text.len(),
                 para.controls.len(),
                 text_preview
             );
@@ -432,7 +477,7 @@ fn dump_bookreview_section1_controls() {
                             let cell_text: String = cell
                                 .paragraphs
                                 .iter()
-                                .map(|p| p.text())
+                                .map(|p| p.text.as_str())
                                 .collect::<Vec<_>>()
                                 .join("|");
                             let cell_text_preview: String = cell_text.chars().take(40).collect();
@@ -469,6 +514,8 @@ fn dump_bookreview_section1_controls() {
                             crate::model::shape::ShapeObject::Curve(_) => "Curve",
                             crate::model::shape::ShapeObject::Group(_) => "Group",
                             crate::model::shape::ShapeObject::Picture(_) => "Picture",
+                            crate::model::shape::ShapeObject::Chart(_) => "Chart",
+                            crate::model::shape::ShapeObject::Ole(_) => "Ole",
                         };
                         let common = shape.common();
                         let has_textbox = shape.drawing().and_then(|d| d.text_box.as_ref());
@@ -476,11 +523,11 @@ fn dump_bookreview_section1_controls() {
                             eprintln!("    Ctrl[{}]: Shape({}) size={}x{} treat_as_char={} — TextBox: {} paras",
                             ci, shape_type, common.width, common.height, common.treat_as_char, tb.paragraphs.len());
                             for (tpi, tp) in tb.paragraphs.iter().enumerate() {
-                                let tp_preview: String = tp.text().chars().take(50).collect();
+                                let tp_preview: String = tp.text.chars().take(50).collect();
                                 eprintln!(
                                     "      TBPara[{}]: text_len={}, controls={}, text={:?}",
                                     tpi,
-                                    tp.text().len(),
+                                    tp.text.len(),
                                     tp.controls.len(),
                                     tp_preview
                                 );
@@ -525,6 +572,14 @@ fn dump_bookreview_section1_controls() {
                     Control::Bookmark(b) => {
                         eprintln!("    Ctrl[{}]: Bookmark(name={:?})", ci, b.name)
                     }
+                    Control::IndexMark(im) => {
+                        eprintln!("    Ctrl[{}]: IndexMark({:?})", ci, im.first_key)
+                    }
+                    Control::PageNumCtrl(p) => eprintln!(
+                        "    Ctrl[{}]: PageNumCtrl({})",
+                        ci,
+                        p.page_starts_on.as_hwpx()
+                    ),
                     Control::Hyperlink(h) => {
                         eprintln!("    Ctrl[{}]: Hyperlink(url={:?})", ci, h.url)
                     }
@@ -588,6 +643,8 @@ fn dump_control_brief(ctrl: &Control, idx: usize, indent: usize) {
                 crate::model::shape::ShapeObject::Curve(_) => "Curve",
                 crate::model::shape::ShapeObject::Group(_) => "Group",
                 crate::model::shape::ShapeObject::Picture(_) => "Picture",
+                crate::model::shape::ShapeObject::Chart(_) => "Chart",
+                crate::model::shape::ShapeObject::Ole(_) => "Ole",
             };
             let has_tb = s.drawing().and_then(|d| d.text_box.as_ref());
             if let Some(tb) = has_tb {
@@ -599,12 +656,12 @@ fn dump_control_brief(ctrl: &Control, idx: usize, indent: usize) {
                     tb.paragraphs.len()
                 );
                 for (tpi, tp) in tb.paragraphs.iter().enumerate() {
-                    let preview: String = tp.text().chars().take(40).collect();
+                    let preview: String = tp.text.chars().take(40).collect();
                     eprintln!(
                         "{}  TBPara[{}]: text_len={}, text={:?}",
                         pad,
                         tpi,
-                        tp.text().len(),
+                        tp.text.len(),
                         preview
                     );
                 }
@@ -633,6 +690,16 @@ fn dump_control_brief(ctrl: &Control, idx: usize, indent: usize) {
         Control::NewNumber(_) => eprintln!("{}Ctrl[{}]: NewNumber", pad, idx),
         Control::PageNumberPos(_) => eprintln!("{}Ctrl[{}]: PageNumberPos", pad, idx),
         Control::Bookmark(b) => eprintln!("{}Ctrl[{}]: Bookmark({:?})", pad, idx, b.name),
+        Control::IndexMark(im) => eprintln!(
+            "{}Ctrl[{}]: IndexMark({:?}, {:?})",
+            pad, idx, im.first_key, im.second_key
+        ),
+        Control::PageNumCtrl(p) => eprintln!(
+            "{}Ctrl[{}]: PageNumCtrl({})",
+            pad,
+            idx,
+            p.page_starts_on.as_hwpx()
+        ),
         Control::Hyperlink(h) => eprintln!("{}Ctrl[{}]: Hyperlink({:?})", pad, idx, h.url),
         Control::Ruby(_) => eprintln!("{}Ctrl[{}]: Ruby", pad, idx),
         Control::CharOverlap(_) => eprintln!("{}Ctrl[{}]: CharOverlap", pad, idx),

@@ -5,12 +5,14 @@ import { NumberingDialog } from '@/ui/numbering-dialog';
 import { StyleDialog } from '@/ui/style-dialog';
 import { StyleEditDialog } from '@/ui/style-edit-dialog';
 import { PicturePropsDialog } from '@/ui/picture-props-dialog';
+import { EquationPropertiesDialog } from '@/ui/equation-props-dialog';
 import { TableCellPropsDialog } from '@/ui/table-cell-props-dialog';
 
+import { t } from '../../i18n/index.ts';
 export const formatCommands: CommandDef[] = [
   {
     id: 'format:bold',
-    label: '굵게',
+    label: t('command.format.bold.registryLabel'),
     shortcutLabel: 'Ctrl+B',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -19,7 +21,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:italic',
-    label: '기울임',
+    label: t('command.format.italic.label'),
     shortcutLabel: 'Ctrl+I',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -28,7 +30,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:underline',
-    label: '밑줄',
+    label: t('command.format.underline.label'),
     shortcutLabel: 'Ctrl+U',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -37,7 +39,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:strikethrough',
-    label: '취소선',
+    label: t('command.format.strikethrough.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('strikethrough');
@@ -46,7 +48,7 @@ export const formatCommands: CommandDef[] = [
   // 양각/음각/외곽선/위첨자/아래첨자
   {
     id: 'format:emboss',
-    label: '양각',
+    label: t('command.format.emboss.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('emboss');
@@ -54,7 +56,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:engrave',
-    label: '음각',
+    label: t('command.format.engrave.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('engrave');
@@ -62,7 +64,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:outline',
-    label: '외곽선',
+    label: t('command.format.outline.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('outline');
@@ -70,7 +72,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:superscript',
-    label: '위 첨자',
+    label: t('command.format.superscript.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('superscript');
@@ -78,7 +80,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:subscript',
-    label: '아래 첨자',
+    label: t('command.format.subscript.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleFormat('subscript');
@@ -87,7 +89,7 @@ export const formatCommands: CommandDef[] = [
   // 줄 간격
   {
     id: 'format:line-spacing',
-    label: '줄 간격',
+    label: t('command.format.lineSpacing.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services, params) {
       const value = params?.value as number | undefined;
@@ -98,21 +100,24 @@ export const formatCommands: CommandDef[] = [
   // 줄 간격 줄이기 (Alt+Shift+A)
   {
     id: 'format:line-spacing-decrease',
-    label: '줄 간격 줄이기',
+    label: t('command.format.lineSpacingDecrease.registryLabel'),
+    shortcutLabel: 'Alt+Shift+A',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
       const props = ih.getParaProperties();
       const current = props?.lineSpacing ?? 160;
-      const newValue = current - 10;
+      // toolbar.ts ▼ 버튼과 동일하게 5%로 하한 clamp (issue #3009)
+      const newValue = Math.max(5, current - 10);
       ih.setLineSpacing(newValue);
     },
   },
   // 줄 간격 늘리기 (Alt+Shift+Z)
   {
     id: 'format:line-spacing-increase',
-    label: '줄 간격 늘리기',
+    label: t('command.format.lineSpacingIncrease.registryLabel'),
+    shortcutLabel: 'Alt+Shift+Z',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();
@@ -126,7 +131,8 @@ export const formatCommands: CommandDef[] = [
   // 글꼴 크기 크게 (Alt+Shift+E)
   {
     id: 'format:font-size-increase',
-    label: '글꼴 크기 크게',
+    label: t('command.format.fontSizeIncrease.registryLabel'),
+    shortcutLabel: 'Alt+Shift+E',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustFontSize(100); // +1pt
@@ -135,16 +141,58 @@ export const formatCommands: CommandDef[] = [
   // 글꼴 크기 작게 (Alt+Shift+R)
   {
     id: 'format:font-size-decrease',
-    label: '글꼴 크기 작게',
+    label: t('command.format.fontSizeDecrease.registryLabel'),
+    shortcutLabel: 'Alt+Shift+R',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustFontSize(-100); // -1pt
     },
   },
+  // 장평 줄이기 (Shift+Alt+J)
+  {
+    id: 'format:char-ratio-decrease',
+    label: t('command.format.charRatioDecrease.registryLabel'),
+    shortcutLabel: 'Shift+Alt+J',
+    canExecute: (ctx) => ctx.hasDocument,
+    execute(services) {
+      services.getInputHandler()?.adjustCharRatio(-1);
+    },
+  },
+  // 장평 늘리기 (Shift+Alt+K)
+  {
+    id: 'format:char-ratio-increase',
+    label: t('command.format.charRatioIncrease.registryLabel'),
+    shortcutLabel: 'Shift+Alt+K',
+    canExecute: (ctx) => ctx.hasDocument,
+    execute(services) {
+      services.getInputHandler()?.adjustCharRatio(1);
+    },
+  },
+  // 자간 줄이기 (Shift+Alt+N)
+  {
+    id: 'format:char-spacing-decrease',
+    label: t('command.format.charSpacingDecrease.registryLabel'),
+    shortcutLabel: 'Shift+Alt+N',
+    canExecute: (ctx) => ctx.hasDocument,
+    execute(services) {
+      services.getInputHandler()?.adjustCharSpacing(-1);
+    },
+  },
+  // 자간 늘리기 (Shift+Alt+W)
+  {
+    id: 'format:char-spacing-increase',
+    label: t('command.format.charSpacingIncrease.registryLabel'),
+    shortcutLabel: 'Shift+Alt+W',
+    canExecute: (ctx) => ctx.hasDocument,
+    execute(services) {
+      services.getInputHandler()?.adjustCharSpacing(1);
+    },
+  },
   // 문단 정렬
   {
     id: 'format:align-left',
-    label: '왼쪽 정렬',
+    label: t('command.format.alignLeft.label'),
+    shortcutLabel: 'Ctrl+Shift+L',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('left');
@@ -152,7 +200,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:align-center',
-    label: '가운데 정렬',
+    label: t('command.format.alignCenter.label'),
+    shortcutLabel: 'Alt+Shift+C',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('center');
@@ -160,7 +209,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:align-right',
-    label: '오른쪽 정렬',
+    label: t('command.format.alignRight.label'),
+    shortcutLabel: 'Alt+Shift+H',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('right');
@@ -168,7 +218,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:align-justify',
-    label: '양쪽 정렬',
+    label: t('command.format.alignJustify.label'),
+    shortcutLabel: 'Ctrl+Shift+M',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('justify');
@@ -176,7 +227,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:align-distribute',
-    label: '배분 정렬',
+    label: t('command.format.alignDistribute.label'),
+    shortcutLabel: 'Alt+Shift+D',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('distribute');
@@ -184,7 +236,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:align-split',
-    label: '나눔 정렬',
+    label: t('command.format.alignSplit.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.applyParaAlign('split');
@@ -193,7 +245,8 @@ export const formatCommands: CommandDef[] = [
   // 글자 모양 대화상자
   {
     id: 'format:char-shape',
-    label: '글자 모양',
+    opensDialog: true,
+    label: t('command.format.charShape.label'),
     icon: 'icon-char-shape',
     shortcutLabel: 'Alt+L',
     canExecute: (ctx) => ctx.hasDocument,
@@ -203,21 +256,10 @@ export const formatCommands: CommandDef[] = [
       const charProps = ih.getCharProperties();
       // 대화상자 열기 전 선택 범위를 저장 (대화상자 조작 중 선택이 풀릴 수 있음)
       const savedSel = ih.getSelection();
-      const isCellSelection = ih.isInCellSelectionMode();
-      if (!savedSel && !isCellSelection) return;
+      if (!savedSel) return;
       const dialog = new CharShapeDialog(services.wasm, services.eventBus);
       dialog.onApply = (mods) => {
-        // fontName → fontId 변환 (WASM parse_char_shape_mods는 fontId만 인식)
-        if (mods.fontName) {
-          const fontId = services.wasm.findOrCreateFontId(mods.fontName);
-          if (fontId >= 0) mods.fontId = fontId;
-          delete mods.fontName;
-        }
-        if (savedSel) {
-          ih.applyCharPropsToRange(savedSel.start, savedSel.end, mods);
-        } else {
-          ih.applyCharPropsToSelectedCells(mods);
-        }
+        ih.applyCharPropsToRange(savedSel.start, savedSel.end, mods);
       };
       dialog.onClose = () => ih.focus();
       dialog.show(charProps);
@@ -225,14 +267,15 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:para-shape',
-    label: '문단 모양',
+    opensDialog: true,
+    label: t('command.format.paraShape.label'),
     icon: 'icon-para-shape',
     shortcutLabel: 'Alt+T',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
-      const paraProps = ih.getParaProperties();
+      const paraProps = ih.getParaProperties('spacing');
       const sel = ih.getSelection();
       const curPos = ih.getCursorPosition();
       const range = sel ?? { start: curPos, end: curPos };
@@ -246,7 +289,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:apply-style',
-    label: '스타일 적용',
+    label: t('command.format.applyStyle.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services, params) {
       const styleId = params?.styleId as number | undefined;
@@ -256,7 +299,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:toggle-numbering',
-    label: '문단 번호 토글',
+    label: t('command.format.toggleNumbering.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.toggleNumbering();
@@ -264,7 +307,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:toggle-bullet',
-    label: '글머리표 토글',
+    label: t('command.format.toggleBullet.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services, params) {
       const bulletChar = params?.bulletChar as string | undefined;
@@ -273,7 +316,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:apply-bullet',
-    label: '글머리표 적용',
+    label: t('command.format.applyBullet.registryLabel'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services, params) {
       const bulletChar = params?.bulletChar as string | undefined;
@@ -283,7 +326,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:para-num-shape',
-    label: '문단 번호 모양',
+    opensDialog: true,
+    label: t('command.format.paraNumShape.label'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();
@@ -307,11 +351,9 @@ export const formatCommands: CommandDef[] = [
         } catch { /* ignore */ }
       }
       dialog.onApply = (nid, restartMode, startNum) => {
-        const pos = ih.getPosition();
         if (nid === 0) {
           // "(없음)": 번호 해제
-          services.wasm.applyParaFormat(pos.sectionIndex, pos.paragraphIndex,
-            JSON.stringify({ headType: 'None', numberingId: 0 }));
+          ih.applyParaPropsAtCursor({ headType: 'None', numberingId: 0 });
         } else if (restartMode === 0) {
           // "앞 번호 이어": 이전 번호 문단의 numbering_id를 찾아서 적용
           const prevNid = (props as any).numberingId ?? nid;
@@ -323,11 +365,9 @@ export const formatCommands: CommandDef[] = [
           // "이전 번호 이어": 현재 numbering_id 유지
           ih.applyNumbering(nid);
         }
-        services.eventBus.emit('document-changed');
       };
       dialog.onApplyBullet = (bulletChar) => {
         ih.applyBullet(bulletChar);
-        services.eventBus.emit('document-changed');
       };
       dialog.onClose = () => ih.focus();
       dialog.show();
@@ -335,7 +375,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:bullet-shape',
-    label: '글머리표 모양',
+    label: t('command.format.bulletShape.label'),
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       // 글머리표 버튼의 팝업을 프로그래밍적으로 열기
@@ -345,7 +385,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:level-increase',
-    label: '한 수준 증가',
+    label: t('command.format.levelIncrease.label'),
     shortcutLabel: 'Ctrl+Num -',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -354,7 +394,7 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:level-decrease',
-    label: '한 수준 감소',
+    label: t('command.format.levelDecrease.label'),
     shortcutLabel: 'Ctrl+Num +',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
@@ -364,13 +404,14 @@ export const formatCommands: CommandDef[] = [
   // 스타일 대화상자
   {
     id: 'format:style-dialog',
-    label: '스타일',
+    opensDialog: true,
+    label: t('command.format.styleDialog.label'),
     shortcutLabel: 'F6',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
-      const dialog = new StyleDialog(services.wasm, services.eventBus);
+      const dialog = new StyleDialog(services.wasm, services.eventBus, services);
 
       // 편집 요청
       dialog.onEditRequest = (styleId: number) => {
@@ -380,14 +421,23 @@ export const formatCommands: CommandDef[] = [
         const editDlg = new StyleEditDialog(services.wasm, services.eventBus, 'edit', {
           id: style.id, name: style.name, englishName: style.englishName,
           type: style.type, nextStyleId: style.nextStyleId,
-        });
+        }, undefined, services);
         editDlg.onSave = () => dialog.refresh();
         editDlg.show();
       };
 
       // 추가 요청
       dialog.onAddRequest = () => {
-        const addDlg = new StyleEditDialog(services.wasm, services.eventBus, 'add');
+        let baseInfo = {};
+        try {
+          baseInfo = {
+            charProps: ih.getCharProperties(),
+            paraProps: ih.getParaProperties('spacing'),
+          };
+        } catch {
+          baseInfo = {};
+        }
+        const addDlg = new StyleEditDialog(services.wasm, services.eventBus, 'add', undefined, baseInfo, services);
         addDlg.onSave = () => dialog.refresh();
         addDlg.show();
       };
@@ -405,7 +455,8 @@ export const formatCommands: CommandDef[] = [
   },
   {
     id: 'format:object-properties',
-    label: '개체 속성',
+    opensDialog: true,
+    label: t('command.format.objectProperties.label'),
     icon: 'icon-obj-props',
     shortcutLabel: 'P',
     canExecute: (ctx) => ctx.inPictureObjectSelection || ctx.inTableObjectSelection,
@@ -416,18 +467,29 @@ export const formatCommands: CommandDef[] = [
       // 그림/도형 선택 시
       if (ih.isInPictureObjectSelection()) {
         const ref = ih.getSelectedPictureRef();
-        if (!ref || ref.type === 'equation' || ref.type === 'group') return;
-        const dialog = new PicturePropsDialog(services.wasm, services.eventBus);
+        if (!ref) return;
+        if (ref.type === 'equation') {
+          const dialog = new EquationPropertiesDialog(services.wasm, services.eventBus, services);
+          dialog.open(ref.sec, ref.ppi, ref.ci, ref.cellIdx, ref.cellParaIdx, ref.noteRef);
+          return;
+        }
+        const dialog = new PicturePropsDialog(services.wasm, services.eventBus, services);
         dialog.open(ref.sec, ref.ppi, ref.ci, ref.type);
         return;
       }
 
       // 표 선택 시
       if (ih.isInTableObjectSelection()) {
+        const ref = ih.getSelectedTableRef();
         const pos = ih.getCursorPosition();
         if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-        const tableCtx = { sec: pos.sectionIndex, ppi: pos.parentParaIndex, ci: pos.controlIndex };
-        const dialog = new TableCellPropsDialog(services.wasm, services.eventBus, tableCtx, pos.cellIndex, 'table');
+        const tableCtx = {
+          sec: ref?.sec ?? pos.sectionIndex,
+          ppi: ref?.ppi ?? pos.parentParaIndex,
+          ci: ref?.ci ?? pos.controlIndex,
+          cellPath: ref?.cellPath ?? pos.cellPath,
+        };
+        const dialog = new TableCellPropsDialog(services.wasm, services.eventBus, tableCtx, pos.cellIndex, 'table', services);
         dialog.show();
       }
     },

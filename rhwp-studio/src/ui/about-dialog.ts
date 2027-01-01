@@ -6,13 +6,28 @@
  */
 import { ModalDialog } from './dialog';
 
-/** 외부 크레이트 라이선스 정보 */
+import { t } from '../i18n/index.ts';
+/**
+ * 외부 크레이트 라이선스 정보.
+ *
+ * WASM 번들에 실제 포함되는 핵심 Rust 크레이트만 표시한다.
+ * native-skia(skia-safe/resvg/usvg) 등 optional feature 전용 크레이트는 WASM 빌드에
+ * 포함되지 않으므로 제외한다. 전체 목록은 저장소 루트 THIRD_PARTY_LICENSES.md 참조.
+ */
 const THIRD_PARTY_LICENSES = [
   { name: 'wasm-bindgen', license: 'MIT / Apache-2.0' },
   { name: 'web-sys', license: 'MIT / Apache-2.0' },
   { name: 'js-sys', license: 'MIT / Apache-2.0' },
+  { name: 'quick-xml', license: 'MIT' },
   { name: 'cfb', license: 'MIT' },
+  { name: 'zip', license: 'MIT' },
   { name: 'flate2', license: 'MIT / Apache-2.0' },
+  { name: 'encoding_rs', license: '(Apache-2.0 / MIT) AND BSD-3-Clause' },
+  { name: 'image', license: 'MIT / Apache-2.0' },
+  { name: 'serde / serde_json', license: 'MIT / Apache-2.0' },
+  { name: 'unicode-segmentation', license: 'MIT / Apache-2.0' },
+  { name: 'ttf-parser', license: 'MIT / Apache-2.0' },
+  { name: 'subsetter', license: 'MIT / Apache-2.0' },
   { name: 'byteorder', license: 'MIT / Unlicense' },
   { name: 'base64', license: 'MIT / Apache-2.0' },
   { name: 'console_error_panic_hook', license: 'MIT / Apache-2.0' },
@@ -20,7 +35,8 @@ const THIRD_PARTY_LICENSES = [
 
 export class AboutDialog extends ModalDialog {
   constructor() {
-    super('제품 정보', 460);
+    // 정보 표시 전용이라 잃을 입력이 없다. 배경을 눌러도 닫는다 (#8905).
+    super(t('dialog.about.title'), 460, true);
   }
 
   protected createBody(): HTMLElement {
@@ -30,13 +46,13 @@ export class AboutDialog extends ModalDialog {
     // 제품 영문명
     const titleEn = document.createElement('div');
     titleEn.className = 'about-product-name';
-    titleEn.textContent = 'HWP 5.0 Compatible Module for Rust';
+    titleEn.textContent = 'HWP/HWPX Compatible Module for Rust';
     body.appendChild(titleEn);
 
     // 제품 한글명
     const titleKo = document.createElement('div');
     titleKo.className = 'about-product-name-ko';
-    titleKo.textContent = 'HWP 오픈소스 편집';
+    titleKo.textContent = t('dialog.about.titleKo.text');
     body.appendChild(titleKo);
 
     // 버전
@@ -55,13 +71,13 @@ export class AboutDialog extends ModalDialog {
     const notice = document.createElement('div');
     notice.className = 'about-notice';
     notice.textContent =
-      '본 제품은 한글과컴퓨터의 한글 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.';
+      t('dialog.about.notice.text');
     body.appendChild(notice);
 
     // 오픈소스 라이선스
     const licenseTitle = document.createElement('div');
     licenseTitle.className = 'about-license-title';
-    licenseTitle.textContent = '오픈소스 라이선스';
+    licenseTitle.textContent = t('dialog.about.licenseTitle.text');
     body.appendChild(licenseTitle);
 
     const licenseTable = document.createElement('table');
@@ -78,6 +94,13 @@ export class AboutDialog extends ModalDialog {
     }
     body.appendChild(licenseTable);
 
+    // 전체 라이선스 목록 안내
+    const licenseNote = document.createElement('div');
+    licenseNote.className = 'about-license-note';
+    licenseNote.textContent =
+      t('dialog.about.licenseNote.text');
+    body.appendChild(licenseNote);
+
     // 저작권
     const copyright = document.createElement('div');
     copyright.className = 'about-copyright';
@@ -93,13 +116,15 @@ export class AboutDialog extends ModalDialog {
 
   override show(): void {
     super.show();
+    // 화면보다 길면 본문만 스크롤하고 제목 줄·닫기 버튼은 화면 안에 둔다 (#8905).
+    this.dialog.classList.add('about-dialog');
     // footer를 "닫기" 버튼 하나로 교체
     const footer = this.dialog.querySelector('.dialog-footer');
     if (footer) {
-      footer.innerHTML = '';
+      footer.replaceChildren();
       const closeBtn = document.createElement('button');
       closeBtn.className = 'dialog-btn dialog-btn-primary';
-      closeBtn.textContent = '닫기';
+      closeBtn.textContent = t('dialog.about.closeBtn.text');
       closeBtn.addEventListener('click', () => this.hide());
       footer.appendChild(closeBtn);
     }

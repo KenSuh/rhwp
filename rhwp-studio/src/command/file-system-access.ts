@@ -1,24 +1,37 @@
+import {
+  SAVE_FORMAT_DETAILS,
+  type FilePickerType,
+  type SaveFormat,
+} from './save-format.ts';
+
 export interface FileSystemWritableFileStreamLike {
   write(data: Blob): Promise<void>;
   close(): Promise<void>;
 }
+
+/** File System Access 권한 상태 (queryPermission/requestPermission 반환). */
+export type FileSystemPermissionState = 'granted' | 'denied' | 'prompt';
 
 export interface FileSystemFileHandleLike {
   kind?: 'file';
   name: string;
   getFile(): Promise<File>;
   createWritable(): Promise<FileSystemWritableFileStreamLike>;
+  isSameEntry?(other: FileSystemFileHandleLike): Promise<boolean>;
+  queryPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionState>;
+  requestPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<FileSystemPermissionState>;
 }
 
 export interface FileSystemWindowLike {
   showOpenFilePicker?: (options?: {
     excludeAcceptAllOption?: boolean;
     multiple?: boolean;
-    types?: { description: string; accept: Record<string, string[]> }[];
+    types?: FilePickerType[];
   }) => Promise<FileSystemFileHandleLike[]>;
   showSaveFilePicker?: (options?: {
+    excludeAcceptAllOption?: boolean;
     suggestedName?: string;
-    types?: { description: string; accept: Record<string, string[]> }[];
+    types?: FilePickerType[];
   }) => Promise<FileSystemFileHandleLike>;
 }
 
@@ -32,6 +45,10 @@ export interface SaveDocumentOptions {
   suggestedName: string;
   currentHandle: FileSystemFileHandleLike | null;
   windowLike: FileSystemWindowLike;
+  /** [Task #833] true 시 currentHandle 무시 + 항상 showSaveFilePicker 호출 (다른 이름으로 저장). */
+  forceSaveAs: boolean;
+  /** 저장 picker와 확장자 검증을 결정하는 단일 출력 포맷. */
+  saveFormat: SaveFormat;
 }
 
 export interface SaveDocumentResult {
@@ -40,16 +57,46 @@ export interface SaveDocumentResult {
   fileName: string;
 }
 
-const HWP_PICKER_TYPES = [{
-  description: 'HWP/HWPX 문서',
-  accept: {
-    'application/x-hwp': ['.hwp'],
-    'application/hwp+zip': ['.hwpx'],
-  },
+export const HWP_DOCUMENT_ACCEPT: Record<string, string[]> = {
+  'application/x-hwp': ['.hwp'],
+  'application/hwp+zip': ['.hwpx'],
+  'application/xml': ['.hml'],
+  'text/xml': ['.hml'],
+};
+
+const HWP_OPEN_PICKER_TYPES: FilePickerType[] = [{
+  description: 'HWP/HWPX/HML 문서',
+  accept: HWP_DOCUMENT_ACCEPT,
 }];
+
+export function documentFileInputAccept(pdfImportEnabled = false): string {
+  return '.hwp,.hwpx,.hml,application/xml,text/xml'
+    + (pdfImportEnabled ? ',.pdf,application/pdf' : '');
+}
+
+export function unsupportedDocumentMessage(fileName: string, pdfImportEnabled: boolean, images = false): string {
+  if (/\.pdf$/i.test(fileName.trim()) && !pdfImportEnabled) {
+    return '현재 빌드는 PDF 가져오기를 지원하지 않습니다.';
+  }
+  const formats = pdfImportEnabled ? 'HWP/HWPX/HML/PDF' : 'HWP/HWPX/HML';
+  return `${formats} 파일${images ? ' 또는 이미지 파일' : ''}만 지원합니다.`;
+}
+
+function pickerTypesForFormat(format: SaveFormat): FilePickerType[] {
+  return [SAVE_FORMAT_DETAILS[format].pickerType];
+}
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
+}
+
+export function isSupportedDocumentFileName(fileName: string, pdfImportEnabled = false): boolean {
+  return /\.(hwp|hwpx|hml)$/i.test(fileName.trim())
+    || (pdfImportEnabled && /\.pdf$/i.test(fileName.trim()));
+}
+
+export function canUseOpenFilePicker(windowLike: FileSystemWindowLike): boolean {
+  return typeof windowLike.showOpenFilePicker === 'function';
 }
 
 async function writeBlobToHandle(handle: FileSystemFileHandleLike, blob: Blob): Promise<void> {
@@ -58,14 +105,38 @@ async function writeBlobToHandle(handle: FileSystemFileHandleLike, blob: Blob): 
   await writable.close();
 }
 
-export async function pickOpenFileHandle(windowLike: FileSystemWindowLike): Promise<FileSystemFileHandleLike | null> {
-  if (!windowLike.showOpenFilePicker) return null;
+function expectedSaveExtension(saveFormat: SaveFormat): '.hml' | '.hwp' | '.hwpx' {
+  return SAVE_FORMAT_DETAILS[saveFormat].extension;
+}
+
+async function assertValidSaveHandle(
+  handle: FileSystemFileHandleLike,
+  expectedExtension: '.hml' | '.hwp' | '.hwpx',
+  originalHandle: FileSystemFileHandleLike | null,
+): Promise<void> {
+  if (originalHandle) {
+    const isOriginal = handle === originalHandle
+      || await handle.isSameEntry?.(originalHandle) === true;
+    if (isOriginal) {
+      throw new Error('원본 파일은 저장 대상으로 선택할 수 없습니다.');
+    }
+  }
+
+  if (!handle.name.toLowerCase().endsWith(expectedExtension)) {
+    throw new Error(`${expectedExtension} 확장자를 가진 파일을 선택해야 합니다.`);
+  }
+}
+
+export async function pickOpenFileHandle(windowLike: FileSystemWindowLike, pdfImportEnabled = false): Promise<FileSystemFileHandleLike | null> {
+  if (!canUseOpenFilePicker(windowLike)) return null;
 
   try {
-    const handles = await windowLike.showOpenFilePicker({
+    const handles = await windowLike.showOpenFilePicker!({
       excludeAcceptAllOption: true,
       multiple: false,
-      types: HWP_PICKER_TYPES,
+      types: pdfImportEnabled
+        ? [{ description: 'HWP/HWPX/HML/PDF 문서', accept: { ...HWP_DOCUMENT_ACCEPT, 'application/pdf': ['.pdf'] } }]
+        : HWP_OPEN_PICKER_TYPES,
     });
     return handles[0] ?? null;
   } catch (error) {
@@ -83,9 +154,18 @@ export async function readFileFromHandle(handle: FileSystemFileHandleLike): Prom
 }
 
 export async function saveDocumentToFileSystem(options: SaveDocumentOptions): Promise<SaveDocumentResult> {
-  const { blob, suggestedName, currentHandle, windowLike } = options;
+  const { blob, suggestedName, currentHandle, windowLike, forceSaveAs, saveFormat } = options;
 
-  if (currentHandle) {
+  // 저장 picker 형식을 출력 포맷에 맞춘다 (HML/HWP/HWPX).
+  const pickerTypes = pickerTypesForFormat(saveFormat);
+
+  // [Task #833] forceSaveAs 시 currentHandle 우회 → 항상 picker (다른 이름으로 저장).
+  if (currentHandle && !forceSaveAs) {
+    await assertValidSaveHandle(
+      currentHandle,
+      expectedSaveExtension(saveFormat),
+      null,
+    );
     await writeBlobToHandle(currentHandle, blob);
     return {
       method: 'current-handle',
@@ -96,9 +176,15 @@ export async function saveDocumentToFileSystem(options: SaveDocumentOptions): Pr
 
   if (windowLike.showSaveFilePicker) {
     const handle = await windowLike.showSaveFilePicker({
+      excludeAcceptAllOption: true,
       suggestedName,
-      types: HWP_PICKER_TYPES,
+      types: pickerTypes,
     });
+    await assertValidSaveHandle(
+      handle,
+      expectedSaveExtension(saveFormat),
+      forceSaveAs ? currentHandle : null,
+    );
     await writeBlobToHandle(handle, blob);
     return {
       method: 'save-picker',

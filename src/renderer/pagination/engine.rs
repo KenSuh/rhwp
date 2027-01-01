@@ -5,10 +5,223 @@ use super::*;
 use crate::model::control::Control;
 use crate::model::header_footer::HeaderFooterApply;
 use crate::model::page::{ColumnDef, PageDef};
-use crate::model::paragraph::{ColumnBreakType, Paragraph};
+use crate::model::paragraph::{ColumnBreakType, LineSeg, Paragraph};
 use crate::model::shape::CaptionDirection;
 use crate::renderer::height_measurer::{HeightMeasurer, MeasuredSection};
 use crate::renderer::page_layout::PageLayoutInfo;
+
+fn para_has_visible_text(para: &Paragraph) -> bool {
+    para.text.chars().any(|c| c > '\u{001F}' && c != '\u{FFFC}')
+}
+
+fn para_is_layout_empty(para: &Paragraph) -> bool {
+    !para_has_visible_text(para) && para.controls.is_empty()
+}
+
+fn should_hide_page_bottom_empty_reset_bridge(
+    para: &Paragraph,
+    next_para: Option<&Paragraph>,
+    body_height_hu: i32,
+) -> bool {
+    if !para_is_layout_empty(para) || para.line_segs.len() != 1 {
+        return false;
+    }
+
+    let Some(curr_seg) = para
+        .line_segs
+        .first()
+        .filter(|seg| !is_synthetic_line_seg(seg))
+    else {
+        return false;
+    };
+    let Some(next_seg) = next_para
+        .filter(|next| !para_is_layout_empty(next))
+        .and_then(|next| next.line_segs.first())
+        .filter(|seg| !is_synthetic_line_seg(seg))
+    else {
+        return false;
+    };
+
+    let curr_vpos_near_bottom = curr_seg.vertical_pos > body_height_hu * 70 / 100;
+    let next_starts_new_page = next_seg.vertical_pos >= 0 && next_seg.vertical_pos <= 1500;
+
+    curr_vpos_near_bottom && next_starts_new_page
+}
+
+fn controls_are_inline_text_metadata(para: &Paragraph) -> bool {
+    para.controls
+        .iter()
+        .all(|control| matches!(control, Control::Field(_) | Control::Hyperlink(_)))
+}
+
+fn internal_vpos_page_break_line(
+    para: &Paragraph,
+    line_count: usize,
+    body_height_px: f64,
+    dpi: f64,
+) -> Option<usize> {
+    if line_count < 2
+        || para.line_segs.len() < line_count
+        || !para_has_visible_text(para)
+        || !controls_are_inline_text_metadata(para)
+    {
+        return None;
+    }
+
+    let first = para.line_segs.first()?;
+    if first.vertical_pos <= 0
+        || crate::renderer::hwpunit_to_px(first.vertical_pos, dpi) < body_height_px * 0.7
+    {
+        return None;
+    }
+
+    para.line_segs
+        .windows(2)
+        .enumerate()
+        .find_map(|(prev_idx, pair)| {
+            let prev = &pair[0];
+            let cur = &pair[1];
+            if !is_synthetic_line_seg(prev)
+                && !is_synthetic_line_seg(cur)
+                && prev.vertical_pos > 0
+                && cur.vertical_pos <= 0
+            {
+                Some(prev_idx + 1)
+            } else {
+                None
+            }
+        })
+}
+
+pub(super) fn missing_lineseg_trailing_line_break(
+    para: &Paragraph,
+    line_count: usize,
+    current_height: f64,
+    available: f64,
+    trailing_line_spacing: f64,
+    source_uses_inline_field_reset: bool,
+    hwp3_converted_missing_lineseg: bool,
+) -> Option<usize> {
+    super::missing_lineseg_fragment_boundary(
+        para,
+        line_count,
+        current_height,
+        available,
+        trailing_line_spacing,
+        source_uses_inline_field_reset,
+        hwp3_converted_missing_lineseg,
+    )
+}
+
+fn is_synthetic_line_seg(ls: &LineSeg) -> bool {
+    ls.tag & 0x80000000 != 0
+}
+
+/// 어울림(비 treat_as_char) 개체를 문단이 품고 있는가.
+///
+/// 어울림 개체 옆으로 흐르는 줄은 앞 문단과 같은 세로 위치를 정당하게 다시 쓸 수
+/// 있으므로, 저장된 vpos 충돌을 쪽 경계로 읽으면 안 되는 예외다.
+fn has_floating_object(para: &Paragraph) -> bool {
+    para.controls.iter().any(|c| {
+        matches!(
+            c,
+            Control::Shape(_) | Control::Table(_) | Control::Picture(_) | Control::Equation(_)
+        ) && !c.is_treat_as_char_object()
+    })
+}
+
+/// 저장된 LINE_SEG 세로 위치 충돌로 인코딩된 쪽 경계인가.
+///
+/// HWP5 는 줄마다 "단 안에서의 세로 위치"(`vertical_pos`)를 그대로 저장한다.
+/// 앞 문단이 vpos 0 에서 시작해 0 보다 큰 위치에서 끝났는데 바로 다음 문단이 다시
+/// vpos 0 을 주장하면, 두 문단은 같은 단에 함께 놓일 수 없다 — 한/글이 그 사이에서
+/// 쪽을 넘겼다는 뜻이다. 넘침이 사유가 아니라 rhwp 자체 흐름으로는 재현되지 않으므로
+/// 저장값을 그대로 신뢰한다.
+///
+/// 오탐을 막기 위해 두 문단이 같은 단 기하(`column_start`/`segment_width`)를 쓰고,
+/// 어울림 개체가 없으며, 양쪽 LINE_SEG 가 합성본이 아닌 경우로만 좁힌다.
+fn stored_vpos_top_collision(prev: &Paragraph, curr: &Paragraph) -> bool {
+    if has_floating_object(prev) || has_floating_object(curr) {
+        return false;
+    }
+    // 앞 문단이 실제로 무언가를 담고 단 맨 위를 차지했어야 한다. 내용도 컨트롤도 없는
+    // 빈 문단이 줄줄이 이어지는 문서 말미(#1663 자리차지 표 뒤 trailing 빈 문단)는
+    // 저장 vpos 0 이 그대로 남아 있을 뿐 쪽 경계가 아니다.
+    if !para_has_visible_text(prev) && prev.controls.is_empty() {
+        return false;
+    }
+
+    let real = |ls: &&LineSeg| !is_synthetic_line_seg(ls);
+    let prev_first = match prev.line_segs.iter().find(real) {
+        Some(ls) => ls,
+        None => return false,
+    };
+    let prev_last = match prev.line_segs.iter().rev().find(real) {
+        Some(ls) => ls,
+        None => return false,
+    };
+    let curr_first = match curr.line_segs.iter().find(real) {
+        Some(ls) => ls,
+        None => return false,
+    };
+
+    // 저장된 조판에서 온 실제 줄 세그먼트여야 한다. 프로그램으로 만든 문단
+    // (`LineSeg::default()` + line_height 만 채운 합성 IR)은 vpos·tag·segment_width 가
+    // 모두 0 이라 "전부 단 맨 위" 로 보이므로, 그런 IR 에는 이 규칙을 적용하지 않는다.
+    let parsed_seg = |ls: &LineSeg| {
+        ls.tag & LineSeg::TAG_FIRST_SEGMENT != 0 && ls.segment_width > 0 && ls.line_height > 0
+    };
+    if !parsed_seg(prev_first) || !parsed_seg(prev_last) || !parsed_seg(curr_first) {
+        return false;
+    }
+
+    // 앞 문단이 통째로 단 맨 위 한 줄에 있었고(첫 줄·마지막 줄 모두 vpos 0),
+    // 0 보다 아래에서 끝났는데 다음 문단이 다시 맨 위를 주장한다.
+    prev_first.vertical_pos == 0
+        && prev_last.vertical_pos == 0
+        && curr_first.vertical_pos == 0
+        && prev_last.column_start == curr_first.column_start
+        && prev_last.segment_width == curr_first.segment_width
+}
+
+fn positive_vpos_end_before_negative_wrap(para: &Paragraph) -> Option<i32> {
+    let last_real = para
+        .line_segs
+        .iter()
+        .rev()
+        .find(|ls| !is_synthetic_line_seg(ls))?;
+    if last_real.vertical_pos >= 0 {
+        return None;
+    }
+
+    para.line_segs
+        .iter()
+        .filter(|ls| !is_synthetic_line_seg(ls) && ls.vertical_pos > 0)
+        .map(|ls| ls.vertical_pos.saturating_add(ls.line_height))
+        .max()
+}
+
+fn single_line_text_box_bottom_px(para: &Paragraph, page_vpos_base: i32, dpi: f64) -> Option<f64> {
+    let mut real_lines = para
+        .line_segs
+        .iter()
+        .filter(|ls| !is_synthetic_line_seg(ls));
+    let line = real_lines.next()?;
+    if real_lines.next().is_some() || line.vertical_pos <= page_vpos_base {
+        return None;
+    }
+
+    let text_height = if line.text_height > 0 {
+        line.text_height
+    } else {
+        line.line_height.max(0)
+    };
+    let bottom = line
+        .vertical_pos
+        .saturating_add(text_height)
+        .saturating_sub(page_vpos_base);
+    (bottom >= 0).then(|| crate::renderer::hwpunit_to_px(bottom, dpi))
+}
 
 impl Paginator {
     pub fn paginate_with_measured(
@@ -20,14 +233,39 @@ impl Paginator {
         section_index: usize,
         para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
     ) -> PaginationResult {
-        self.paginate_with_measured_opts(
+        match self.paginate_with_measured_with_storage(
             paragraphs,
             measured,
             page_def,
             column_def,
             section_index,
             para_styles,
-            false,
+            &crate::storage::Unbounded,
+        ) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn paginate_with_measured_with_storage<S: crate::storage::Storage>(
+        &self,
+        paragraphs: &[Paragraph],
+        measured: &MeasuredSection,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        self.paginate_with_measured_opts_with_storage(
+            paragraphs,
+            measured,
+            page_def,
+            column_def,
+            section_index,
+            para_styles,
+            PaginationOpts::default(),
+            storage,
         )
     }
 
@@ -39,17 +277,159 @@ impl Paginator {
         column_def: &ColumnDef,
         section_index: usize,
         para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
-        hide_empty_line: bool,
+        opts: PaginationOpts,
     ) -> PaginationResult {
-        let layout = PageLayoutInfo::from_page_def(page_def, column_def, self.dpi);
-        let measurer = HeightMeasurer::new(self.dpi);
+        match self.paginate_with_measured_opts_with_storage(
+            paragraphs,
+            measured,
+            page_def,
+            column_def,
+            section_index,
+            para_styles,
+            opts,
+            &crate::storage::Unbounded,
+        ) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn paginate_with_measured_opts_with_storage<S: crate::storage::Storage>(
+        &self,
+        paragraphs: &[Paragraph],
+        measured: &MeasuredSection,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+        opts: PaginationOpts,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        let source_context = PaginationSourceContext::from_public_variant(opts.is_hwp3_variant);
+        self.paginate_with_measured_context_with_storage(
+            paragraphs,
+            measured,
+            page_def,
+            column_def,
+            section_index,
+            para_styles,
+            opts,
+            source_context,
+            storage,
+        )
+    }
+
+    pub(crate) fn paginate_with_measured_profile(
+        &self,
+        paragraphs: &[Paragraph],
+        measured: &MeasuredSection,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+        opts: PaginationOpts,
+        profile: crate::model::provenance::LayoutCompatibilityProfile,
+    ) -> PaginationResult {
+        match self.paginate_with_measured_profile_with_storage(
+            paragraphs,
+            measured,
+            page_def,
+            column_def,
+            section_index,
+            para_styles,
+            opts,
+            profile,
+            &crate::storage::Unbounded,
+        ) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn paginate_with_measured_profile_with_storage<S: crate::storage::Storage>(
+        &self,
+        paragraphs: &[Paragraph],
+        measured: &MeasuredSection,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+        opts: PaginationOpts,
+        profile: crate::model::provenance::LayoutCompatibilityProfile,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        self.paginate_with_measured_context_with_storage(
+            paragraphs,
+            measured,
+            page_def,
+            column_def,
+            section_index,
+            para_styles,
+            opts,
+            PaginationSourceContext::from_profile(profile),
+            storage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paginate_with_measured_context_with_storage<S: crate::storage::Storage>(
+        &self,
+        paragraphs: &[Paragraph],
+        measured: &MeasuredSection,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+        opts: PaginationOpts,
+        source_context: PaginationSourceContext,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        let hide_empty_line = opts.hide_empty_line;
+        let respect_vpos_reset = opts.respect_vpos_reset;
+        let is_hwp3_variant = opts.is_hwp3_variant;
+        let source_uses_inline_field_reset = source_context.source_uses_inline_field_reset;
+        let hwp3_converted_missing_lineseg = source_context.hwp3_converted_missing_lineseg;
+        let saved_vertical_ladder = source_context.saved_vertical_ladder;
+        let stored_geometry_policy = source_context.stored_geometry_policy;
+        // [Task #1007] 페이지 본문 영역 높이 (HWPUNIT) — variant cross-paragraph
+        // vpos reset 감지 THRESHOLD 계산용.
+        let body_height_hu_for_variant = if is_hwp3_variant {
+            let page_h_hu = page_def.layout_stored_size().1.saturating_sub(
+                page_def
+                    .margin_top
+                    .saturating_add(page_def.margin_bottom)
+                    .saturating_add(page_def.margin_header)
+                    .saturating_add(page_def.margin_footer),
+            );
+            page_h_hu as i32
+        } else {
+            0
+        };
+        let layout =
+            PageLayoutInfo::from_page_def_with_storage(page_def, column_def, self.dpi, storage)?;
+        let tac_seg_width_fallback_hu = layout.column_width_hu();
+        let measurer = HeightMeasurer::new(self.dpi)
+            .with_hwp3_variant(is_hwp3_variant)
+            .with_stored_geometry_policy(stored_geometry_policy);
 
         // 머리말/꼬리말/쪽 번호 위치/새 번호 지정 컨트롤 수집
-        let (hf_entries, page_number_pos, page_hides, new_page_numbers) =
-            Self::collect_header_footer_controls(paragraphs, section_index);
+        let (hf_entries, page_number_pos) =
+            crate::renderer::pagination::collect_header_footer_controls_with_storage(
+                paragraphs,
+                section_index,
+                storage,
+            )?;
 
         let col_count = column_def.column_count.max(1);
-        let footnote_separator_overhead = crate::renderer::hwpunit_to_px(400, self.dpi);
+        let default_footnote_shape = crate::model::footnote::FootnoteShape::default();
+        let footnote_shape = opts
+            .footnote_shape
+            .as_ref()
+            .unwrap_or(&default_footnote_shape);
+        let footnote_separator_overhead =
+            super::footnote_separator_overhead_px(footnote_shape, self.dpi);
+        let footnote_between_notes_margin =
+            super::footnote_between_notes_margin_px(footnote_shape, self.dpi);
         let footnote_safety_margin = crate::renderer::hwpunit_to_px(3000, self.dpi);
 
         let mut st = PaginationState::new(
@@ -57,8 +437,10 @@ impl Paginator {
             col_count,
             section_index,
             footnote_separator_overhead,
+            footnote_between_notes_margin,
             footnote_safety_margin,
         );
+        st.footnote_placement = footnote_shape.placement;
 
         // 비-TAC 표 뒤의 ghost 빈 문단 스킵.
         // HWP에서 비-TAC 표의 LINE_SEG 높이는 실제 표 높이보다 작으며,
@@ -70,6 +452,7 @@ impl Paginator {
         let mut wrap_around_cs: i32 = -1; // -1 = 비활성
         let mut wrap_around_sw: i32 = -1; // wrap zone의 segment_width
         let mut wrap_around_table_para: usize = 0; // 어울림 표의 문단 인덱스
+        let mut wrap_around_any_seg: bool = false; // true면 any_seg_matches만으로 어울림 판정
         let mut prev_pagination_para: Option<usize> = None; // vpos 보정용 이전 문단
 
         // 고정값 줄간격 TAC 표 병행 (Task #9):
@@ -80,6 +463,7 @@ impl Paginator {
 
         // 빈 줄 감추기: 페이지 시작 부분에서 감춘 빈 줄 수 (최대 2개)
         let mut hidden_empty_lines: u8 = 0;
+        let mut hidden_line_reflow_active = false;
         let mut hidden_empty_page: usize = 0; // 현재 감추기 중인 페이지
         let mut hidden_empty_paras: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
@@ -101,8 +485,11 @@ impl Paginator {
                     hidden_empty_lines = 0;
                     hidden_empty_page = current_page;
                 }
-                let trimmed = para.text().replace(|c: char| c.is_control(), "");
-                let is_empty_para = trimmed.trim().is_empty() && para.controls.is_empty();
+                let trimmed_empty = para
+                    .text
+                    .chars()
+                    .all(|c| c.is_control() || c.is_whitespace());
+                let is_empty_para = trimmed_empty && para.controls.is_empty();
                 if is_empty_para
                     && !st.current_items.is_empty()
                     && st.current_height + para_height > st.available_height()
@@ -110,7 +497,7 @@ impl Paginator {
                 {
                     hidden_empty_lines += 1;
                     para_height = 0.0;
-                    hidden_empty_paras.insert(para_idx);
+                    storage.insert_set(&mut hidden_empty_paras, para_idx)?;
                 }
             }
 
@@ -131,29 +518,258 @@ impl Paginator {
 
             // 다단 나누기(MultiColumn)
             if para.column_type == ColumnBreakType::MultiColumn {
-                self.process_multicolumn_break(&mut st, para_idx, paragraphs, page_def);
+                self.process_multicolumn_break_with_storage(
+                    &mut st, para_idx, paragraphs, page_def, storage,
+                )?;
             }
 
             // 단 나누기(Column)
             if para.column_type == ColumnBreakType::Column {
                 if !st.current_items.is_empty() {
-                    self.process_column_break(&mut st);
+                    self.process_column_break_with_storage(&mut st, storage)?;
                 }
             }
 
             let base_available_height = st.base_available_height();
             let available_height = st.available_height();
+            const LAYOUT_DRIFT_SAFETY_PX: f64 = 4.0;
 
             // 쪽/단 나누기 감지
-            let force_page_break = para.column_type == ColumnBreakType::Page
-                || para.column_type == ColumnBreakType::Section;
+            let reconsider_synthetic_break = st.col_count == 1
+                && reconsider_synthetic_text_page_break(
+                    para,
+                    &st.current_items,
+                    &hidden_empty_paras,
+                    hide_empty_line,
+                    hidden_line_reflow_active,
+                    available_height - st.current_height,
+                    self.dpi,
+                );
+            if matches!(
+                para.column_type,
+                ColumnBreakType::Page | ColumnBreakType::Section
+            ) {
+                hidden_line_reflow_active = reconsider_synthetic_break;
+            }
+            let force_page_break = (para.column_type == ColumnBreakType::Page
+                || para.column_type == ColumnBreakType::Section)
+                && !reconsider_synthetic_break;
 
             // ParaShape의 "문단 앞에서 항상 쪽 나눔" 속성
             let para_style = para_styles.get(para.para_shape_id as usize);
             let para_style_break = para_style.map(|s| s.page_break_before).unwrap_or(false);
 
-            if (force_page_break || para_style_break) && !st.current_items.is_empty() {
-                self.process_page_break(&mut st);
+            // [Task #1007/#1035 → #1042 narrow v2] Cross-paragraph vpos reset 감지 —
+            // heading paragraph (text 있음 + spacing_before ≥ 500 HU + vpos reset) 만 인정.
+            let mut variant_vpos_reset_break = false;
+            if is_hwp3_variant && body_height_hu_for_variant > 0 && !para.text.is_empty() {
+                let para_sb_hu = para_styles
+                    .get(para.para_shape_id as usize)
+                    .map(|ps| (ps.spacing_before * 7200.0 / 96.0) as i32)
+                    .unwrap_or(0);
+                let prev_real_idx_and_ls = prev_pagination_para.and_then(|prev_pi| {
+                    (0..=prev_pi).rev().find_map(|i| {
+                        paragraphs
+                            .get(i)
+                            .and_then(|p| p.line_segs.last())
+                            .filter(|ls| !is_synthetic_line_seg(ls))
+                            .map(|ls| (i, ls))
+                    })
+                });
+                let curr_real = para
+                    .line_segs
+                    .first()
+                    .filter(|ls| !is_synthetic_line_seg(ls));
+                if let Some((prev_real_idx, prev_last)) = prev_real_idx_and_ls {
+                    let prev_end_vpos = prev_last.vertical_pos + prev_last.line_height;
+                    let prev_positive_wrap_end = paragraphs
+                        .get(prev_real_idx)
+                        .and_then(positive_vpos_end_before_negative_wrap);
+                    let prev_prev_end_vpos = if prev_real_idx > 0 {
+                        (0..prev_real_idx).rev().find_map(|i| {
+                            paragraphs.get(i).and_then(|p| {
+                                p.line_segs
+                                    .last()
+                                    .filter(|ls| !is_synthetic_line_seg(ls))
+                                    .map(|ls| ls.vertical_pos.saturating_add(ls.line_height))
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let prev_top_content_reset = paragraphs.get(prev_real_idx).is_some_and(|p| {
+                        let prev_sb_hu = para_styles
+                            .get(p.para_shape_id as usize)
+                            .map(|ps| (ps.spacing_before * 7200.0 / 96.0) as i32)
+                            .unwrap_or(0);
+                        p.line_segs.len() == 1
+                            && p.line_segs.first().is_some_and(|ls| {
+                                !is_synthetic_line_seg(ls) && ls.vertical_pos == 0
+                            })
+                            && p.controls.is_empty()
+                            && para_has_visible_text(p)
+                            && prev_sb_hu < 250
+                    });
+                    let next_first_real_vpos = paragraphs
+                        .get(para_idx + 1)
+                        .and_then(|next_para| next_para.line_segs.first())
+                        .filter(|ls| !is_synthetic_line_seg(ls))
+                        .map(|ls| ls.vertical_pos);
+                    let bridge_missing_count = (prev_real_idx + 1..para_idx)
+                        .filter(|&i| {
+                            paragraphs.get(i).is_some_and(|p| {
+                                p.line_segs.is_empty()
+                                    && p.controls.is_empty()
+                                    && para_has_visible_text(p)
+                            })
+                        })
+                        .count();
+                    let high_threshold = body_height_hu_for_variant * 95 / 100;
+                    let table_heading_reset = prev_real_idx + 1 == para_idx
+                        && para.line_segs.is_empty()
+                        && para.controls.is_empty()
+                        && para_has_visible_text(para)
+                        && para_sb_hu >= 500
+                        && prev_end_vpos > body_height_hu_for_variant * 85 / 100
+                        && paragraphs.get(prev_real_idx).is_some_and(|prev_para| {
+                            prev_para
+                                .controls
+                                .iter()
+                                .any(|c| matches!(c, Control::Table(t) if t.common.treat_as_char))
+                        })
+                        && paragraphs
+                            .get(para_idx + 1)
+                            .and_then(|next_para| next_para.line_segs.first())
+                            .filter(|ls| !is_synthetic_line_seg(ls))
+                            .is_some_and(|ls| ls.vertical_pos <= 4000);
+                    let empty_bridge_heading_reset = para.line_segs.is_empty()
+                        && para.controls.is_empty()
+                        && para_has_visible_text(para)
+                        && para_sb_hu >= 500
+                        && bridge_missing_count == 1
+                        && prev_end_vpos > body_height_hu_for_variant * 80 / 100
+                        && prev_end_vpos <= body_height_hu_for_variant * 85 / 100;
+
+                    let real_heading_or_bridge_reset = curr_real.is_some_and(|curr_first| {
+                        let curr_first_vpos = curr_first.vertical_pos;
+                        let strict_heading_reset = para_sb_hu >= 500
+                            && prev_end_vpos > high_threshold
+                            && curr_first_vpos < 1500;
+                        let delayed_heading_after_top_content_reset = prev_real_idx + 1 == para_idx
+                            && para.line_segs.len() >= 2
+                            && para_sb_hu >= 500
+                            && para.controls.is_empty()
+                            && para_has_visible_text(para)
+                            && curr_first_vpos > 0
+                            && curr_first_vpos <= 2500
+                            && prev_top_content_reset
+                            && prev_prev_end_vpos
+                                .is_some_and(|end| end > body_height_hu_for_variant * 70 / 100);
+                        let bridged_reset = bridge_missing_count >= 2
+                            && para.controls.is_empty()
+                            && para_has_visible_text(para)
+                            && curr_first_vpos <= 1500
+                            && prev_end_vpos > body_height_hu_for_variant * 75 / 100;
+                        let negative_wrap_heading_reset = prev_real_idx + 1 == para_idx
+                            && para.line_segs.len() == 1
+                            && para_sb_hu >= 250
+                            && para.controls.is_empty()
+                            && para_has_visible_text(para)
+                            && curr_first_vpos < 0
+                            && prev_positive_wrap_end
+                                .is_some_and(|end| end > body_height_hu_for_variant * 75 / 100);
+                        let bottom_heading_before_next_reset = prev_real_idx + 1 == para_idx
+                            && para.line_segs.len() == 1
+                            && para_sb_hu >= 250
+                            && para.controls.is_empty()
+                            && para_has_visible_text(para)
+                            && curr_first_vpos > body_height_hu_for_variant * 75 / 100
+                            && next_first_real_vpos.is_some_and(|next_vpos| {
+                                next_vpos > 0 && next_vpos <= 4000 && curr_first_vpos > next_vpos
+                            });
+                        strict_heading_reset
+                            || delayed_heading_after_top_content_reset
+                            || bridged_reset
+                            || negative_wrap_heading_reset
+                            || bottom_heading_before_next_reset
+                    });
+
+                    if table_heading_reset
+                        || empty_bridge_heading_reset
+                        || real_heading_or_bridge_reset
+                    {
+                        variant_vpos_reset_break = true;
+                    }
+                }
+            }
+
+            // 저장된 vpos 충돌로 인코딩된 쪽 경계 — 앞뒤 문단이 모두 단 맨 위(vpos 0)를
+            // 주장하면 한/글이 그 사이에서 쪽을 넘긴 것이다. 넘침 사유가 아니어서
+            // rhwp 흐름으로는 재현되지 않으므로 저장값을 신뢰한다.
+            // 다단(단 경계에서 vpos 가 정상적으로 0 으로 되감김)과 어울림 밴드는 제외한다.
+            let stored_vpos_reset_break = !reconsider_synthetic_break
+                && st.col_count == 1
+                && wrap_around_cs < 0
+                && para.column_type == ColumnBreakType::None
+                && para_idx > 0
+                && paragraphs
+                    .get(para_idx - 1)
+                    .is_some_and(|prev| stored_vpos_top_collision(prev, para));
+
+            // [#1956] 명시적 쪽나누기 문단부터는 wrap 밴드 무효 — 새 쪽에는 anchor
+            // 개체가 없으므로 후속 문단을 옆에 흡수하면 안 된다 (typeset.rs 동형).
+            if (force_page_break || para_style_break) && wrap_around_cs >= 0 {
+                wrap_around_cs = -1;
+                wrap_around_sw = -1;
+                wrap_around_any_seg = false;
+            }
+
+            if (force_page_break
+                || para_style_break
+                || (variant_vpos_reset_break && !reconsider_synthetic_break)
+                || stored_vpos_reset_break)
+                && !st.current_items.is_empty()
+            {
+                self.process_page_break_with_storage(&mut st, storage)?;
+            }
+
+            // 저장 쪽 경계가 먼저 적용된 경우에도 새 쪽 앞의 빈 줄 감춤을
+            // 적용한다. 직전 overflow 검사만으로는 강제·저장 경계에서 시작한
+            // 빈 문단을 감지하지 못한다. 이미 감춘 표식은 쪽의 내용으로 세지
+            // 않으며, 구역 옵션이 켜진 경우에만 최대 두 줄까지 처리한다.
+            if hide_empty_line {
+                let current_page = st.pages.len();
+                if current_page != hidden_empty_page {
+                    hidden_empty_page = current_page;
+                    hidden_empty_lines = 0;
+                }
+                if hidden_empty_lines < 2
+                    && page_starts_with_hidden_empty_lines(
+                        para,
+                        &st.current_items,
+                        &hidden_empty_paras,
+                        source_context.stored_body_layout
+                            && has_two_suppressed_before(
+                                paragraphs,
+                                para_idx,
+                                super::super::px_to_hwpunit(st.layout.body_area.height, self.dpi),
+                            ),
+                        super::stored_ladder_keeps_empty_line(
+                            saved_vertical_ladder,
+                            para,
+                            paragraphs.get(para_idx + 1),
+                            para_styles,
+                            self.dpi,
+                        ),
+                    )
+                {
+                    hidden_empty_lines += 1;
+                    hidden_line_reflow_active = true;
+                    if !hidden_empty_paras.contains(&para_idx) {
+                        storage.insert_set(&mut hidden_empty_paras, para_idx)?;
+                    }
+                    para_height = 0.0;
+                }
             }
 
             // tac 표: 표 실측 높이 + 텍스트 줄 높이(th)로 판단 (Task #19)
@@ -268,17 +884,93 @@ impl Paginator {
             let fit_without_trail =
                 st.current_height + para_height_for_fit - trailing_tac_ls <= available_height + 0.5;
             let fit_with_trail = st.current_height + para_height_for_fit <= available_height + 0.5;
+
+            // 한컴은 페이지 하단의 빈 문단이 다음 보이는 문단의 vpos=0 재시작을
+            // 잇는 경우, 그 빈 문단만 단독 페이지로 만들지 않는다.
+            if !has_table
+                && (!st.current_items.is_empty() || !st.pages.is_empty())
+                && should_hide_page_bottom_empty_reset_bridge(
+                    para,
+                    paragraphs.get(para_idx + 1),
+                    body_height_hu_for_variant.max(crate::renderer::px_to_hwpunit(
+                        st.layout.body_area.height,
+                        self.dpi,
+                    )),
+                )
+            {
+                storage.insert_set(&mut hidden_empty_paras, para_idx)?;
+                continue;
+            }
+
             if !fit_with_trail
                 && !fit_without_trail
                 && !st.current_items.is_empty()
                 && has_table
                 && tac_table_count_for_flush <= 1
             {
-                st.advance_column_or_new_page();
+                st.advance_column_or_new_page_with_storage(storage)?;
             }
 
             // 페이지가 아직 없으면 생성
-            st.ensure_page();
+            st.ensure_page_with_storage(storage)?;
+
+            // TypesetEngine trailing empty guard 와 동일한 fallback 보호.
+            // 마지막 빈 문단이 직전 trailing line_spacing 때문에 안전 가용 높이 밖에서
+            // 단독 페이지로 밀리는 경우, 보이는 내용이 없으므로 현재 페이지에 흡수한다.
+            if para_idx + 1 == paragraphs.len()
+                && col_count == 1
+                && !has_table
+                && !st.current_items.is_empty()
+            {
+                let trimmed_empty = para
+                    .text
+                    .chars()
+                    .all(|c| c.is_control() || c.is_whitespace());
+                let is_empty_para = trimmed_empty && para.controls.is_empty();
+                if is_empty_para {
+                    let trailing_ls = para
+                        .line_segs
+                        .last()
+                        .filter(|seg| seg.line_spacing > 0)
+                        .map(|seg| crate::renderer::hwpunit_to_px(seg.line_spacing, self.dpi))
+                        .unwrap_or(0.0);
+                    let height_for_fit = (para_height - trailing_ls).max(0.0);
+                    let total_h = st.current_height + height_for_fit;
+                    let fit_fail_within_safety = total_h > available_height
+                        && total_h <= available_height + LAYOUT_DRIFT_SAFETY_PX;
+                    let prior_trailing_drift = st.current_height > available_height
+                        && st.current_height <= available_height + LAYOUT_DRIFT_SAFETY_PX + 0.5;
+                    let previous_item_is_empty_para = st
+                        .current_items
+                        .last()
+                        .and_then(|item| match item {
+                            PageItem::FullParagraph { para_index } => Some(*para_index),
+                            _ => None,
+                        })
+                        .and_then(|prev_idx| paragraphs.get(prev_idx))
+                        .map(|prev_para| {
+                            let trimmed_empty = prev_para
+                                .text
+                                .chars()
+                                .all(|c| c.is_control() || c.is_whitespace());
+                            trimmed_empty && prev_para.controls.is_empty()
+                        })
+                        .unwrap_or(false);
+                    if prior_trailing_drift && previous_item_is_empty_para {
+                        storage.insert_set(&mut hidden_empty_paras, para_idx)?;
+                        continue;
+                    }
+                    if fit_fail_within_safety {
+                        storage.push(
+                            &mut st.current_items,
+                            PageItem::FullParagraph {
+                                para_index: para_idx,
+                            },
+                        )?;
+                        continue;
+                    }
+                }
+            }
 
             // vpos 기준점 설정: 페이지 첫 문단
             if st.page_vpos_base.is_none() {
@@ -344,7 +1036,7 @@ impl Paginator {
                     .map(|s| s.segment_width as i32)
                     .unwrap_or(0);
                 let is_empty_para = para
-                    .text()
+                    .text
                     .chars()
                     .all(|ch| ch.is_whitespace() || ch == '\r' || ch == '\n')
                     && para.controls.is_empty();
@@ -354,40 +1046,48 @@ impl Paginator {
                 });
                 // sw=0인 어울림 표: 표가 전체 폭을 차지하므로
                 // 후속 빈 문단의 sw가 문서 본문 폭보다 현저히 작으면 어울림 문단
-                let body_w = (page_def.width as i32)
-                    - (page_def.margin_left as i32)
-                    - (page_def.margin_right as i32);
+                let body_w = page_def.layout_stored_body_width();
                 let sw0_match =
                     wrap_around_sw == 0 && is_empty_para && para_sw > 0 && para_sw < body_w / 2;
                 if para_cs == wrap_around_cs && para_sw == wrap_around_sw
-                    || (any_seg_matches && is_empty_para)
+                    || (any_seg_matches && (is_empty_para || wrap_around_any_seg))
                     || sw0_match
                 {
                     // 어울림 문단: 표 옆에 배치 — pagination에서 높이 소비 없이 기록
                     // (표가 이미 이 공간을 차지하고 있음)
-                    st.current_column_wrap_around_paras
-                        .push(super::WrapAroundPara {
+                    storage.push(
+                        &mut st.current_column_wrap_around_paras,
+                        super::WrapAroundPara {
                             para_index: para_idx,
                             table_para_index: wrap_around_table_para,
                             has_text: !is_empty_para,
-                        });
+                            start_line: 0,
+                            end_line: usize::MAX,
+                        },
+                    )?;
                     continue;
                 } else {
                     wrap_around_cs = -1;
                     wrap_around_sw = -1;
+                    wrap_around_any_seg = false;
                 }
             }
 
             // 비-표 문단 처리
             if !has_table {
-                self.paginate_text_lines(
+                self.paginate_text_lines_with_storage(
                     &mut st,
                     para_idx,
                     para,
                     measured,
                     para_height,
                     base_available_height,
-                );
+                    respect_vpos_reset,
+                    is_hwp3_variant,
+                    source_uses_inline_field_reset,
+                    hwp3_converted_missing_lineseg,
+                    storage,
+                )?;
             }
 
             // 표 문단의 높이 보정용
@@ -395,7 +1095,7 @@ impl Paginator {
             let page_count_before_controls = st.pages.len();
 
             // 인라인 컨트롤 감지 (표/도형/각주)
-            self.process_controls(
+            self.process_controls_with_storage(
                 &mut st,
                 para_idx,
                 para,
@@ -406,7 +1106,9 @@ impl Paginator {
                 base_available_height,
                 page_def,
                 height_before_controls,
-            );
+                tac_seg_width_fallback_hu,
+                storage,
+            )?;
 
             let page_changed = st.pages.len() != page_count_before_controls;
 
@@ -421,50 +1123,79 @@ impl Paginator {
                 }
             });
             // 비-TAC 어울림(text_wrap=0) 표: 후속 빈 문단의 cs를 기록
-            let has_non_tac_flow_table = para.controls.iter().any(|c| {
-                matches!(
-                    c,
-                    Control::Table(t)
-                        if !t.common.treat_as_char
-                            && !matches!(
-                                t.common.text_wrap,
-                                crate::model::shape::TextWrap::InFrontOfText
-                                    | crate::model::shape::TextWrap::BehindText
-                            )
-                )
-            });
-            let has_non_tac_square_flow_table = para.controls.iter().any(|c| {
-                matches!(
-                    c,
-                    Control::Table(t)
-                        if !t.common.treat_as_char
-                            && matches!(t.common.text_wrap, crate::model::shape::TextWrap::Square)
-                )
-            });
+            let has_non_tac_table = has_table && !has_tac_block_table;
             // 표 존재 시 플래그 설정 (vpos drift 보정용)
             // TAC/비-TAC 모두 layout의 vpos 보정과 drift를 만들 수 있음
             if has_table && !page_changed {
                 st.page_has_block_table = true;
             }
-            if has_non_tac_square_flow_table {
-                // 어울림 배치: 표의 LINE_SEG (cs, sw) 쌍과 동일한 후속 문단은
-                // 표 옆에 배치되므로 높이를 소비하지 않음
-                let body_w = (page_def.width as i32)
-                    - (page_def.margin_left as i32)
-                    - (page_def.margin_right as i32);
-                wrap_around_cs = para.line_segs.first().map(|s| s.column_start).unwrap_or(0);
-                wrap_around_sw = para
+            if has_non_tac_table {
+                let is_wrap_around = para.controls.iter().any(|c| {
+                    if let Control::Table(t) = c {
+                        matches!(t.common.text_wrap, crate::model::shape::TextWrap::Square)
+                    } else {
+                        false
+                    }
+                });
+                if is_wrap_around {
+                    // 어울림 배치: 표의 LINE_SEG (cs, sw) 쌍과 동일한 후속 문단은
+                    // 표 옆에 배치되므로 높이를 소비하지 않음
+                    let anchor_cs = para.line_segs.first().map(|s| s.column_start).unwrap_or(0);
+                    let anchor_sw = para
+                        .line_segs
+                        .first()
+                        .map(|s| s.segment_width as i32)
+                        .unwrap_or(0);
+                    // [#1956] 밴드 폭이 단 폭과 사실상 같으면(표가 본문 폭 이상 =
+                    // 옆 공간 없음) 후속 전체 폭 문단들이 전부 오매칭되므로 arming
+                    // 하지 않는다. sw=0 케이스는 기존 sw0_match 경로가 담당.
+                    let col_w_hu = st.layout.column_width_hu();
+                    let band_full_width = anchor_sw > 0 && (anchor_sw - col_w_hu).abs() < 3000;
+                    if !band_full_width {
+                        wrap_around_cs = anchor_cs;
+                        wrap_around_sw = anchor_sw;
+                        wrap_around_table_para = para_idx;
+                        wrap_around_any_seg = false;
+                    }
+                }
+            }
+            // 비-TAC Picture Square wrap (어울림 그림): TABLE wrap과 동일 메커니즘.
+            // lineseg가 이미지 존 전후로 분할되어 첫 seg cs=0 일 수 있으므로
+            // wrap_around_any_seg=true 로 any_seg_matches만으로 후속 문단 판정 허용.
+            let has_non_tac_pic_square = para.controls.iter().any(|c| {
+                let cm = match c {
+                    Control::Picture(p) => Some(&p.common),
+                    Control::Shape(s) => {
+                        if let crate::model::shape::ShapeObject::Picture(p) = s.as_ref() {
+                            Some(&p.common)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                cm.map(|cm| {
+                    !cm.treat_as_char
+                        && matches!(cm.text_wrap, crate::model::shape::TextWrap::Square)
+                })
+                .unwrap_or(false)
+            });
+            if has_non_tac_pic_square {
+                let anchor_cs = para.line_segs.first().map(|s| s.column_start).unwrap_or(0);
+                let anchor_sw = para
                     .line_segs
                     .first()
                     .map(|s| s.segment_width as i32)
                     .unwrap_or(0);
-                let has_horizontal_wrap_space =
-                    wrap_around_sw > 0 && wrap_around_sw + 1000 < body_w;
-                if has_horizontal_wrap_space {
+                // [#1956] 표와 동일한 전체 폭 밴드 가드 — 옆 공간이 없는 그림은
+                // 후속 문단을 옆으로 흘릴 수 없다.
+                let col_w_hu = st.layout.column_width_hu();
+                let band_full_width = anchor_sw > 0 && (anchor_sw - col_w_hu).abs() < 3000;
+                if (anchor_cs > 0 || anchor_sw > 0) && !band_full_width {
+                    wrap_around_cs = anchor_cs;
+                    wrap_around_sw = anchor_sw;
                     wrap_around_table_para = para_idx;
-                } else {
-                    wrap_around_cs = -1;
-                    wrap_around_sw = -1;
+                    wrap_around_any_seg = true;
                 }
             }
 
@@ -491,7 +1222,8 @@ impl Paginator {
                                         crate::renderer::hwpunit_to_px(seg.line_height, self.dpi);
                                     let mt_h =
                                         measured.get_table_height(para_idx, ci).unwrap_or(0.0);
-                                    let effective_h = seg_lh.max(mt_h);
+                                    let effective_h =
+                                        crate::renderer::tac_table_effective_height(seg_lh, mt_h);
                                     let ls = if seg.line_spacing > 0 {
                                         crate::renderer::hwpunit_to_px(seg.line_spacing, self.dpi)
                                     } else {
@@ -541,7 +1273,7 @@ impl Paginator {
                 } else {
                     para_height
                 };
-                if !has_non_tac_flow_table && height_added > cap {
+                if height_added > cap {
                     st.current_height = height_before_controls + cap;
                 }
 
@@ -568,13 +1300,15 @@ impl Paginator {
             }
         }
 
+        crate::diagnostics::perf_counters::record_typeset_paragraphs(paragraphs.len());
+
         // 마지막 남은 항목 처리
         if !st.current_items.is_empty() {
-            st.flush_column_always();
+            st.flush_column_always_with_storage(storage)?;
         }
 
         // 빈 문서인 경우 최소 1페이지 보장
-        st.ensure_page();
+        st.ensure_page_with_storage(storage)?;
 
         // 전체 어울림 리턴 문단 수집
         let mut all_wrap_around_paras = Vec::new();
@@ -584,85 +1318,40 @@ impl Paginator {
             }
         }
         // 페이지 번호 + 머리말/꼬리말 할당
-        Self::finalize_pages(
+        Self::finalize_pages_with_storage(
             &mut st.pages,
             &hf_entries,
             &page_number_pos,
-            &page_hides,
-            &new_page_numbers,
-            section_index,
-        );
-
-        PaginationResult {
+            paragraphs,
+            storage,
+        )?;
+        Ok(PaginationResult {
             pages: st.pages,
             wrap_around_paras: all_wrap_around_paras,
             hidden_empty_paras,
-        }
-    }
-
-    /// 머리말/꼬리말/쪽 번호 위치/새 번호 컨트롤 수집
-    fn collect_header_footer_controls(
-        paragraphs: &[Paragraph],
-        section_index: usize,
-    ) -> (
-        Vec<(usize, HeaderFooterRef, bool, HeaderFooterApply)>,
-        Option<crate::model::control::PageNumberPos>,
-        Vec<(usize, crate::model::control::PageHide)>,
-        Vec<(usize, u16)>,
-    ) {
-        let mut hf_entries: Vec<(usize, HeaderFooterRef, bool, HeaderFooterApply)> = Vec::new();
-        let mut page_number_pos: Option<crate::model::control::PageNumberPos> = None;
-        // (para_index, PageHide) — 각 PageHide가 속한 문단 인덱스
-        let mut page_hides: Vec<(usize, crate::model::control::PageHide)> = Vec::new();
-        let mut new_page_numbers: Vec<(usize, u16)> = Vec::new();
-
-        for (pi, para) in paragraphs.iter().enumerate() {
-            for (ci, ctrl) in para.controls.iter().enumerate() {
-                match ctrl {
-                    Control::Header(h) => {
-                        let r = HeaderFooterRef {
-                            para_index: pi,
-                            control_index: ci,
-                            source_section_index: section_index,
-                        };
-                        hf_entries.push((pi, r, true, h.apply_to));
-                    }
-                    Control::Footer(f) => {
-                        let r = HeaderFooterRef {
-                            para_index: pi,
-                            control_index: ci,
-                            source_section_index: section_index,
-                        };
-                        hf_entries.push((pi, r, false, f.apply_to));
-                    }
-                    Control::PageHide(ph) => {
-                        page_hides.push((pi, ph.clone()));
-                    }
-                    Control::PageNumberPos(pnp) => {
-                        page_number_pos = Some(pnp.clone());
-                    }
-                    Control::NewNumber(nn) => {
-                        if nn.number_type == crate::model::control::AutoNumberType::Page {
-                            new_page_numbers.push((pi, nn.number));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        (hf_entries, page_number_pos, page_hides, new_page_numbers)
+            pre_emitted_host_paras: std::collections::HashSet::new(),
+            pre_emitted_host_heights: std::collections::HashMap::new(),
+            pre_emitted_host_content_heights: std::collections::HashMap::new(),
+            endnotes: Vec::new(),
+            endnote_paragraphs: Vec::new(),
+            endnote_para_sources: Vec::new(),
+            endnote_measured_tables: Vec::new(),
+            endnote_between_notes_hu: 0,
+            endnote_separator_above_hu: 0,
+            endnote_separator_below_hu: 0,
+        })
     }
 
     /// 다단 나누기 처리
-    fn process_multicolumn_break(
+    fn process_multicolumn_break_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
         paragraphs: &[Paragraph],
         page_def: &PageDef,
-    ) {
-        st.flush_column();
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        st.flush_column_with_storage(storage)?;
 
         // 이전 존의 높이를 zone_y_offset에 누적
         let vpos_zone_height = if para_idx > 0 {
@@ -694,26 +1383,41 @@ impl Paginator {
         for ctrl in &paragraphs[para_idx].controls {
             if let Control::ColumnDef(cd) = ctrl {
                 st.col_count = cd.column_count.max(1);
-                let new_layout = PageLayoutInfo::from_page_def(page_def, cd, self.dpi);
-                st.current_zone_layout = Some(new_layout.clone());
+                let new_layout =
+                    PageLayoutInfo::from_page_def_with_storage(page_def, cd, self.dpi, storage)?;
+                st.current_zone_layout = Some(crate::storage::try_clone(&new_layout, storage)?);
                 st.layout = new_layout;
                 break;
             }
         }
+
+        Ok(())
     }
 
     /// 단 나누기 처리
-    fn process_column_break(&self, st: &mut PaginationState) {
-        st.advance_column_or_new_page();
+    fn process_column_break_with_storage<S: crate::storage::Storage>(
+        &self,
+        st: &mut PaginationState,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        st.advance_column_or_new_page_with_storage(storage)?;
+
+        Ok(())
     }
 
     /// 쪽 나누기 처리
-    fn process_page_break(&self, st: &mut PaginationState) {
-        st.force_new_page();
+    fn process_page_break_with_storage<S: crate::storage::Storage>(
+        &self,
+        st: &mut PaginationState,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        st.force_new_page_with_storage(storage)?;
+
+        Ok(())
     }
 
     /// 비-표 문단의 줄 단위 분할
-    fn paginate_text_lines(
+    fn paginate_text_lines_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -721,26 +1425,95 @@ impl Paginator {
         measured: &MeasuredSection,
         para_height: f64,
         base_available_height: f64,
-    ) {
+        respect_vpos_reset: bool,
+        is_hwp3_variant: bool,
+        source_uses_inline_field_reset: bool,
+        hwp3_converted_missing_lineseg: bool,
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let available_now = st.available_height();
 
+        let line_count_for_break = measured
+            .get_measured_paragraph(para_idx)
+            .map(|mp| mp.line_heights.len())
+            .unwrap_or(para.line_segs.len());
+
+        // LINE_SEG vpos-reset 강제 분리 지점 검출 (line>0 && vertical_pos==0)
+        // 옵션 on + multicolumn이 아닌 경우에만 적용. multicolumn은 column-break 메커니즘 우선.
+        let forced_breaks: Vec<usize> = if respect_vpos_reset {
+            let mut breaks: Vec<usize> = storage.collect(
+                para.line_segs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, ls)| *i > 0 && ls.vertical_pos == 0)
+                    .map(|(i, _)| i),
+            )?;
+            if let Some(line) = internal_vpos_page_break_line(
+                para,
+                line_count_for_break,
+                st.layout.body_area.height,
+                self.dpi,
+            ) {
+                if !breaks.contains(&line) {
+                    storage.push(&mut breaks, line)?;
+                }
+            }
+            if let Some(line) = missing_lineseg_trailing_line_break(
+                para,
+                line_count_for_break,
+                st.current_height,
+                available_now,
+                measured
+                    .get_measured_paragraph(para_idx)
+                    .and_then(|paragraph| paragraph.line_spacings.last())
+                    .copied()
+                    .unwrap_or(0.0),
+                source_uses_inline_field_reset,
+                hwp3_converted_missing_lineseg,
+            ) {
+                if !breaks.contains(&line) {
+                    storage.push(&mut breaks, line)?;
+                }
+            }
+            breaks.sort_unstable();
+            breaks
+        } else {
+            Vec::new()
+        };
+
         // 다단 레이아웃에서 문단 내 단 경계 감지
-        let col_breaks =
-            if st.col_count > 1 && st.current_column == 0 && st.on_first_multicolumn_page {
-                Self::detect_column_breaks_in_paragraph(para)
-            } else {
-                vec![0]
-            };
+        // [Task #459] on_first_multicolumn_page 가드 제거: 다단 구역이 여러 페이지에 걸칠 때
+        // 후속 페이지에서도 LINE_SEG vpos-reset 으로 인코딩된 단 경계를 인식해야 함.
+        // [Task #2320] current_column == 0 가드 제거: 마지막 단에서 시작하는 문단의
+        // 문단 내 vpos 되감김은 "다음 페이지 단 0 으로 계속"의 쪽 경계 인코딩이다.
+        // 되감김 없는 문단은 breaks=[0] 으로 기존 경로 그대로 흐른다. 분할의 단/쪽
+        // 진행은 advance_column_or_new_page 가 처리한다.
+        let col_breaks = if st.col_count > 1 {
+            Self::detect_column_breaks_in_paragraph(para)
+        } else {
+            storage.collect([0])?
+        };
 
         if col_breaks.len() > 1 {
-            self.paginate_multicolumn_paragraph(
+            self.paginate_multicolumn_paragraph_with_storage(
                 st,
                 para_idx,
                 para,
                 measured,
                 para_height,
                 &col_breaks,
-            );
+                storage,
+            )?;
+        } else if !forced_breaks.is_empty() {
+            self.paginate_with_forced_breaks_with_storage(
+                st,
+                para_idx,
+                para,
+                measured,
+                &forced_breaks,
+                base_available_height,
+                storage,
+            )?;
         } else if {
             // 문단 적합성 검사: trailing line_spacing 제외
             let trailing_ls = para
@@ -762,12 +1535,22 @@ impl Paginator {
                 trailing_ls
             };
             // 부동소수점 누적 오차 허용 (0.5px ≈ 0.13mm)
-            st.current_height + (para_height - effective_trailing) <= available_now + 0.5
+            let advance_fits =
+                st.current_height + (para_height - effective_trailing) <= available_now + 0.5;
+            let page_vpos_base = st.page_vpos_base.unwrap_or(0);
+            let text_box_fits = !para.line_segs.is_empty()
+                && !st.current_items.is_empty()
+                && single_line_text_box_bottom_px(para, page_vpos_base, self.dpi)
+                    .is_some_and(|bottom| bottom <= available_now + 0.5);
+            advance_fits || text_box_fits
         } {
             // 문단 전체가 현재 페이지에 들어감
-            st.current_items.push(PageItem::FullParagraph {
-                para_index: para_idx,
-            });
+            storage.push(
+                &mut st.current_items,
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+            )?;
             st.current_height += para_height;
         } else if let Some(mp) = measured.get_measured_paragraph(para_idx) {
             // 문단이 페이지를 초과 → 줄 단위 분할
@@ -776,9 +1559,12 @@ impl Paginator {
             let sp_after = mp.spacing_after;
 
             if line_count == 0 {
-                st.current_items.push(PageItem::FullParagraph {
-                    para_index: para_idx,
-                });
+                storage.push(
+                    &mut st.current_items,
+                    PageItem::FullParagraph {
+                        para_index: para_idx,
+                    },
+                )?;
                 st.current_height += para_height;
             } else {
                 // 남은 공간이 없거나 첫 줄도 못 넣으면 플러시
@@ -787,7 +1573,7 @@ impl Paginator {
                 if (st.current_height >= available_now || remaining_for_lines < first_line_h)
                     && !st.current_items.is_empty()
                 {
-                    st.advance_column_or_new_page();
+                    st.advance_column_or_new_page_with_storage(storage)?;
                 }
 
                 // 줄 단위 분할 루프
@@ -852,12 +1638,15 @@ impl Paginator {
                             cumulative
                         };
                         if overflow_threshold > avail_for_lines && !st.current_items.is_empty() {
-                            st.advance_column_or_new_page();
+                            st.advance_column_or_new_page_with_storage(storage)?;
                             continue;
                         }
-                        st.current_items.push(PageItem::FullParagraph {
-                            para_index: para_idx,
-                        });
+                        storage.push(
+                            &mut st.current_items,
+                            PageItem::FullParagraph {
+                                para_index: para_idx,
+                            },
+                        )?;
                         // vpos 기준점: 페이지 분할 후 FP으로 배치된 경우
                         if st.page_vpos_base.is_none() {
                             if let Some(seg) = para.line_segs.first() {
@@ -865,11 +1654,14 @@ impl Paginator {
                             }
                         }
                     } else {
-                        st.current_items.push(PageItem::PartialParagraph {
-                            para_index: para_idx,
-                            start_line: cursor_line,
-                            end_line,
-                        });
+                        storage.push(
+                            &mut st.current_items,
+                            PageItem::PartialParagraph {
+                                para_index: para_idx,
+                                start_line: cursor_line,
+                                end_line,
+                            },
+                        )?;
                         // vpos 기준점: 페이지 분할 후 PP로 배치된 경우
                         if st.page_vpos_base.is_none() {
                             if let Some(seg) = para.line_segs.get(cursor_line) {
@@ -884,7 +1676,7 @@ impl Paginator {
                     }
 
                     // 나머지 줄 → 다음 단 또는 새 페이지
-                    st.advance_column_or_new_page();
+                    st.advance_column_or_new_page_with_storage(storage)?;
                     cursor_line = end_line;
 
                     // 새 페이지 시작 시 vpos 기준점 설정 (분할 시작 줄 기준)
@@ -898,15 +1690,193 @@ impl Paginator {
             }
         } else {
             // MeasuredParagraph 없음 (fallback)
-            st.current_items.push(PageItem::FullParagraph {
-                para_index: para_idx,
-            });
+            storage.push(
+                &mut st.current_items,
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+            )?;
             st.current_height += para_height;
         }
+
+        Ok(())
+    }
+
+    /// LINE_SEG vpos-reset에 의한 강제 분리 처리.
+    ///
+    /// HWP 파일이 LINE_SEG.vertical_pos=0 으로 표시한 단/페이지 경계를 존중하여,
+    /// 문단을 forced_breaks 위치에서 PartialParagraph로 분리하고 단/페이지를 진행한다.
+    ///
+    /// 각 세그먼트가 단일 단/페이지를 초과할 경우 자연 줄 분할로 fallback.
+    fn paginate_with_forced_breaks_with_storage<S: crate::storage::Storage>(
+        &self,
+        st: &mut PaginationState,
+        para_idx: usize,
+        para: &Paragraph,
+        measured: &MeasuredSection,
+        forced_breaks: &[usize],
+        base_available_height: f64,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        let Some(mp) = measured.get_measured_paragraph(para_idx) else {
+            // 측정 정보 없음 → fallback FullParagraph
+            storage.push(
+                &mut st.current_items,
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+            )?;
+            return Ok(());
+        };
+
+        let line_count = mp.line_heights.len();
+        if line_count == 0 {
+            storage.push(
+                &mut st.current_items,
+                PageItem::FullParagraph {
+                    para_index: para_idx,
+                },
+            )?;
+            return Ok(());
+        }
+
+        let sp_before = mp.spacing_before;
+        let sp_after = mp.spacing_after;
+
+        // 세그먼트 경계: [0, fb1, fb2, ..., line_count]
+        let mut boundaries: Vec<usize> = storage.collect([0])?;
+        storage.extend(
+            &mut boundaries,
+            forced_breaks
+                .iter()
+                .copied()
+                .filter(|&b| b > 0 && b < line_count),
+        )?;
+        storage.push(&mut boundaries, line_count)?;
+        boundaries.dedup();
+
+        for win_idx in 0..boundaries.len() - 1 {
+            let seg_start = boundaries[win_idx];
+            let seg_end = boundaries[win_idx + 1];
+            if seg_start >= seg_end {
+                continue;
+            }
+            let is_last_segment = win_idx + 2 == boundaries.len();
+
+            // 세그먼트 줄 단위 배치 (자연 분할 + forced break 결합)
+            let mut cursor_line = seg_start;
+            while cursor_line < seg_end {
+                let fn_margin = if st.current_footnote_height > 0.0 {
+                    st.footnote_safety_margin
+                } else {
+                    0.0
+                };
+                let page_avail = if cursor_line == seg_start && win_idx == 0 {
+                    (base_available_height
+                        - st.current_footnote_height
+                        - fn_margin
+                        - st.current_height
+                        - st.current_zone_y_offset)
+                        .max(0.0)
+                } else {
+                    base_available_height
+                };
+
+                let sp_b = if cursor_line == 0 { sp_before } else { 0.0 };
+                let avail_for_lines = (page_avail - sp_b).max(0.0);
+
+                // 세그먼트 안에서만 줄 누적 (seg_end 초과 금지)
+                // [Task #643] 마지막 줄은 자체 line_height 만 차지 (트레일링 line_spacing 제외)
+                // 트레일링 ls 는 다음 줄/문단으로의 간격이며, 세그먼트 마지막 줄에는 불필요.
+                let mut cumulative = 0.0;
+                let mut end_line = cursor_line;
+                for li in cursor_line..seg_end {
+                    let content_h = mp.line_heights[li];
+                    if cumulative + content_h > avail_for_lines && li > cursor_line {
+                        break;
+                    }
+                    cumulative += if li + 1 < seg_end {
+                        mp.line_advance(li)
+                    } else {
+                        mp.line_heights[li]
+                    };
+                    end_line = li + 1;
+                }
+                if end_line <= cursor_line {
+                    end_line = cursor_line + 1;
+                }
+
+                // [Task #643] part_line_height 도 동일 산식: 마지막 줄은 lh 만
+                let part_line_height: f64 = if end_line > cursor_line {
+                    let advances = mp.line_advances_sum(cursor_line..end_line.saturating_sub(1));
+                    let last_lh = mp.line_heights.get(end_line - 1).copied().unwrap_or(0.0);
+                    advances + last_lh
+                } else {
+                    0.0
+                };
+                let part_sp_after = if end_line >= line_count {
+                    sp_after
+                } else {
+                    0.0
+                };
+                let part_height = sp_b + part_line_height + part_sp_after;
+
+                // 첫 줄도 안 들어가면 단/페이지 진행 후 재시도
+                let first_line_h = mp.line_heights.get(cursor_line).copied().unwrap_or(0.0);
+                let remaining_for_lines = (st.available_height() - st.current_height).max(0.0);
+                if (st.current_height >= st.available_height()
+                    || remaining_for_lines < first_line_h)
+                    && !st.current_items.is_empty()
+                {
+                    st.advance_column_or_new_page_with_storage(storage)?;
+                    continue;
+                }
+
+                // 세그먼트 전체가 한 번에 배치되었고 문단 전체이면 FullParagraph
+                if cursor_line == 0 && end_line >= line_count {
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::FullParagraph {
+                            para_index: para_idx,
+                        },
+                    )?;
+                } else {
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::PartialParagraph {
+                            para_index: para_idx,
+                            start_line: cursor_line,
+                            end_line,
+                        },
+                    )?;
+                }
+
+                if st.page_vpos_base.is_none() {
+                    if let Some(seg) = para.line_segs.get(cursor_line) {
+                        st.page_vpos_base = Some(seg.vertical_pos);
+                    }
+                }
+                st.current_height += part_height;
+
+                cursor_line = end_line;
+
+                if cursor_line < seg_end {
+                    // 세그먼트 내부 자연 분할 → 다음 단/페이지
+                    st.advance_column_or_new_page_with_storage(storage)?;
+                }
+            }
+
+            // 세그먼트 종료 시점이 마지막이 아니면 강제 분리 (vpos-reset)
+            if !is_last_segment {
+                st.advance_column_or_new_page_with_storage(storage)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// 다단 문단의 단별 PartialParagraph 분할
-    fn paginate_multicolumn_paragraph(
+    fn paginate_multicolumn_paragraph_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -914,7 +1884,8 @@ impl Paginator {
         measured: &MeasuredSection,
         para_height: f64,
         col_breaks: &[usize],
-    ) {
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let line_count = para.line_segs.len();
         let measured_line_count = measured
             .get_measured_paragraph(para_idx)
@@ -940,27 +1911,35 @@ impl Paginator {
             };
 
             if break_start == 0 && break_end == line_count {
-                st.current_items.push(PageItem::FullParagraph {
-                    para_index: para_idx,
-                });
+                storage.push(
+                    &mut st.current_items,
+                    PageItem::FullParagraph {
+                        para_index: para_idx,
+                    },
+                )?;
             } else {
-                st.current_items.push(PageItem::PartialParagraph {
-                    para_index: para_idx,
-                    start_line: break_start,
-                    end_line: break_end,
-                });
+                storage.push(
+                    &mut st.current_items,
+                    PageItem::PartialParagraph {
+                        para_index: para_idx,
+                        start_line: break_start,
+                        end_line: break_end,
+                    },
+                )?;
             }
             st.current_height += part_height;
 
             // 마지막 부분이 아니면 다음 단으로 이동
             if bi + 1 < col_breaks.len() {
-                st.advance_column_or_new_page();
+                st.advance_column_or_new_page_with_storage(storage)?;
             }
         }
+
+        Ok(())
     }
 
     /// 인라인 컨트롤 처리 (표/도형/각주)
-    fn process_controls(
+    fn process_controls_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -972,20 +1951,40 @@ impl Paginator {
         base_available_height: f64,
         page_def: &PageDef,
         para_start_height: f64,
-    ) {
+        tac_seg_width_fallback_hu: i32,
+        storage: &S,
+    ) -> Result<(), S::Error> {
         for (ctrl_idx, ctrl) in para.controls.iter().enumerate() {
             match ctrl {
                 Control::Table(table) => {
-                    // 글앞으로 / 글뒤로: Shape처럼 취급 — 공간 차지 없음
-                    if matches!(
-                        table.common.text_wrap,
-                        crate::model::shape::TextWrap::InFrontOfText
-                            | crate::model::shape::TextWrap::BehindText
-                    ) {
-                        st.current_items.push(PageItem::Shape {
-                            para_index: para_idx,
-                            control_index: ctrl_idx,
-                        });
+                    // 글앞으로 / 글뒤로: Shape처럼 취급 — 공간 차지 없음.
+                    // 단, treat_as_char(글자처럼 취급) 표는 인라인이므로 wrap 설정과
+                    // 무관하게 높이를 예약해야 한다(한컴 의미론). #1995: 전체폭 단일셀
+                    // 콜아웃 박스가 글앞으로로 저장돼도 흐름 높이를 차지해야 후속
+                    // 문단이 박스 위로 겹치지 않는다.
+                    //
+                    // 글앞으로 / 글뒤로: Shape처럼 취급 — 공간 차지 없음.
+                    // 단, treat_as_char(글자처럼 취급) 표는 인라인이므로 wrap 설정과
+                    // 무관하게 높이를 예약해야 한다(한컴 의미론). #1995: 전체폭 단일셀
+                    // 콜아웃 박스가 글앞으로로 저장돼도 흐름 높이를 차지해야 후속
+                    // 문단이 박스 위로 겹치지 않는다.
+                    //
+                    // [#6366] 쪽수 경로는 TypesetEngine (#703 단축)이다. 여기
+                    // Paginator 에 flowWithText 를 넓게 열면 #5918 쪽수가 는다.
+                    if !table.common.treat_as_char
+                        && matches!(
+                            table.common.text_wrap,
+                            crate::model::shape::TextWrap::InFrontOfText
+                                | crate::model::shape::TextWrap::BehindText
+                        )
+                    {
+                        storage.push(
+                            &mut st.current_items,
+                            PageItem::Shape {
+                                para_index: para_idx,
+                                control_index: ctrl_idx,
+                            },
+                        )?;
                         continue;
                     }
                     // 페이지 하단/중앙 고정 비-TAC 표 (vert=Page/Paper + Bottom/Center):
@@ -1006,25 +2005,31 @@ impl Paginator {
                                 | crate::model::shape::VertAlign::Center
                         )
                     {
-                        st.current_items.push(PageItem::Table {
-                            para_index: para_idx,
-                            control_index: ctrl_idx,
-                        });
+                        storage.push(
+                            &mut st.current_items,
+                            PageItem::Table {
+                                para_index: para_idx,
+                                control_index: ctrl_idx,
+                            },
+                        )?;
                         continue;
                     }
                     // treat_as_char 표: 인라인이면 skip
                     if table.common.treat_as_char {
-                        let seg_w = para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
-                        if crate::renderer::height_measurer::is_tac_table_inline(
-                            table,
-                            seg_w,
-                            &para.text(),
-                            &para.controls,
+                        let raw_seg_w =
+                            para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
+                        let seg_w = if raw_seg_w > 0 {
+                            raw_seg_w
+                        } else {
+                            tac_seg_width_fallback_hu.max(0)
+                        };
+                        if crate::renderer::height_measurer::is_tac_table_inline_in_para(
+                            table, seg_w, para,
                         ) {
                             continue;
                         }
                     }
-                    self.paginate_table_control(
+                    self.paginate_table_control_with_storage(
                         st,
                         para_idx,
                         ctrl_idx,
@@ -1035,42 +2040,81 @@ impl Paginator {
                         para_height_for_fit,
                         base_available_height,
                         para_start_height,
-                    );
+                        storage,
+                    )?;
                 }
                 Control::Shape(shape_obj) => {
-                    st.current_items.push(PageItem::Shape {
+                    // [Issue #476/#4092] treat_as_char 그림/도형은 박스가 속한 line 이 라우팅된 페이지/단에 등록.
+                    // paragraph 가 페이지 분할되면 process_controls 시점에 st.current_items 는 마지막
+                    // 페이지 상태이므로, 그대로 push 하면 박스가 잘못된 페이지에 떠 있게 된다.
+                    let routed = if super::is_routable_treat_as_char_picture_or_shape(ctrl) {
+                        super::find_inline_control_target_page_with_storage(
+                            &st.pages,
+                            &st.current_items,
+                            para_idx,
+                            ctrl_idx,
+                            para,
+                            storage,
+                        )?
+                    } else {
+                        None
+                    };
+                    let item = PageItem::Shape {
                         para_index: para_idx,
                         control_index: ctrl_idx,
-                    });
-                    // 글상자 내 각주 수집
-                    if let Some(text_box) = shape_obj.drawing().and_then(|d| d.text_box.as_ref()) {
-                        for (tp_idx, tp) in text_box.paragraphs.iter().enumerate() {
-                            for (tc_idx, tc) in tp.controls.iter().enumerate() {
-                                if let Control::Footnote(fn_ctrl) = tc {
-                                    if let Some(page) = st.pages.last_mut() {
-                                        page.footnotes.push(FootnoteRef {
-                                            number: fn_ctrl.number,
-                                            source: FootnoteSource::ShapeTextBox {
-                                                para_index: para_idx,
-                                                shape_control_index: ctrl_idx,
-                                                tb_para_index: tp_idx,
-                                                tb_control_index: tc_idx,
-                                            },
-                                        });
-                                        let fn_height =
-                                            measurer.estimate_single_footnote_height(&fn_ctrl);
-                                        st.add_footnote_height(fn_height);
-                                    }
+                    };
+                    match routed {
+                        Some((page_idx, col_idx)) => {
+                            // 이전 페이지의 해당 단 items 에 직접 push
+                            if let Some(page) = st.pages.get_mut(page_idx) {
+                                if let Some(col) = page.column_contents.get_mut(col_idx) {
+                                    storage.push(&mut col.items, item)?;
+                                } else {
+                                    storage.push(&mut st.current_items, item)?;
                                 }
+                            } else {
+                                storage.push(&mut st.current_items, item)?;
                             }
                         }
+                        None => {
+                            storage.push(&mut st.current_items, item)?;
+                        }
                     }
+                    super::visit_shape_textbox_footnotes(
+                        shape_obj,
+                        |textbox_index, tb_para_index, tb_control_index, note| {
+                            if let Some(page) = st.pages.last_mut() {
+                                storage.push(
+                                    &mut page.footnotes,
+                                    FootnoteRef {
+                                        column_index: st.current_column,
+                                        number: note.number,
+                                        source: FootnoteSource::ShapeTextBox {
+                                            para_index: para_idx,
+                                            shape_control_index: ctrl_idx,
+                                            textbox_index,
+                                            tb_para_index,
+                                            tb_control_index,
+                                        },
+                                        fragment: None,
+                                    },
+                                )?;
+                                st.add_footnote_height(super::estimate_footnote_note_height(
+                                    note, self.dpi,
+                                ));
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
                 Control::Picture(pic) => {
-                    st.current_items.push(PageItem::Shape {
-                        para_index: para_idx,
-                        control_index: ctrl_idx,
-                    });
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::Shape {
+                            para_index: para_idx,
+                            control_index: ctrl_idx,
+                        },
+                    )?;
                     // 비-TAC 그림: 본문 공간을 차지하는 배치이면 높이 추가 (Task #10)
                     if !pic.common.treat_as_char
                         && matches!(
@@ -1091,31 +2135,41 @@ impl Paginator {
                     }
                 }
                 Control::Equation(_) => {
-                    st.current_items.push(PageItem::Shape {
-                        para_index: para_idx,
-                        control_index: ctrl_idx,
-                    });
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::Shape {
+                            para_index: para_idx,
+                            control_index: ctrl_idx,
+                        },
+                    )?;
                 }
                 Control::Footnote(fn_ctrl) => {
                     if let Some(page) = st.pages.last_mut() {
-                        page.footnotes.push(FootnoteRef {
-                            number: fn_ctrl.number,
-                            source: FootnoteSource::Body {
-                                para_index: para_idx,
-                                control_index: ctrl_idx,
+                        storage.push(
+                            &mut page.footnotes,
+                            FootnoteRef {
+                                column_index: st.current_column,
+                                number: fn_ctrl.number,
+                                source: FootnoteSource::Body {
+                                    para_index: para_idx,
+                                    control_index: ctrl_idx,
+                                },
+                                fragment: None,
                             },
-                        });
-                        let fn_height = measurer.estimate_single_footnote_height(fn_ctrl);
+                        )?;
+                        let fn_height = super::estimate_footnote_note_height(fn_ctrl, self.dpi);
                         st.add_footnote_height(fn_height);
                     }
                 }
                 _ => {}
             }
         }
+
+        Ok(())
     }
 
     /// 표 페이지 분할
-    fn paginate_table_control(
+    fn paginate_table_control_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -1127,67 +2181,58 @@ impl Paginator {
         para_height_for_fit: f64,
         base_available_height: f64,
         para_start_height: f64,
-    ) {
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let table = if let Control::Table(t) = &para.controls[ctrl_idx] {
             t
         } else {
-            return;
+            return Ok(());
         };
         let measured_table = measured.get_measured_table(para_idx, ctrl_idx);
         // 표 본체 높이 (캡션 제외 — 캡션은 host_spacing/caption_overhead에서 별도 처리)
-        let effective_height = measured_table
-            .map(|mt| {
-                let cap_h = mt.caption_height;
-                let cap_s = if cap_h > 0.0 {
-                    table
-                        .caption
-                        .as_ref()
-                        .map(|c| crate::renderer::hwpunit_to_px(c.spacing as i32, self.dpi))
-                        .unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                mt.total_height - cap_h - cap_s
-            })
-            .unwrap_or_else(|| {
-                let row_count = table.row_count as usize;
-                let mut row_heights = vec![0.0f64; row_count];
-                for cell in &table.cells {
-                    if cell.row_span == 1 && (cell.row as usize) < row_count {
-                        let h = crate::renderer::hwpunit_to_px(cell.height as i32, self.dpi);
-                        if h > row_heights[cell.row as usize] {
-                            row_heights[cell.row as usize] = h;
-                        }
-                    }
-                }
-                let table_height: f64 = row_heights.iter().sum();
-                if table_height > 0.0 {
-                    table_height
-                } else {
-                    crate::renderer::hwpunit_to_px(1000, self.dpi)
-                }
-            });
-
-        // 표 내 각주 높이 사전 계산
-        let mut table_footnote_height = 0.0;
-        let mut table_has_footnotes = false;
-        for cell in &table.cells {
-            for cp in &cell.paragraphs {
-                for cc in &cp.controls {
-                    if let Control::Footnote(fn_ctrl) = cc {
-                        let fn_height = measurer.estimate_single_footnote_height(fn_ctrl);
-                        if !table_has_footnotes && st.is_first_footnote_on_page {
-                            table_footnote_height += st.footnote_separator_overhead;
-                        }
-                        table_footnote_height += fn_height;
-                        table_has_footnotes = true;
+        let effective_height = if let Some(mt) = measured_table {
+            let cap_h = mt.caption_height;
+            let cap_s = if cap_h > 0.0 {
+                table
+                    .caption
+                    .as_ref()
+                    .map(|c| crate::renderer::hwpunit_to_px(c.spacing as i32, self.dpi))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            mt.total_height - cap_h - cap_s
+        } else {
+            let row_count = table.row_count as usize;
+            let mut row_heights = storage.filled(row_count, 0.0f64)?;
+            for cell in &table.cells {
+                if cell.row_span == 1 && (cell.row as usize) < row_count {
+                    let h = crate::renderer::hwpunit_to_px(cell.height as i32, self.dpi);
+                    if h > row_heights[cell.row as usize] {
+                        row_heights[cell.row as usize] = h;
                     }
                 }
             }
+            let table_height: f64 = row_heights.iter().sum();
+            if table_height > 0.0 {
+                table_height
+            } else {
+                crate::renderer::hwpunit_to_px(1000, self.dpi)
+            }
+        };
+
+        // 표 내 각주 높이 사전 계산
+        let mut table_footnote_height = 0.0;
+        let table_notes = super::table_cell_footnotes_with_storage(table, storage)?;
+        let table_footnote_count = table_notes.len();
+        for (_, fn_ctrl) in &table_notes {
+            let fn_height = super::estimate_footnote_note_height(fn_ctrl, self.dpi);
+            table_footnote_height += fn_height;
         }
 
         // 현재 사용 가능한 높이
-        let total_footnote = st.current_footnote_height + table_footnote_height;
+        let total_footnote =
+            st.projected_footnote_height(table_footnote_height, table_footnote_count);
         let table_margin = if total_footnote > 0.0 {
             st.footnote_safety_margin
         } else {
@@ -1348,19 +2393,20 @@ impl Paginator {
                 table.common.vert_rel_to,
                 crate::model::shape::VertRelTo::Para
             )
-            && table.common.vertical_offset > 0
+            && Self::get_table_vertical_offset(table) > 0
         {
             let v_off =
-                crate::renderer::hwpunit_to_px(table.common.vertical_offset as i32, self.dpi);
+                crate::renderer::hwpunit_to_px(Self::get_table_vertical_offset(table), self.dpi);
             // 표의 절대 하단 y = 문단 시작 y + vert_offset + 표 높이
             // 피트 판단식: current_height + effective_table_height <= available
             // 이를 만족하도록 effective_table_height = abs_bottom - current_height
-            let abs_bottom = para_start_height
-                + v_off
-                + effective_height
-                + host_spacing
-                + caption_extra_for_current;
-            (abs_bottom - st.current_height).max(effective_height + host_spacing)
+            let abs_bottom = para_start_height + v_off + effective_height + host_spacing;
+            if abs_bottom <= base_available_height + 0.5 {
+                // 표가 body 범위 내에 완전히 들어옴 → flow height 기여 없음
+                0.0
+            } else {
+                (abs_bottom - st.current_height).max(effective_height + host_spacing)
+            }
         } else {
             table_total_height
         };
@@ -1369,7 +2415,7 @@ impl Paginator {
         // 표가 현재 페이지에 전체 들어가는지 확인
         // 텍스트 문단과 동일한 0.5px 부동소수점 톨러런스 적용
         if st.current_height + effective_table_height <= table_available_height + 0.5 {
-            self.place_table_fits(
+            self.place_table_fits_with_storage(
                 st,
                 para_idx,
                 ctrl_idx,
@@ -1383,13 +2429,14 @@ impl Paginator {
                 para_start_height,
                 effective_height,
                 caption_extra_for_current,
-            );
+                storage,
+            )?;
         } else if is_tac_table {
             // 글자처럼 취급 표: 페이지에 걸치지 않고 통째로 다음 페이지로 이동
             if !st.current_items.is_empty() {
-                st.advance_column_or_new_page();
+                st.advance_column_or_new_page_with_storage(storage)?;
             }
-            self.place_table_fits(
+            self.place_table_fits_with_storage(
                 st,
                 para_idx,
                 ctrl_idx,
@@ -1403,10 +2450,11 @@ impl Paginator {
                 para_start_height,
                 effective_height,
                 caption_extra_for_current,
-            );
+                storage,
+            )?;
         } else if let Some(mt) = measured_table {
             // 비-TAC 표: 행 단위 분할
-            self.split_table_rows(
+            self.split_table_rows_with_storage(
                 st,
                 para_idx,
                 ctrl_idx,
@@ -1420,46 +2468,47 @@ impl Paginator {
                 host_spacing,
                 spacing_before_px,
                 is_tac_table,
-            );
+                storage,
+            )?;
         } else {
             // MeasuredTable 없으면 기존 방식 (전체 배치)
             if !st.current_items.is_empty() {
-                st.advance_column_or_new_page();
+                st.advance_column_or_new_page_with_storage(storage)?;
             }
-            st.current_items.push(PageItem::Table {
-                para_index: para_idx,
-                control_index: ctrl_idx,
-            });
+            storage.push(
+                &mut st.current_items,
+                PageItem::Table {
+                    para_index: para_idx,
+                    control_index: ctrl_idx,
+                },
+            )?;
             st.current_height += effective_height;
         }
 
         // 표 셀 내 각주 수집
-        for (cell_idx, cell) in table.cells.iter().enumerate() {
-            for (cp_idx, cp) in cell.paragraphs.iter().enumerate() {
-                for (cc_idx, cc) in cp.controls.iter().enumerate() {
-                    if let Control::Footnote(fn_ctrl) = cc {
-                        if let Some(page) = st.pages.last_mut() {
-                            page.footnotes.push(FootnoteRef {
-                                number: fn_ctrl.number,
-                                source: FootnoteSource::TableCell {
-                                    para_index: para_idx,
-                                    table_control_index: ctrl_idx,
-                                    cell_index: cell_idx,
-                                    cell_para_index: cp_idx,
-                                    cell_control_index: cc_idx,
-                                },
-                            });
-                            let fn_height = measurer.estimate_single_footnote_height(fn_ctrl);
-                            st.add_footnote_height(fn_height);
-                        }
-                    }
-                }
+        for (cell_path, fn_ctrl) in table_notes {
+            if let Some(page) = st.pages.last_mut() {
+                storage.push(
+                    &mut page.footnotes,
+                    FootnoteRef {
+                        column_index: st.current_column,
+                        number: fn_ctrl.number,
+                        source: FootnoteSource::table_cell_path_with_storage(
+                            para_idx, ctrl_idx, &cell_path, storage,
+                        )?,
+                        fragment: None,
+                    },
+                )?;
+                let fn_height = super::estimate_footnote_note_height(fn_ctrl, self.dpi);
+                st.add_footnote_height(fn_height);
             }
         }
+
+        Ok(())
     }
 
     /// 표가 현재 페이지에 전체 들어가는 경우
-    fn place_table_fits(
+    fn place_table_fits_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -1474,7 +2523,8 @@ impl Paginator {
         para_start_height: f64,
         effective_height: f64,
         caption_extra_for_current: f64,
-    ) {
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let vertical_offset = Self::get_table_vertical_offset(table);
         // 어울림 표(text_wrap=0)는 호스트 텍스트를 wrap 영역에서 처리
         let is_wrap_around_table = !table.common.treat_as_char
@@ -1487,12 +2537,12 @@ impl Paginator {
             let total_lines = mp.line_heights.len();
 
             // 강제 줄넘김 후 TAC 표: 텍스트가 표 앞에 있음 (Task #19)
-            let has_forced_linebreak = is_tac_table && para.text().contains('\n');
-            let pre_table_end_line = if vertical_offset > 0 && !para.text().is_empty() {
+            let has_forced_linebreak = is_tac_table && para.text.contains('\n');
+            let pre_table_end_line = if vertical_offset > 0 && !para.text.is_empty() {
                 total_lines
             } else if has_forced_linebreak && total_lines > 1 {
                 // 강제 줄넘김 전 텍스트 줄 수 = \n 개수
-                let newline_count = para.text().chars().filter(|&c| c == '\n').count();
+                let newline_count = para.text.chars().filter(|&c| c == '\n').count();
                 newline_count.min(total_lines - 1)
             } else {
                 0
@@ -1520,19 +2570,25 @@ impl Paginator {
                 } else {
                     mp.line_advances_sum(0..pre_table_end_line)
                 };
-                st.current_items.push(PageItem::PartialParagraph {
-                    para_index: para_idx,
-                    start_line: 0,
-                    end_line: pre_table_end_line,
-                });
+                storage.push(
+                    &mut st.current_items,
+                    PageItem::PartialParagraph {
+                        para_index: para_idx,
+                        start_line: 0,
+                        end_line: pre_table_end_line,
+                    },
+                )?;
                 st.current_height += pre_height;
             }
 
             // 표 배치
-            st.current_items.push(PageItem::Table {
-                para_index: para_idx,
-                control_index: ctrl_idx,
-            });
+            storage.push(
+                &mut st.current_items,
+                PageItem::Table {
+                    para_index: para_idx,
+                    control_index: ctrl_idx,
+                },
+            )?;
             // 비-TAC 자리차지 표(wrap=TopAndBottom, vert_offset>0, vert=Para):
             // 피트 판단은 문단 시작 y 기준 독립 배치이지만,
             // 후속 문단은 이 표의 하단 이후에 배치되어야 하므로
@@ -1546,15 +2602,10 @@ impl Paginator {
                     table.common.vert_rel_to,
                     crate::model::shape::VertRelTo::Para
                 )
-                && table.common.vertical_offset > 0;
+                && vertical_offset > 0;
             if is_independent_float {
-                let v_off =
-                    crate::renderer::hwpunit_to_px(table.common.vertical_offset as i32, self.dpi);
-                let offset_bottom =
-                    para_start_height + v_off + effective_height + caption_extra_for_current;
-                let flow_bottom =
-                    st.current_height + table_total_height + caption_extra_for_current;
-                let float_bottom = offset_bottom.max(flow_bottom);
+                let v_off = crate::renderer::hwpunit_to_px(vertical_offset, self.dpi);
+                let float_bottom = para_start_height + v_off + effective_height;
                 if float_bottom > st.current_height {
                     st.current_height = float_bottom;
                 }
@@ -1599,17 +2650,20 @@ impl Paginator {
                 });
             if is_last_table
                 && tac_table_count <= 1
-                && !para.text().is_empty()
+                && !para.text.is_empty()
                 && total_lines > post_table_start
                 && !is_wrap_around_table
                 && !pre_text_exists
             {
                 let post_height: f64 = mp.line_advances_sum(post_table_start..total_lines);
-                st.current_items.push(PageItem::PartialParagraph {
-                    para_index: para_idx,
-                    start_line: post_table_start,
-                    end_line: total_lines,
-                });
+                storage.push(
+                    &mut st.current_items,
+                    PageItem::PartialParagraph {
+                        para_index: para_idx,
+                        start_line: post_table_start,
+                        end_line: total_lines,
+                    },
+                )?;
                 st.current_height += post_height;
             }
 
@@ -1617,16 +2671,21 @@ impl Paginator {
             // effective_height + host_spacing 기반 높이를 사용하므로
             // LINE_SEG trailing을 별도 추가하지 않는다.
         } else {
-            st.current_items.push(PageItem::Table {
-                para_index: para_idx,
-                control_index: ctrl_idx,
-            });
+            storage.push(
+                &mut st.current_items,
+                PageItem::Table {
+                    para_index: para_idx,
+                    control_index: ctrl_idx,
+                },
+            )?;
             st.current_height += table_total_height + caption_extra_for_current;
         }
+
+        Ok(())
     }
 
     /// 표 행 단위 분할
-    fn split_table_rows(
+    fn split_table_rows_with_storage<S: crate::storage::Storage>(
         &self,
         st: &mut PaginationState,
         para_idx: usize,
@@ -1641,7 +2700,14 @@ impl Paginator {
         host_spacing: f64,
         spacing_before_px: f64,
         _is_tac_table: bool,
-    ) {
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        // [Issue #4326] `mt`(MeasuredTable)는 `HeightMeasurer::measure_table_impl`이
+        // 투명 1×1 래퍼를 벗긴 표를 기준으로 만들어질 수 있다 — `row_count`/`row_heights`가
+        // `table`(바깥 컨트롤 표) 자신의 행 수와 다를 수 있다는 뜻이다. 이 함수가 아래에서
+        // 방출하는 모든 PartialTable의 start_row/end_row는 그 `mt` 기준이므로, 같은 unwrap
+        // 결과에 기록된 소유 표를 소비해 PageItem에 좌표계를 싣는다.
+        let row_cursor_is_nested = !std::ptr::eq(mt.row_geometry_table(table), table);
         let row_count = mt.row_heights.len();
         let cs = mt.cell_spacing;
         let header_row_height = if row_count > 0 {
@@ -1655,7 +2721,7 @@ impl Paginator {
         // 별도 PageItem이 아닌 가용 높이 차감으로 처리
         // (레이아웃 코드가 PartialTable의 호스트 텍스트를 직접 렌더링함)
         let vertical_offset = Self::get_table_vertical_offset(table);
-        let host_text_height = if vertical_offset > 0 && !para.text().is_empty() {
+        let host_text_height = if vertical_offset > 0 && !para.text.is_empty() {
             let is_first_table = !para
                 .controls
                 .iter()
@@ -1675,31 +2741,48 @@ impl Paginator {
 
         // vertical_offset: 레이아웃에서 표 위에 v_offset만큼 공간을 확보하므로 가용 높이 차감
         let v_offset_px = if vertical_offset > 0 {
-            crate::renderer::hwpunit_to_px(vertical_offset as i32, self.dpi)
+            crate::renderer::hwpunit_to_px(vertical_offset, self.dpi)
         } else {
             0.0
         };
         let remaining_on_page =
             table_available_height - st.current_height - host_text_height - v_offset_px;
 
-        let first_row_h = if row_count > 0 {
-            mt.row_heights[0]
+        // Task #398 v2: 보호 블록(2~3 rows)만 블록 단위 advance.
+        // 큰 rowspan(>3)은 행 단위 분할 허용 (HanCom-compat).
+        let (first_block_start, first_block_end, first_block_h) = if row_count > 0 {
+            mt.row_block_for(0)
         } else {
-            0.0
+            (0, 0, 0.0)
         };
+        let first_block_size = first_block_end.saturating_sub(first_block_start);
+        let first_block_is_single_row = first_block_size == 1;
+        // [Task #474] RowBreak 표는 보호 블록 정책 비적용 (HWP 행 경계 분할 정책 정합)
+        let first_block_protected = !mt.allows_row_break_split()
+            && mt.rowspan_block_fits_whole_unit(
+                first_block_start,
+                first_block_end,
+                base_available_height,
+            );
         let can_intra_split_early = !mt.cells.is_empty();
+        let split_unit_h = if first_block_protected {
+            first_block_h
+        } else {
+            mt.row_heights.first().copied().unwrap_or(0.0)
+        };
 
-        if remaining_on_page < first_row_h && !st.current_items.is_empty() {
-            // 첫 행이 인트라-로우 분할 가능하고 남은 공간에 최소 콘텐츠가 들어갈 수 있으면
-            // 현재 페이지에서 분할 시도 (새 페이지로 밀지 않음)
-            let first_row_splittable = can_intra_split_early && mt.is_row_splittable(0);
+        if remaining_on_page < split_unit_h && !st.current_items.is_empty() {
+            // 인트라-로우 분할은 단일 행 또는 큰 블록(>3)에서만 시도. 보호 블록은 묶음 단위 advance.
+            let first_row_splittable = (first_block_is_single_row || !first_block_protected)
+                && can_intra_split_early
+                && mt.is_row_splittable(0);
             let min_content = if first_row_splittable {
                 mt.min_first_line_height_for_row(0, 0.0) + mt.max_padding_for_row(0)
             } else {
                 f64::MAX
             };
             if !first_row_splittable || remaining_on_page < min_content {
-                st.advance_column_or_new_page();
+                st.advance_column_or_new_page_with_storage(storage)?;
             }
         }
 
@@ -1714,9 +2797,14 @@ impl Paginator {
         };
 
         // 캡션 높이 계산
+        // [#2699] 음수 line_spacing(고정값 줄간격 TAC 표 마커, Task #9)은 캡션 예약에서 제외.
+        // 클램프하지 않으면 :2471의 caption_overhead가 |ls|만큼 작아져 과소 예약이 되고,
+        // 아래 "Bottom 캡션 공간 확보" 판정이 발동하지 않아 마지막 행+캡션이 본문 하단을 넘는다.
+        // 렌더러도 음수 ls에서는 y_offset을 더하지 않는다(layout.rs:7154). 형제: :1941/:1947
         let host_line_spacing_for_caption = para
             .line_segs
             .first()
+            .filter(|seg| seg.line_spacing > 0)
             .map(|seg| crate::renderer::hwpunit_to_px(seg.line_spacing, self.dpi))
             .unwrap_or(0.0);
         let caption_base_overhead = {
@@ -1811,12 +2899,29 @@ impl Paginator {
             {
                 const MIN_SPLIT_CONTENT_PX: f64 = 10.0;
 
-                let approx_end =
+                let approx_end_raw =
                     mt.find_break_row(avail_for_rows, cursor_row, effective_first_row_h);
+                // Task #398: rowspan 묶음 중간에서 잘리지 않도록 블록 경계로 스냅
+                let fresh_row_budget = (base_available_height - header_overhead).max(0.0);
+                let approx_end =
+                    mt.snap_to_block_boundary_for_budget(approx_end_raw, fresh_row_budget);
+
+                // cursor_row가 속한 블록 정보 (인트라-로우 분할 가드)
+                let (cur_b_start, cur_b_end, _) = mt.row_block_for(cursor_row);
+                let cur_block_size = cur_b_end.saturating_sub(cur_b_start);
+                let cur_block_single = cur_block_size == 1;
+                // [Task #474] RowBreak 표는 보호 블록 정책 비적용
+                let cur_block_protected = !mt.allows_row_break_split()
+                    && mt.rowspan_block_fits_whole_unit(cur_b_start, cur_b_end, fresh_row_budget);
+                // 다음 온전한 밴드에 들어가는 병합 그룹은 이월하고,
+                // 실제 page-larger 그룹과 단일 행은 내용 컷으로 전진한다.
+                let cur_can_intra_split =
+                    (cur_block_single || !cur_block_protected) && can_intra_split;
 
                 if approx_end <= cursor_row {
                     let r = cursor_row;
-                    let splittable = can_intra_split && mt.is_row_splittable(r);
+                    // 인트라-로우 분할은 보호 블록(2~3)이 아닌 경우 (단일 행 또는 큰 블록>3) 허용
+                    let splittable = cur_can_intra_split && mt.is_row_splittable(r);
                     if splittable {
                         let padding = mt.max_padding_for_row(r);
                         let avail_content = (avail_for_rows - padding).max(0.0);
@@ -1832,18 +2937,19 @@ impl Paginator {
                         } else {
                             end_row = r + 1;
                         }
-                    } else if can_intra_split && effective_first_row_h > base_available_height {
-                        // 분할 불가능한 행은 원자적으로 다음 페이지로 넘긴다.
-                        // 단, 행 자체가 한 페이지보다 큰 경우에만 가용 높이에 맞춰 강제 분할한다.
+                    } else if cur_can_intra_split && effective_first_row_h > avail_for_rows {
+                        // 행이 분할 불가능하지만 페이지보다 클 때: 가용 높이에 맞춰 강제 분할
                         let padding = mt.max_padding_for_row(r);
                         let avail_content = (avail_for_rows - padding).max(0.0);
-                        let snapped_content = mt.snap_nested_row_split_limit(r, avail_content);
-                        if snapped_content >= MIN_SPLIT_CONTENT_PX {
+                        if avail_content >= MIN_SPLIT_CONTENT_PX {
                             end_row = r + 1;
-                            split_end_limit = snapped_content;
+                            split_end_limit = avail_content;
                         } else {
                             end_row = r + 1;
                         }
+                    } else if cur_block_protected {
+                        // Task #398: 보호 블록(2~3 rows)이 들어가지 않으면 블록 전체 배치.
+                        end_row = cur_b_end;
                     } else {
                         end_row = r + 1;
                     }
@@ -1857,7 +2963,20 @@ impl Paginator {
                     };
                     let range_h = mt.range_height(cursor_row, approx_end) - delta;
                     let remaining_avail = avail_for_rows - range_h;
-                    if can_intra_split && mt.is_row_splittable(r) {
+                    // Task #398 v2: 분할 후보 r의 블록 보호 검사 (보호 블록만 분할 차단)
+                    let (next_b_start, next_b_end, _) = mt.row_block_for(r);
+                    let next_block_size = next_b_end.saturating_sub(next_b_start);
+                    let next_block_single = next_block_size == 1;
+                    // [Task #474] RowBreak 표는 보호 블록 정책 비적용
+                    let next_block_protected = !mt.allows_row_break_split()
+                        && mt.rowspan_block_fits_whole_unit(
+                            next_b_start,
+                            next_b_end,
+                            fresh_row_budget,
+                        );
+                    let next_can_intra_split =
+                        (next_block_single || !next_block_protected) && can_intra_split;
+                    if next_can_intra_split && mt.is_row_splittable(r) {
                         let row_cs = cs;
                         let padding = mt.max_padding_for_row(r);
                         let avail_content_for_r = (remaining_avail - row_cs - padding).max(0.0);
@@ -1871,17 +2990,16 @@ impl Paginator {
                             end_row = r + 1;
                             split_end_limit = avail_content_for_r;
                         }
-                    } else if can_intra_split && mt.row_heights[r] > base_available_height {
+                    } else if next_can_intra_split && mt.row_heights[r] > base_available_height {
                         // 행이 splittable=false이지만 전체 페이지 가용높이보다 큰 경우:
-                        // 다음 페이지로 넘겨도 들어가지 않으므로 가용 공간에 맞춰 강제 intra-row split
+                        // 다음 페이지로 넘겨도 들어가지 않으므로 가용 공간에 맞춰 강제 intra-row split.
+                        // Task #398: 단일 행 블록에서만 적용 (rowspan 묶음 보호).
                         let row_cs = cs;
                         let padding = mt.max_padding_for_row(r);
                         let avail_content_for_r = (remaining_avail - row_cs - padding).max(0.0);
-                        let snapped_content =
-                            mt.snap_nested_row_split_limit(r, avail_content_for_r);
-                        if snapped_content >= MIN_SPLIT_CONTENT_PX {
+                        if avail_content_for_r >= MIN_SPLIT_CONTENT_PX {
                             end_row = r + 1;
-                            split_end_limit = snapped_content;
+                            split_end_limit = avail_content_for_r;
                         }
                     }
                 } else {
@@ -1915,8 +3033,7 @@ impl Paginator {
                 }
             };
 
-            let actual_split_start = content_offset;
-            let actual_split_end = split_end_limit;
+            let _ = (content_offset, split_end_limit);
 
             // 마지막 파트에 Bottom 캡션 공간 확보
             if end_row >= row_count
@@ -1946,21 +3063,39 @@ impl Paginator {
                     0.0
                 };
                 if cursor_row == 0 && !is_continuation && content_offset == 0.0 {
-                    st.current_items.push(PageItem::Table {
-                        para_index: para_idx,
-                        control_index: ctrl_idx,
-                    });
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::Table {
+                            para_index: para_idx,
+                            control_index: ctrl_idx,
+                        },
+                    )?;
                     st.current_height += partial_height + host_spacing;
                 } else {
-                    st.current_items.push(PageItem::PartialTable {
-                        para_index: para_idx,
-                        control_index: ctrl_idx,
-                        start_row: cursor_row,
-                        end_row,
-                        is_continuation,
-                        split_start_content_offset: actual_split_start,
-                        split_end_content_limit: 0.0,
-                    });
+                    storage.push(
+                        &mut st.current_items,
+                        PageItem::PartialTable {
+                            para_index: para_idx,
+                            control_index: ctrl_idx,
+                            start_row: cursor_row,
+                            end_row,
+                            is_continuation,
+                            start_cut: Vec::new(),
+                            end_cut: Vec::new(),
+                            is_block_split: false,
+                            start_cut_is_block: false,
+                            row_cursor_is_nested,
+                            end_row_height_override: None,
+                            start_row_height_override: None,
+                            straddle_row_relief: Vec::new(),
+                            remaining_child_row: None,
+                            straddle_page_bands: Vec::new(),
+                            fragment_row_heights: None,
+                            fragment_block_frames: Vec::new(),
+                            nested_row_trims: None,
+                            end_row_owns_stored_frame: false,
+                        },
+                    )?;
                     // 마지막 부분 표: spacing_after도 포함 (레이아웃과 일치)
                     let mp = measured.get_measured_paragraph(para_idx);
                     let sa = mp.map(|m| m.spacing_after).unwrap_or(0.0);
@@ -1970,16 +3105,31 @@ impl Paginator {
             }
 
             // 부분 표 배치
-            st.current_items.push(PageItem::PartialTable {
-                para_index: para_idx,
-                control_index: ctrl_idx,
-                start_row: cursor_row,
-                end_row,
-                is_continuation,
-                split_start_content_offset: actual_split_start,
-                split_end_content_limit: actual_split_end,
-            });
-            st.advance_column_or_new_page();
+            storage.push(
+                &mut st.current_items,
+                PageItem::PartialTable {
+                    para_index: para_idx,
+                    control_index: ctrl_idx,
+                    start_row: cursor_row,
+                    end_row,
+                    is_continuation,
+                    start_cut: Vec::new(),
+                    end_cut: Vec::new(),
+                    is_block_split: false,
+                    start_cut_is_block: false,
+                    row_cursor_is_nested,
+                    end_row_height_override: None,
+                    start_row_height_override: None,
+                    straddle_row_relief: Vec::new(),
+                    remaining_child_row: None,
+                    straddle_page_bands: Vec::new(),
+                    fragment_row_heights: None,
+                    fragment_block_frames: Vec::new(),
+                    nested_row_trims: None,
+                    end_row_owns_stored_frame: false,
+                },
+            )?;
+            st.advance_column_or_new_page_with_storage(storage)?;
 
             // 커서 전진
             if split_end_limit > 0.0 {
@@ -1996,45 +3146,50 @@ impl Paginator {
             }
             is_continuation = true;
         }
+
+        Ok(())
     }
 
     /// 페이지 번호 재설정 및 머리말/꼬리말 할당
-    fn finalize_pages(
+    fn finalize_pages_with_storage<S: crate::storage::Storage>(
         pages: &mut [PageContent],
         hf_entries: &[(usize, HeaderFooterRef, bool, HeaderFooterApply)],
         page_number_pos: &Option<crate::model::control::PageNumberPos>,
-        page_hides: &[(usize, crate::model::control::PageHide)],
-        new_page_numbers: &[(usize, u16)],
-        _section_index: usize,
-    ) {
-        let mut page_num_counter: u32 = 1;
-        let mut prev_page_last_para: usize = 0;
-        // 머리말/꼬리말은 한번 설정되면 이후 페이지에도 유지 (누적)
-        let mut header_both: Option<HeaderFooterRef> = None;
-        let mut header_even: Option<HeaderFooterRef> = None;
-        let mut header_odd: Option<HeaderFooterRef> = None;
-        let mut footer_both: Option<HeaderFooterRef> = None;
-        let mut footer_even: Option<HeaderFooterRef> = None;
-        let mut footer_odd: Option<HeaderFooterRef> = None;
+        paragraphs: &[Paragraph],
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        // 쪽번호: PageNumberAssigner 가 NewNumber 1회 적용 + 단조 증가를 보장 (Issue #353)
+        let events = crate::renderer::page_number::PageControlEvents::collect_with_storage(
+            pages, paragraphs, storage,
+        )?;
+        let mut assigner =
+            crate::renderer::page_number::PageNumberAssigner::new_for_pages(&events.new_numbers, 1)
+                .with_parity_adjusts(&events.parity_adjusts);
+        // 머리말/꼬리말은 한번 설정되면 이후 페이지에도 유지 (누적).
+        // 선택 규칙은 typeset.rs 와 공유한다 (#3234).
+        let mut active_hf = crate::renderer::pagination::ActiveHeaderFooter::default();
         // 머리말/꼬리말은 정의된 문단이 등장하는 페이지부터 적용
         // (전체 스캔 초기 등록 제거 — 각 페이지의 범위 내 머리말만 누적)
         // 각 페이지의 다음 페이지 첫 문단 인덱스 사전 계산 (borrow 충돌 방지)
-        let next_page_first_paras: Vec<usize> = (0..pages.len())
-            .map(|i| {
-                pages
-                    .get(i + 1)
-                    .and_then(|p| p.column_contents.first())
-                    .and_then(|cc| cc.items.first())
-                    .map(|item| match item {
-                        PageItem::FullParagraph { para_index } => *para_index,
-                        PageItem::PartialParagraph { para_index, .. } => *para_index,
-                        PageItem::Table { para_index, .. } => *para_index,
-                        PageItem::PartialTable { para_index, .. } => *para_index,
-                        PageItem::Shape { para_index, .. } => *para_index,
+        let next_page_first_paras: Vec<usize> = storage.collect((0..pages.len()).map(|i| {
+            pages
+                .get(i + 1)
+                .and_then(|p| p.column_contents.first())
+                .and_then(|cc| {
+                    cc.items.iter().find_map(|item| match item {
+                        PageItem::FullParagraph { para_index } => Some(*para_index),
+                        PageItem::PartialParagraph { para_index, .. } => Some(*para_index),
+                        PageItem::Table { para_index, .. } => Some(*para_index),
+                        PageItem::PartialTable { para_index, .. } => Some(*para_index),
+                        PageItem::Shape { para_index, .. } => Some(*para_index),
+                        PageItem::EndnoteSeparator { .. } => None,
                     })
-                    .unwrap_or(usize::MAX)
-            })
-            .collect();
+                })
+                .unwrap_or(usize::MAX)
+        }))?;
+        let carried_hosts = crate::renderer::pagination::header_footer_carried_hosts_with_storage(
+            pages, paragraphs, storage,
+        )?;
         for (i, page) in pages.iter_mut().enumerate() {
             page.page_index = i as u32;
 
@@ -2048,91 +3203,42 @@ impl Paginator {
                     PageItem::Table { para_index, .. } => Some(*para_index),
                     PageItem::PartialTable { para_index, .. } => Some(*para_index),
                     PageItem::Shape { para_index, .. } => Some(*para_index),
+                    PageItem::EndnoteSeparator { .. } => None,
                 })
                 .max()
+                .max(carried_hosts[i])
                 .unwrap_or(0);
 
             // 현재 페이지까지의 머리말/꼬리말 업데이트
             // 현재 페이지의 마지막 문단까지만 포함 (다음 페이지 첫 문단의 머리말은 다음 페이지에서 등록)
-            for (para_idx, hf_ref, is_header, apply_to) in hf_entries.iter() {
-                if *para_idx > page_last_para {
-                    break;
-                }
-                if *is_header {
-                    match apply_to {
-                        HeaderFooterApply::Both => header_both = Some(hf_ref.clone()),
-                        HeaderFooterApply::Even => header_even = Some(hf_ref.clone()),
-                        HeaderFooterApply::Odd => header_odd = Some(hf_ref.clone()),
-                    }
-                } else {
-                    match apply_to {
-                        HeaderFooterApply::Both => footer_both = Some(hf_ref.clone()),
-                        HeaderFooterApply::Even => footer_even = Some(hf_ref.clone()),
-                        HeaderFooterApply::Odd => footer_odd = Some(hf_ref.clone()),
-                    }
-                }
+            active_hf.accumulate_with_storage(hf_entries, page_last_para, storage)?;
+
+            let page_num_u32 = assigner.assign_with_storage(page, storage)?;
+            page.page_number = page_num_u32;
+            page.page_number_restarted = assigner.last_restarted();
+
+            let (active_header, active_footer) =
+                active_hf.active_with_storage(page_num_u32, storage)?;
+            page.active_header = active_header;
+            page.active_footer = active_footer;
+
+            if !events.positions.is_empty() {
+                page.page_number_pos = events
+                    .active_position(i)
+                    .map(|value| crate::storage::try_clone(value, storage))
+                    .transpose()?;
+            } else if !assigner.should_hide_page_number() {
+                page.page_number_pos = crate::storage::try_clone(page_number_pos, storage)?;
+            }
+            // 한 컨트롤의 감추기는 소스 위치가 매핑된 한 쪽에만 적용한다.
+            if let Some((_, hide)) = events.hides.iter().rev().find(|(target, _)| *target == i) {
+                page.page_hide = Some(crate::storage::try_clone(hide, storage)?);
             }
 
-            for (para_idx, new_num) in new_page_numbers {
-                if *para_idx > prev_page_last_para || i == 0 {
-                    if *para_idx <= page_last_para {
-                        page_num_counter = *new_num as u32;
-                    }
-                }
-            }
-            page.page_number = page_num_counter;
-
-            let page_num = page_num_counter as usize;
-            let is_odd = page_num % 2 == 1;
-
-            page.active_header = if is_odd {
-                header_odd.clone().or_else(|| header_both.clone())
-            } else {
-                header_even.clone().or_else(|| header_both.clone())
-            };
-
-            page.active_footer = if is_odd {
-                footer_odd.clone().or_else(|| footer_both.clone())
-            } else {
-                footer_even.clone().or_else(|| footer_both.clone())
-            };
-
-            page.page_number_pos = page_number_pos.clone();
-            // PageHide: 해당 문단이 이 페이지에서 **처음** 시작하는 경우만 적용
-            // (문단이 여러 페이지에 걸치면 첫 페이지에서만 감추기 적용)
-            for (ph_para, ph) in page_hides {
-                if Self::para_starts_in_page(page, *ph_para) {
-                    page.page_hide = Some(ph.clone());
-                    break;
-                }
-            }
-
-            prev_page_last_para = page_last_para;
-            page_num_counter += 1;
+            let _ = page_last_para;
         }
-    }
 
-    /// 문단이 해당 페이지에서 **처음 시작**하는지 확인
-    /// (PartialParagraph의 start_line==0 또는 FullParagraph만 해당)
-    fn para_starts_in_page(page: &PageContent, para_idx: usize) -> bool {
-        for col in &page.column_contents {
-            for item in &col.items {
-                match item {
-                    PageItem::FullParagraph { para_index } if *para_index == para_idx => {
-                        return true
-                    }
-                    PageItem::PartialParagraph {
-                        para_index,
-                        start_line,
-                        ..
-                    } if *para_index == para_idx && *start_line == 0 => return true,
-                    PageItem::Table { para_index, .. } if *para_index == para_idx => return true,
-                    PageItem::Shape { para_index, .. } if *para_index == para_idx => return true,
-                    _ => {}
-                }
-            }
-        }
-        false
+        Ok(())
     }
 
     /// 문단 인덱스가 해당 페이지에 속하는지 확인
@@ -2145,6 +3251,7 @@ impl Paginator {
                     PageItem::Table { para_index, .. } => *para_index,
                     PageItem::PartialTable { para_index, .. } => *para_index,
                     PageItem::Shape { para_index, .. } => *para_index,
+                    PageItem::EndnoteSeparator { .. } => continue,
                 };
                 if pi == para_idx {
                     return true;
@@ -2154,8 +3261,8 @@ impl Paginator {
         false
     }
 
-    /// 표의 세로 오프셋 추출
-    fn get_table_vertical_offset(table: &crate::model::table::Table) -> u32 {
-        table.common.vertical_offset as u32
+    /// Decode the signed offset before both comparisons and height arithmetic.
+    fn get_table_vertical_offset(table: &crate::model::table::Table) -> i32 {
+        crate::renderer::float_placement::signed_hwpunit(table.common.vertical_offset)
     }
 }

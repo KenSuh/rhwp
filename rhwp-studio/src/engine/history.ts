@@ -1,391 +1,314 @@
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { DocumentPosition } from '@/core/types';
-import type { EditCommand } from './command';
-import { InvalidEditHandleError } from '@/core/wasm-bridge';
+import { NO_TEXT_MUTATION_EFFECTS } from './command';
+import type { EditCommand, TextMutationEffects } from './command';
+import type { RollbackOutcome } from '../core/command-error';
 
-interface GateWasmDoc {
-  stateLabel?: () => string | undefined;
-  previousStateLabel?: () => string | undefined;
-  editHandleLabels?: (token: string) => string | undefined;
-  snapshotLabels?: (beforeId: number) => string | undefined;
-  beginCommandInverse?: (expectedLabel: string, producedLabel: string) => string;
-  finishCommandInverse?: (scopeToken: string) => void;
-  abortCommandInverse?: (scopeToken: string) => void;
-  deleteRangeInCellByPath?: (
-    sec: number,
-    ppi: number,
-    pathJson: string,
-    startOffset: number,
-    endCellParaIdx: number,
-    endOffset: number,
-  ) => string;
-}
-
-export interface HistoryEntry {
-  readonly command: EditCommand;
-  readonly undoLabel: string;
-  readonly redoLabel: string;
-}
-
-export function rawGateDoc(wasm: WasmBridge): GateWasmDoc | null {
-  return (wasm as unknown as { doc?: GateWasmDoc | null }).doc ?? null;
-}
-
-export function isInvalidEditHandleError(error: unknown): boolean {
-  return error instanceof InvalidEditHandleError || String(error).includes('INVALID_EDIT_HANDLE:');
-}
-
-export function asInvalidEditHandleError(error: unknown): InvalidEditHandleError {
-  return error instanceof InvalidEditHandleError ? error : new InvalidEditHandleError(String(error));
-}
-
-export function stateLabelOf(wasm: WasmBridge): string | null {
-  const doc = rawGateDoc(wasm);
-  if (!doc || typeof doc.stateLabel !== 'function') return null;
-  try {
-    return doc.stateLabel() ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function previousStateLabelOf(wasm: WasmBridge): string | null {
-  const doc = rawGateDoc(wasm);
-  if (!doc || typeof doc.previousStateLabel !== 'function') return null;
-  try {
-    return doc.previousStateLabel() ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** 열린 명령 역실행 범위 안에서 바뀐 Studio 쪽 역실행 상태의 되돌리기 함수 (문서별, 등록 순) */
-const inverseStateJournals = new WeakMap<WasmBridge, Array<() => void>>();
-
-/**
- * 명령 역실행 범위 안에서 Studio 쪽 역실행 상태(편집 핸들 토큰·방향 등)를 바꾸기 직전에
- * 부른다. 범위가 거부되면(단계 실패·finishCommandInverse 실패) 네이티브 저널이 핸들을
- * 되돌린 뒤 restore가 역순으로 실행되어 두 쪽이 같은 시도 전 상태로 돌아간다.
- * 열린 범위가 없으면 아무 일도 하지 않는다.
- */
-export function journalInverseState(wasm: WasmBridge, restore: () => void): void {
-  inverseStateJournals.get(wasm)?.push(restore);
-}
-
-function runGateInverse(
-  wasm: WasmBridge,
-  expectedLabel: string,
-  producedLabel: string,
-  operation: () => DocumentPosition,
-): DocumentPosition {
-  const doc = rawGateDoc(wasm);
-  if (!doc || typeof doc.beginCommandInverse !== 'function' || typeof doc.finishCommandInverse !== 'function') {
-    throw new InvalidEditHandleError('INVALID_EDIT_HANDLE: document gate unavailable');
-  }
-  let scopeToken: string;
-  try {
-    scopeToken = doc.beginCommandInverse(expectedLabel, producedLabel);
-  } catch (error: unknown) {
-    if (isInvalidEditHandleError(error)) throw asInvalidEditHandleError(error);
-    throw error;
-  }
-  let finished = false;
-  const journal: Array<() => void> = [];
-  inverseStateJournals.set(wasm, journal);
-  try {
-    const cursorAfter = operation();
-    doc.finishCommandInverse(scopeToken);
-    finished = true;
-    return cursorAfter;
-  } catch (error: unknown) {
-    if (!finished) {
-      try { doc.abortCommandInverse?.(scopeToken); } catch { /* ignore */ }
-      // 네이티브는 범위 시작 상태로 돌아갔다 — Studio 쪽 상태도 시도 전 값으로 되돌린다
-      for (let i = journal.length - 1; i >= 0; i--) journal[i]();
-    }
-    if (isInvalidEditHandleError(error)) throw asInvalidEditHandleError(error);
-    throw error;
-  } finally {
-    inverseStateJournals.delete(wasm);
-  }
-}
-
-const suspended = new WeakMap<WasmBridge, number>();
-
-export class HistorySuspendedError extends Error {
-  constructor() { super('History recording is suspended during a snapshot operation'); }
-}
-
-export function withHistorySuspended<T>(wasm: WasmBridge, operation: () => T): T {
-  const depth = suspended.get(wasm) ?? 0;
-  suspended.set(wasm, depth + 1);
-  try { return wasm.withoutEditCapture(operation); }
-  finally {
-    if (depth === 0) suspended.delete(wasm);
-    else suspended.set(wasm, depth);
-  }
-}
-
-/** 스택 내 모든 엔트리의 discard()를 호출하여 리소스 해제 */
-function discardEntries(entries: HistoryEntry[], wasm: WasmBridge): void {
-  for (const entry of entries) {
-    entry.command.discard?.(wasm);
+/** 스택 내 모든 명령의 discard()를 호출하여 리소스 해제 */
+function discardAll(stack: EditCommand[], wasm: WasmBridge): void {
+  for (const cmd of stack) {
+    cmd.discard?.(wasm);
   }
 }
 
 /**
- * 적용 라벨이 live와 같은 가장 높은 항목(꼭대기 포함) 위의 항목을 스택에서 떼어 돌려준다.
- * live가 없거나 맞는 항목이 없으면 스택 전체를 뗀다.
+ * [Task #2328 · #7002 후속] 코어가 상한을 모를 때 쓰는 폴백.
+ *
+ * 상한의 출처는 `DocumentCore::MAX_SNAPSHOTS` 하나이고 브리지의
+ * `snapshotCapacity()` 로 들어온다. 이 값은 그 조회가 불가능할 때만 쓴다 —
+ * 문서 미로드, 또는 내보내기가 없는 구형 WASM. 종전에는 같은 숫자를 여기
+ * 복제해 두고 주석으로만 결합했는데, 순 Rust 변경은 frontend 두 레인이 모두
+ * skip 되므로 드리프트가 CI 를 통과했다(#6332 가 그 사각을 소스 대조로 막았다).
  */
-function applicableSuffix(
-  stack: HistoryEntry[],
-  labelOf: (entry: HistoryEntry) => string,
-  live: string | null,
-): HistoryEntry[] {
-  let keepUntil = -1;
-  if (live !== null) {
-    for (let i = stack.length - 1; i >= 0; i--) {
-      if (labelOf(stack[i]) === live) {
-        keepUntil = i;
-        break;
-      }
-    }
-  }
-  return stack.splice(keepUntil + 1);
-}
+const FALLBACK_MAX_SNAPSHOTS = 100;
 
-/** 히스토리가 보관하는 최대 항목 수. 네이티브 스냅샷 안전판(4096)은 항목당 2개를 넉넉히 넘는다. */
-export const MAX_HISTORY_SIZE = 1000;
+/**
+ * [Task #2328] JS 측 살아있는 스냅샷 id 예산. 새 SnapshotCommand 의 최초 execute 는
+ * before/after 2개를 **연속으로** 저장하는데(command.ts), 이 저장은 히스토리의
+ * redo 정리·예산 강제(enforceSnapshotBudget)보다 **먼저** 일어난다. 예산을
+ * MAX 와 같게 두면 그 순간적 +2 가 WASM store 를 MAX 초과로 밀어 WASM 자체의
+ * 무통보 축출이 발동하고, 이때 축출되는 것은 JS 가 아직 참조하는 오래된 undo
+ * 엔트리의 스냅샷이라 이후 그 엔트리 undo 가 restore 실패로 예외가 된다
+ * (인터리브: 예산 채움→undo→새 편집→오래된 undo 시 재현). 따라서 예산에 그
+ * 순간 +2 만큼 여유를 두어, 라이브 총합이 예산 이하면 새 저장 후에도 store 가
+ * MAX 를 넘지 않게 한다 → WASM 축출은 결코 발동하지 않는다.
+ */
+/** 상한에서 순간 +2 만큼 뺀 값이 예산이다(위 근거). */
+const BUDGET_HEADROOM = 2;
+
+function snapshotIdBudget(wasm: WasmBridge): number {
+  return (wasm.snapshotCapacity() ?? FALLBACK_MAX_SNAPSHOTS) - BUDGET_HEADROOM;
+}
 
 /** Undo/Redo 히스토리 관리 */
 export class CommandHistory {
-  private undoStack: HistoryEntry[] = [];
-  private redoStack: HistoryEntry[] = [];
-  private maxSize = MAX_HISTORY_SIZE;
+  lastFailureRecovery: RollbackOutcome = 'unknown';
+
+  /** 동일 엔트리·순서의 양 스택을 확인한다. counts만으로 redo 파괴를 숨기지 않는다. */
+  recoveryCheckpoint(): () => boolean {
+    const undo = [...this.undoStack], redo = [...this.redoStack];
+    return () => undo.length === this.undoStack.length && redo.length === this.redoStack.length
+      && undo.every((entry, i) => entry === this.undoStack[i])
+      && redo.every((entry, i) => entry === this.redoStack[i]);
+  }
+  private undoStack: EditCommand[] = [];
+  private redoStack: EditCommand[] = [];
+  private maxSize = 1000;
+  private lastExecutionEffects: TextMutationEffects = NO_TEXT_MUTATION_EFFECTS;
+
+  /** undo/redo 양 스택의 살아있는 스냅샷 id 총합. */
+  private liveSnapshotIds(): number {
+    let n = 0;
+    for (const cmd of this.undoStack) n += cmd.snapshotResourceCount?.() ?? 0;
+    for (const cmd of this.redoStack) n += cmd.snapshotResourceCount?.() ?? 0;
+    return n;
+  }
+
+  /**
+   * [Task #2328] 스냅샷 id 총합이 예산을 넘으면 undo 스택 front(최오래)부터
+   * 연속 축출한다. front 축출은 contiguous 하므로 bounded-history 시멘틱을
+   * 지키며(오래된 것부터 사라짐), 스냅샷 커맨드를 discard 해 WASM id 를 즉시
+   * 반환한다. 텍스트 커맨드가 front 에 있으면 함께 밀려나지만(0 id) 오래된
+   * 순서라 정합적이다.
+   */
+  private enforceSnapshotBudget(wasm: WasmBridge): void {
+    const budget = snapshotIdBudget(wasm);
+    while (this.liveSnapshotIds() > budget && this.undoStack.length > 1) {
+      const evicted = this.undoStack.shift();
+      evicted?.discard?.(wasm);
+    }
+  }
+
+  /**
+   * [Task #5769] undo 직후의 예산 강제.
+   *
+   * after 지연 저장(#5769) 이후 **undo 가 스냅샷 id 를 늘리는 연산이 됐다** — undo 스택
+   * 엔트리(1개)가 redo 스택 엔트리(2개)로 바뀌므로 매 undo 마다 +1 이다. execute 에서만
+   * 예산을 강제하던 종전 배선을 그대로 두면, 예산을 채운 상태에서 연속 undo 할 때 store 가
+   * WASM 상한을 넘어 **무통보 축출**이 발동한다 — #2328 이 근절한 그 회귀다.
+   *
+   * 축출 대상은 **redo 스택 bottom**(가장 먼 미래)이다. undo 중인 사용자가 지키려는 것은
+   * 과거이지 미래가 아니고, redo 는 top 부터 순서대로 소비되므로 bottom 을 걷어내도 남은
+   * redo 열은 top 기준으로 연속이다. redo 로 부족하면 종전 규칙대로 undo front 를 민다.
+   */
+  private enforceSnapshotBudgetAfterUndo(wasm: WasmBridge): void {
+    const budget = snapshotIdBudget(wasm);
+    while (this.liveSnapshotIds() > budget && this.redoStack.length > 1) {
+      const evicted = this.redoStack.shift();
+      evicted?.discard?.(wasm);
+    }
+    this.enforceSnapshotBudget(wasm);
+  }
+
+  private captureExecutionEffects(command: EditCommand): void {
+    this.lastExecutionEffects =
+      command.consumeTextMutationEffects?.() ?? NO_TEXT_MUTATION_EFFECTS;
+  }
+
+  /** 직전 execute/redo의 effect를 한 번만 소비한다. */
+  consumeLastExecutionEffects(): TextMutationEffects {
+    const effects = this.lastExecutionEffects;
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    return effects;
+  }
 
   /** 명령 실행 + 히스토리 기록. 실행 후 커서 위치 반환 */
   execute(command: EditCommand, wasm: WasmBridge): DocumentPosition {
-    this.assertRecordingAllowed(command, wasm);
-    const beforeLabel = stateLabelOf(wasm);
-    const cursorAfter = command.execute(wasm);
-    const afterLabel = stateLabelOf(wasm);
-    if (wasm.editHistoryDisabledReason !== null || beforeLabel === null || afterLabel === null) {
+    this.lastFailureRecovery = 'unknown';
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    let cursorAfter: DocumentPosition;
+    try {
+      cursorAfter = command.execute(wasm);
+    } catch (error) {
+      this.lastFailureRecovery = command.failureRecovery?.() ?? 'unknown';
+      // 부분 변경이 남았으면 복원 정보를 보존하여 Undo로 재시도한다.
+      if (command.retainOnFailure?.()) this.recordWithoutExecute(command, wasm);
+      throw error;
+    }
+    this.captureExecutionEffects(command);
+
+    // [Task #2370 클러스터 A] 문서를 바꾸지 않은 명령은 기록하지 않는다.
+    // 스택에 넣으면 ①Ctrl+Z 한 번이 아무 효과 없이 소모되고 ②아래 discardAll 로
+    // redo 스택이 파기되며 ③스냅샷 명령이면 예산 2슬롯을 먹어 오래된 진짜 이력이
+    // 축출된다(#2328). 세 피해 모두 여기서 끊는다 — redo 스택도 그대로 둔다.
+    if (command.isNoOp?.()) {
       command.discard?.(wasm);
       return cursorAfter;
     }
 
-    const entry: HistoryEntry = {
-      command,
-      undoLabel: afterLabel,
-      redoLabel: beforeLabel,
-    };
-
-    // 직전 명령과 연속 상태 라벨이 일치할 때만 병합 시도
+    // 직전 명령과 병합 시도
     if (this.undoStack.length > 0) {
       const last = this.undoStack[this.undoStack.length - 1];
-      if (last.undoLabel === entry.redoLabel) {
-        const merged = last.command.mergeWith(command, wasm);
-        if (merged) {
-          this.undoStack[this.undoStack.length - 1] = {
-            command: merged,
-            undoLabel: entry.undoLabel,
-            redoLabel: last.redoLabel,
-          };
-          discardEntries(this.redoStack, wasm);
-          this.redoStack = [];
-          return cursorAfter;
-        }
+      const merged = last.mergeWith(command);
+      if (merged) {
+        this.undoStack[this.undoStack.length - 1] = merged;
+        // redo 스택 정리 (리소스 해제 후 비움)
+        discardAll(this.redoStack, wasm);
+        this.redoStack = [];
+        return cursorAfter;
       }
     }
 
-    this.undoStack.push(entry);
+    this.undoStack.push(command);
     // redo 스택 정리 (새 명령 실행 시 redo 불가)
-    discardEntries(this.redoStack, wasm);
+    discardAll(this.redoStack, wasm);
     this.redoStack = [];
 
     // 크기 제한 — eviction 시 리소스 해제
     if (this.undoStack.length > this.maxSize) {
       const evicted = this.undoStack.shift();
-      evicted?.command.discard?.(wasm);
+      evicted?.discard?.(wasm);
+    }
+    // [Task #2328] 스냅샷 예산 정합 — WASM 상한 초과 전에 front 축출. push 이후에
+    // 강제해야 방금 명령의 +2 가 계산에 포함된다. 스냅샷을 점유하는 명령만
+    // 예산을 늘리므로 그 경우에만 강제한다(텍스트 편집은 예산 무영향 →
+    // liveSnapshotIds O(n) 스캔 생략, 편집 hot-path 비용 제거).
+    if ((command.snapshotResourceCount?.() ?? 0) > 0) {
+      this.enforceSnapshotBudget(wasm);
     }
 
     return cursorAfter;
   }
 
-  /** Undo — 성공 시 커서 위치 반환, 스택 비었거나 거부 시 null */
+  /**
+   * 아직 외부 commit event를 내보내지 않은 최신 snapshot 실행만 폐기한다.
+   * document-agent의 strict render gate 실패 복구 전용이며 redo에는 남기지 않는다.
+   */
+  rollbackUncommittedSnapshot(
+    expectedType: string,
+    wasm: WasmBridge,
+  ): DocumentPosition | null {
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    const command = this.undoStack[this.undoStack.length - 1];
+    // [Task #5769] 최초 실행 직후의 스냅샷 명령은 before 하나만 들고 있다(after 는 undo
+    // 시점에 잡는다). 종전 상수 2 를 그대로 두면 이 경로가 영영 매칭되지 않아 rollback 이
+    // 조용히 죽는다.
+    if (!command || command.type !== expectedType || command.snapshotResourceCount?.() !== 1) {
+      return null;
+    }
+    const cursorAfter = command.undo(wasm);
+    this.undoStack.pop();
+    command.discard?.(wasm);
+    return cursorAfter;
+  }
+
+  /** Undo — 성공 시 커서 위치 반환, 스택 비었으면 null */
   undo(wasm: WasmBridge): DocumentPosition | null {
-    const entry = this.undoStack.at(-1);
-    if (!entry) return null;
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    const command = this.undoStack[this.undoStack.length - 1];
+    if (!command) return null;
 
+    // [Task #2328] op-우선 + 실패시-드롭 하이브리드.
+    // - 성공: 스택을 이동한다(op 전에 pop 하지 않으므로 성공 엔트리 무손실).
+    // - 실패(예: 복구 불가한 스냅샷 restore 오류): 오래동안 스택 top 에 남겨
+    //   두면 Ctrl+Z 마다 같은 엔트리가 재예외 → 세션 undo 락업이 된다. 재시도로
+    //   복구되지 않는 오류이므로, 오염 엔트리를 제거·discard 하고 전파한다
+    //   (스냅샷 복원은 문서 전체 치환이라 다음(더 오래된) 엔트리 undo 가 안전).
+    let cursorAfter: DocumentPosition;
     try {
-      const cursorAfter = runGateInverse(
-        wasm,
-        entry.undoLabel,
-        entry.redoLabel,
-        () => entry.command.undo(wasm),
-      );
+      cursorAfter = command.undo(wasm);
+    } catch (e) {
+      if (command.retainOnFailure?.()) throw e;
       this.undoStack.pop();
-      this.redoStack.push(entry);
-      return cursorAfter;
-    } catch (error: unknown) {
-      if (error instanceof InvalidEditHandleError) {
-        this.reconcileAfterRefusal(wasm, this.undoStack, entry, 'undo');
-        return null;
-      }
-      throw error;
+      command.discard?.(wasm);
+      throw e;
     }
+    this.undoStack.pop();
+    this.redoStack.push(command);
+    // [Task #5769] undo 가 스냅샷 id 를 늘리므로(엔트리 1 → 2) 여기서도 예산을 강제한다.
+    // 스택 이동 이후에 불러야 방금 늘어난 +1 이 계산에 포함된다.
+    if ((command.snapshotResourceCount?.() ?? 0) > 0) {
+      this.enforceSnapshotBudgetAfterUndo(wasm);
+    }
+    return cursorAfter;
   }
 
-  /** Redo — 성공 시 커서 위치 반환, 스택 비었거나 거부 시 null */
+  /** Redo — 성공 시 커서 위치 반환, 스택 비었으면 null */
   redo(wasm: WasmBridge): DocumentPosition | null {
-    const entry = this.redoStack.at(-1);
-    if (!entry) return null;
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    // 부분 Undo/Redo가 남아 있으면 기존 redo command의 시작 상태가 아니다.
+    // 먼저 Undo 복원을 완료해야 더 최신 명령을 안전하게 다시 실행할 수 있다.
+    if (this.peekUndoTop()?.retainOnFailure?.()) return null;
+    const command = this.redoStack[this.redoStack.length - 1];
+    if (!command) return null;
 
+    // [Task #2328] undo 와 동일 하이브리드 — 성공 시 이동, 실패 시 오염 엔트리 드롭.
+    let cursorAfter: DocumentPosition;
     try {
-      const cursorAfter = runGateInverse(
-        wasm,
-        entry.redoLabel,
-        entry.undoLabel,
-        () => entry.command.execute(wasm),
-      );
+      cursorAfter = command.execute(wasm);
+    } catch (e) {
       this.redoStack.pop();
-      this.undoStack.push(entry);
-      return cursorAfter;
-    } catch (error: unknown) {
-      if (error instanceof InvalidEditHandleError) {
-        this.reconcileAfterRefusal(wasm, this.redoStack, entry, 'redo');
-        return null;
+      if (command.retainOnFailure?.()) {
+        // 부분 Redo는 이미 문서에 반영됐다. 이전 명령보다 먼저 Undo해야 한다.
+        this.undoStack.push(command);
+      } else {
+        command.discard?.(wasm);
       }
-      throw error;
+      throw e;
     }
+    this.captureExecutionEffects(command);
+    this.redoStack.pop();
+    this.undoStack.push(command);
+    return cursorAfter;
   }
 
-  /** execute() 없이 히스토리에만 기록 (IME compositionend, 개체 이동 완료 등) */
-  recordWithoutExecute(command: EditCommand | null | undefined, wasm: WasmBridge, beforeLabel?: string | null): void {
-    if (!command) {
-      if (this.isSuspended(wasm)) throw new HistorySuspendedError();
-      return;
-    }
-    this.assertRecordingAllowed(command, wasm);
-    if (wasm.editHistoryDisabledReason !== null) {
-      command.discard?.(wasm);
-      return;
-    }
-    const labels = this.resolveRecordedLabels(command, wasm, beforeLabel);
-    const epoch = stateLabelOf(wasm)?.split(':')[0];
-    if (!labels || labels.undoLabel.split(':')[0] !== epoch || labels.redoLabel.split(':')[0] !== epoch) {
-      command.discard?.(wasm);
-      return;
-    }
-
-    const entry: HistoryEntry = {
-      command,
-      undoLabel: labels.undoLabel,
-      redoLabel: labels.redoLabel,
-    };
-
-    // 직전 명령과 연속 상태 라벨이 일치할 때만 병합 시도
+  /** execute() 없이 히스토리에만 기록 (IME compositionend용 — 텍스트가 이미 문서에 있는 경우) */
+  recordWithoutExecute(command: EditCommand, wasm?: WasmBridge): void {
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
+    // 직전 명령과 병합 시도
     if (this.undoStack.length > 0) {
       const last = this.undoStack[this.undoStack.length - 1];
-      if (last.undoLabel === entry.redoLabel) {
-        const merged = last.command.mergeWith(command, wasm);
-        if (merged) {
-          this.undoStack[this.undoStack.length - 1] = {
-            command: merged,
-            undoLabel: entry.undoLabel,
-            redoLabel: last.redoLabel,
-          };
-          discardEntries(this.redoStack, wasm);
-          this.redoStack = [];
-          return;
+      const merged = last.mergeWith(command);
+      if (merged) {
+        this.undoStack[this.undoStack.length - 1] = merged;
+        if (wasm) {
+          discardAll(this.redoStack, wasm);
         }
+        this.redoStack = [];
+        return;
       }
     }
 
-    this.undoStack.push(entry);
-    discardEntries(this.redoStack, wasm);
+    this.undoStack.push(command);
+    if (wasm) {
+      discardAll(this.redoStack, wasm);
+    }
     this.redoStack = [];
 
     if (this.undoStack.length > this.maxSize) {
       const evicted = this.undoStack.shift();
-      evicted?.command.discard?.(wasm);
+      if (wasm) evicted?.discard?.(wasm);
     }
-  }
 
-  private resolveRecordedLabels(
-    command: EditCommand,
-    wasm: WasmBridge,
-    beforeLabel?: string | null,
-  ): { undoLabel: string; redoLabel: string } | null {
-    // 스스로 라벨을 봉인하는 명령(스냅샷 쌍·편집 핸들)은 그 라벨로만 기록한다. 만들지 못하면
-    // (자원 부재·명시 라벨 불일치) 직전 상태 라벨로 짝을 추측하지 않고 기록하지 않는다.
-    if (typeof command.recordedLabels === 'function') return command.recordedLabels(wasm);
-    const after = stateLabelOf(wasm);
-    const before = beforeLabel ?? previousStateLabelOf(wasm);
-    if (!after || !before) return null;
-    return { undoLabel: after, redoLabel: before };
-  }
-
-  /**
-   * 거부(InvalidEditHandle) 뒤 두 스택을 모두 살아 있는 라벨에 맞춘다.
-   * 각 스택은 적용 라벨(undo는 undoLabel, redo는 redoLabel)이 live와 같은 가장
-   * 높은 항목까지만 남긴다. 게이트가 원자적으로 롤백해 라벨이 그대로면 꼭대기가
-   * 여전히 맞아 아무것도 버리지 않고, 대역 밖 변이로 라벨이 바뀌었으면 반대쪽
-   * 스택에 남은 유령 항목까지 함께 정리한다.
-   */
-  private reconcileWithLiveLabel(wasm: WasmBridge): void {
-    const live = stateLabelOf(wasm);
-    discardEntries(applicableSuffix(this.undoStack, entry => entry.undoLabel, live), wasm);
-    discardEntries(applicableSuffix(this.redoStack, entry => entry.redoLabel, live), wasm);
-  }
-
-  /**
-   * 거부 뒤 정리. 거부된 꼭대기 항목의 역실행 자원(네이티브 스냅샷·편집 핸들)이 영구히
-   * 사라졌으면 라벨이 맞아도 다시 시도할 수 없으므로, 그 항목과 그 항목을 지나야만 닿는
-   * 같은 스택의 나머지 항목을 모두 버린다. 자원이 남아 있는 일시적 롤백이면 아무것도
-   * 버리지 않는다. 이어서 두 스택을 live 라벨에 맞춘다.
-   */
-  private reconcileAfterRefusal(
-    wasm: WasmBridge,
-    stack: HistoryEntry[],
-    entry: HistoryEntry,
-    direction: 'undo' | 'redo',
-  ): void {
-    if (stack.at(-1) === entry && entry.command.inverseAvailable?.(wasm, direction) === false) {
-      discardEntries(stack.splice(0), wasm);
+    // [#6332] 예산 불변식(live id <= SNAPSHOT_ID_BUDGET)의 남은 push 진입점.
+    // 현재 record 경로 커맨드는 스냅샷을 들지 않아 no-op 이지만, 스냅샷 보유
+    // 커맨드가 이 경로에 추가되면 execute 와 같은 강제 없이는 무통보 축출이
+    // 재발한다(#2328). push·축출 이후에 강제해야 방금 명령이 계수에 반영된다.
+    if (wasm) {
+      this.enforceSnapshotBudget(wasm);
     }
-    this.reconcileWithLiveLabel(wasm);
-  }
-
-  entryLabels(): {
-    undo: Array<{ type: string; undoLabel: string; redoLabel: string }>;
-    redo: Array<{ type: string; undoLabel: string; redoLabel: string }>;
-  } {
-    return {
-      undo: this.undoStack.map(e => ({ type: e.command.type, undoLabel: e.undoLabel, redoLabel: e.redoLabel })),
-      redo: this.redoStack.map(e => ({ type: e.command.type, undoLabel: e.undoLabel, redoLabel: e.redoLabel })),
-    };
   }
 
   canUndo(): boolean { return this.undoStack.length > 0; }
-  canRedo(): boolean { return this.redoStack.length > 0; }
+  canRedo(): boolean { return this.redoStack.length > 0 && !this.peekUndoTop()?.retainOnFailure?.(); }
 
-  isSuspended(wasm: WasmBridge): boolean { return (suspended.get(wasm) ?? 0) > 0; }
+  /**
+   * [Task #2337] 직전 undo/redo 로 방금 이동한 커맨드를 조회한다.
+   * undo() 후 방금 되돌린 커맨드는 redoStack top(peekRedoTop), redo() 후 방금 다시
+   * 실행한 커맨드는 undoStack top(peekUndoTop). InputHandler 가 HF/FN 편집 커맨드의
+   * editContext() 를 읽어 커서 모드를 복원하는 데 쓴다(본문 커맨드면 null-컨텍스트).
+   */
+  peekUndoTop(): EditCommand | null { return this.undoStack[this.undoStack.length - 1] ?? null; }
+  peekRedoTop(): EditCommand | null { return this.redoStack[this.redoStack.length - 1] ?? null; }
 
-  private assertRecordingAllowed(command: EditCommand, wasm: WasmBridge): void {
-    if (this.isSuspended(wasm)) {
-      command.discard?.(wasm);
-      throw new HistorySuspendedError();
-    }
-  }
-
-  /** 히스토리 초기화 (문서 로드 또는 비기록 변이 시). wasm이 있으면 리소스도 해제. */
+  /** 히스토리 초기화 (문서 로드 시). wasm이 있으면 스냅샷 리소스도 해제. */
   clear(wasm?: WasmBridge): void {
     if (wasm) {
-      discardEntries(this.undoStack, wasm);
-      discardEntries(this.redoStack, wasm);
+      discardAll(this.undoStack, wasm);
+      discardAll(this.redoStack, wasm);
     }
     this.undoStack = [];
     this.redoStack = [];
+    this.lastExecutionEffects = NO_TEXT_MUTATION_EFFECTS;
   }
 }

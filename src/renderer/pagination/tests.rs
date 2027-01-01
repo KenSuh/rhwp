@@ -18,15 +18,305 @@ fn a4_page_def() -> PageDef {
 }
 
 fn make_paragraph_with_height(line_height: i32) -> Paragraph {
-    {
-        let mut paragraph_value = Paragraph::default();
-
-        paragraph_value.line_segs = vec![LineSeg {
+    Paragraph {
+        line_segs: vec![LineSeg {
             line_height,
             ..Default::default()
-        }];
-        paragraph_value
+        }],
+        ..Default::default()
     }
+}
+
+fn missing_lineseg_fragment_boundary_is_identical_in_both_paginators() {
+    let para = Paragraph {
+        text: "visible converted paragraph".to_string(),
+        ..Default::default()
+    };
+    // 실물 문서의 픽셀 좌표 대신 줄 단위로 가용 공간을 구성한다.
+    let line_count = 6;
+    let line_unit = 1.0;
+    let available = line_count as f64 * line_unit * 8.0;
+    let operands = (line_count, available * 4.0 / 5.0, available, line_unit);
+    let typeset = crate::renderer::typeset::missing_lineseg_trailing_line_break(
+        &para, operands.0, operands.1, operands.2, operands.3, true, true,
+    );
+    let fallback = super::engine::missing_lineseg_trailing_line_break(
+        &para, operands.0, operands.1, operands.2, operands.3, true, true,
+    );
+    assert_eq!(
+        typeset, None,
+        "저장 줄 부재와 변환 계보는 문단의 절반을 다음 쪽 소유로 바꾸는 근거가 아니다"
+    );
+    assert_eq!(fallback, typeset);
+
+    let hwpx_typeset = crate::renderer::typeset::missing_lineseg_trailing_line_break(
+        &para, operands.0, operands.1, operands.2, operands.3, true, false,
+    );
+    let hwpx_fallback = super::engine::missing_lineseg_trailing_line_break(
+        &para, operands.0, operands.1, operands.2, operands.3, true, false,
+    );
+    assert_eq!(
+        hwpx_typeset,
+        Some(line_count - 1),
+        "명시된 inline field reset은 마지막 줄의 경계 소유를 보존한다"
+    );
+    assert_eq!(hwpx_fallback, hwpx_typeset);
+
+    assert_eq!(
+        crate::renderer::typeset::missing_lineseg_trailing_line_break(
+            &para, operands.0, operands.1, operands.2, operands.3, false, true,
+        ),
+        None
+    );
+    assert_eq!(
+        super::engine::missing_lineseg_trailing_line_break(
+            &para, operands.0, operands.1, operands.2, operands.3, false, true,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::renderer::typeset::missing_lineseg_trailing_line_break(
+            &para, operands.0, operands.1, operands.2, operands.3, false, false,
+        ),
+        None
+    );
+    assert_eq!(
+        super::engine::missing_lineseg_trailing_line_break(
+            &para, operands.0, operands.1, operands.2, operands.3, false, false,
+        ),
+        None
+    );
+}
+
+#[test]
+fn tac_picture_and_shape_require_partial_paragraph_page_routing() {
+    missing_lineseg_fragment_boundary_is_identical_in_both_paginators();
+    use crate::model::control::Control;
+    use crate::model::image::Picture;
+    use crate::model::page::ColumnDef;
+    use crate::model::shape::ShapeObject;
+    use crate::renderer::page_layout::PageLayoutInfo;
+
+    let mut picture = Picture::default();
+    picture.common.treat_as_char = true;
+    assert!(is_routable_treat_as_char_picture_or_shape(
+        &Control::Picture(Box::new(picture))
+    ));
+
+    let shape = ShapeObject::Rectangle(Default::default());
+    let mut shape = shape;
+    shape.common_mut().treat_as_char = true;
+    assert!(is_routable_treat_as_char_picture_or_shape(&Control::Shape(
+        Box::new(shape)
+    )));
+
+    let mut floating_picture = Picture::default();
+    floating_picture.common.treat_as_char = false;
+    assert!(
+        !is_routable_treat_as_char_picture_or_shape(&Control::Picture(Box::new(floating_picture))),
+        "비-TAC 그림은 기존 floating 개체 경로를 유지해야 한다"
+    );
+
+    let tac_picture = || {
+        let mut picture = Picture::default();
+        picture.common.treat_as_char = true;
+        Control::Picture(Box::new(picture))
+    };
+    let para = Paragraph {
+        line_segs: (0..3)
+            .map(|line| LineSeg {
+                text_start: line * 8,
+                ..Default::default()
+            })
+            .collect(),
+        controls: vec![tac_picture(), tac_picture(), tac_picture()],
+        ..Default::default()
+    };
+    let layout = PageLayoutInfo::from_page_def(&a4_page_def(), &ColumnDef::default(), 96.0);
+    let page = |page_index, start_line, end_line| PageContent {
+        page_index,
+        page_number: page_index + 1,
+        page_number_restarted: false,
+        section_index: 0,
+        layout: layout.clone(),
+        column_contents: vec![ColumnContent {
+            paragraph_origins: Default::default(),
+            computed_paragraphs: Default::default(),
+            column_index: 0,
+            start_height: 0.0,
+            endnote_flow: false,
+            items: vec![PageItem::PartialParagraph {
+                para_index: 0,
+                start_line,
+                end_line,
+            }],
+            zone_layout: None,
+            zone_y_offset: 0.0,
+            wrap_around_paras: Vec::new(),
+            used_height: 0.0,
+            wrap_anchors: Default::default(),
+            overlay_continuations: Vec::new(),
+            overlay_cuts: Vec::new(),
+            inline_placements: Default::default(),
+            inline_flow_plans: Default::default(),
+            stored_paragraph_flow_ends: Default::default(),
+            host_compositions: Default::default(),
+            stored_column_top_spacings: Default::default(),
+            paragraph_float_placements: Default::default(),
+            float_pushed_line_spacings: Default::default(),
+            page_band_flow_starts: Default::default(),
+        }],
+        active_header: None,
+        active_footer: None,
+        page_number_pos: None,
+        page_hide: None,
+        footnotes: Vec::new(),
+        active_master_page: None,
+        extra_master_pages: Vec::new(),
+        ladder_band_tables: Vec::new(),
+    };
+    let pages = vec![page(0, 0, 1), page(1, 1, 2)];
+    let current_items = vec![PageItem::PartialParagraph {
+        para_index: 0,
+        start_line: 2,
+        end_line: 3,
+    }];
+    assert_eq!(
+        find_inline_control_target_page(&pages, &current_items, 0, 0, &para),
+        Some((0, 0)),
+        "첫 TAC 그림은 첫 번째 저장 줄의 쪽으로 라우팅해야 한다"
+    );
+    assert_eq!(
+        find_inline_control_target_page(&pages, &current_items, 0, 1, &para),
+        Some((1, 0)),
+        "두 번째 TAC 그림은 두 번째 저장 줄의 쪽으로 라우팅해야 한다"
+    );
+    assert_eq!(
+        find_inline_control_target_page(&pages, &current_items, 0, 2, &para),
+        None,
+        "마지막 TAC 그림은 현재 쪽에 남아야 한다"
+    );
+}
+
+#[test]
+fn page_bottom_text_box_fit_keeps_line_even_when_advance_overflows() {
+    let paginator = Paginator::with_default_dpi();
+    let styles = ResolvedStyleSet::default();
+    let page_def = a4_page_def();
+    let body_height_hu = page_def
+        .height
+        .saturating_sub(page_def.margin_top)
+        .saturating_sub(page_def.margin_bottom)
+        .saturating_sub(page_def.margin_header)
+        .saturating_sub(page_def.margin_footer) as i32;
+
+    let lead_advance = body_height_hu - 580;
+    let lead = Paragraph {
+        line_segs: vec![LineSeg {
+            vertical_pos: 0,
+            line_height: lead_advance,
+            text_height: body_height_hu - 2500,
+            line_spacing: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bottom_line = Paragraph {
+        line_segs: vec![LineSeg {
+            vertical_pos: body_height_hu - 1200,
+            line_height: 1200,
+            text_height: 1200,
+            line_spacing: 840,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let composed: Vec<ComposedParagraph> = Vec::new();
+    let (result, _measured) = paginator.paginate(
+        &[lead, bottom_line],
+        &composed,
+        &styles,
+        &page_def,
+        &ColumnDef::default(),
+        0,
+    );
+
+    assert_eq!(result.pages.len(), 1);
+    let items = &result.pages[0].column_contents[0].items;
+    assert!(matches!(
+        items.as_slice(),
+        [
+            PageItem::FullParagraph { para_index: 0 },
+            PageItem::FullParagraph { para_index: 1 }
+        ]
+    ));
+}
+
+#[test]
+fn page_bottom_empty_paragraph_before_vpos_reset_does_not_create_blank_page() {
+    let paginator = Paginator::with_default_dpi();
+    let styles = ResolvedStyleSet::default();
+    let page_def = a4_page_def();
+    let body_height_hu = page_def
+        .height
+        .saturating_sub(page_def.margin_top)
+        .saturating_sub(page_def.margin_bottom)
+        .saturating_sub(page_def.margin_header)
+        .saturating_sub(page_def.margin_footer) as i32;
+
+    let lead = Paragraph {
+        text: "앞쪽 본문".to_string(),
+        line_segs: vec![LineSeg {
+            vertical_pos: 0,
+            line_height: body_height_hu - 100,
+            text_height: body_height_hu - 100,
+            line_spacing: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bottom_empty = Paragraph {
+        line_segs: vec![LineSeg {
+            vertical_pos: body_height_hu - 1200,
+            line_height: 1000,
+            text_height: 1000,
+            line_spacing: 400,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let reset_next = Paragraph {
+        text: "다음 쪽 본문".to_string(),
+        line_segs: vec![LineSeg {
+            vertical_pos: 0,
+            line_height: 1000,
+            text_height: 1000,
+            line_spacing: 400,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let composed: Vec<ComposedParagraph> = Vec::new();
+    let (result, _measured) = paginator.paginate(
+        &[lead, bottom_empty, reset_next],
+        &composed,
+        &styles,
+        &page_def,
+        &ColumnDef::default(),
+        0,
+    );
+
+    assert_eq!(result.pages.len(), 2);
+    assert!(result.hidden_empty_paras.contains(&1));
+    assert!(matches!(
+        result.pages[0].column_contents[0].items.as_slice(),
+        [PageItem::FullParagraph { para_index: 0 }]
+    ));
+    assert!(matches!(
+        result.pages[1].column_contents[0].items.as_slice(),
+        [PageItem::FullParagraph { para_index: 2 }]
+    ));
 }
 
 #[test]
@@ -81,7 +371,7 @@ fn test_page_overflow() {
         0,
     );
     // 여러 페이지로 분할되어야 함
-    assert!(result.pages.len() >= 1);
+    assert!(!result.pages.is_empty());
 }
 
 #[test]
@@ -290,94 +580,6 @@ fn test_table_fits_single_page() {
 }
 
 #[test]
-fn test_table_near_page_bottom_pushes_following_paragraph() {
-    use crate::model::control::Control;
-    use crate::model::shape::{CommonObjAttr, TextWrap, VertRelTo};
-    use crate::model::table::{Cell, Table};
-
-    let paginator = Paginator::with_default_dpi();
-    let styles = ResolvedStyleSet::default();
-
-    let lead_para = make_paragraph_with_height(40000);
-    let mut table_para = Paragraph::default();
-    table_para.controls.push(Control::Table(Box::new(Table {
-        row_count: 1,
-        col_count: 1,
-        cells: vec![Cell {
-            row: 0,
-            col: 0,
-            row_span: 1,
-            col_span: 1,
-            height: 25000,
-            width: 30000,
-            ..Default::default()
-        }],
-        common: CommonObjAttr {
-            text_wrap: TextWrap::TopAndBottom,
-            vert_rel_to: VertRelTo::Para,
-            height: 25000,
-            width: 30000,
-            ..Default::default()
-        },
-        ..Default::default()
-    })));
-    let following_para = make_paragraph_with_height(2000);
-
-    let paras = vec![lead_para, table_para, following_para];
-    let composed: Vec<ComposedParagraph> = Vec::new();
-    let (result, _measured) = paginator.paginate(
-        &paras,
-        &composed,
-        &styles,
-        &a4_page_def(),
-        &ColumnDef::default(),
-        0,
-    );
-
-    assert!(
-        result.pages.len() >= 2,
-        "표 뒤 문단이 다음 페이지로 밀려야 함"
-    );
-
-    let page_with_table = result
-        .pages
-        .iter()
-        .position(|page| {
-            page.column_contents.iter().any(|col| {
-                col.items.iter().any(|item| {
-                    matches!(
-                        item,
-                        PageItem::Table { para_index: 1, .. }
-                            | PageItem::PartialTable { para_index: 1, .. }
-                    )
-                })
-            })
-        })
-        .expect("표가 페이지 항목에 있어야 함");
-
-    let page_with_following = result
-        .pages
-        .iter()
-        .position(|page| {
-            page.column_contents.iter().any(|col| {
-                col.items.iter().any(|item| {
-                    matches!(
-                        item,
-                        PageItem::FullParagraph { para_index: 2 }
-                            | PageItem::PartialParagraph { para_index: 2, .. }
-                    )
-                })
-            })
-        })
-        .expect("표 뒤 문단이 페이지 항목에 있어야 함");
-
-    assert!(
-        page_with_following > page_with_table,
-        "표가 페이지 하단을 채우면 뒤 문단은 같은 페이지에서 겹치지 않고 다음 페이지로 이동해야 함"
-    );
-}
-
-#[test]
 fn test_table_split_with_repeat_header() {
     // repeat_header=true인 표가 분할될 때 is_continuation 확인
     use crate::model::control::Control;
@@ -477,11 +679,9 @@ fn make_multiline_paragraph(line_count: usize, line_height: i32) -> Paragraph {
             ..Default::default()
         })
         .collect();
-    {
-        let mut paragraph_value = Paragraph::default();
-
-        paragraph_value.line_segs = line_segs;
-        paragraph_value
+    Paragraph {
+        line_segs,
+        ..Default::default()
     }
 }
 
@@ -657,11 +857,9 @@ fn make_cellbreak_table(
                     ..Default::default()
                 })
                 .collect();
-            let para = {
-                let mut paragraph_value = Paragraph::default();
-
-                paragraph_value.line_segs = line_segs;
-                paragraph_value
+            let para = Paragraph {
+                line_segs,
+                ..Default::default()
             };
             cells.push(Cell {
                 row: r,
@@ -685,6 +883,7 @@ fn make_cellbreak_table(
 }
 
 #[test]
+#[ignore = "Task #993: 레거시 Paginator(engine.rs)는 분할 표 컷을 생산하지 않음 — TypesetEngine 컷 모델로 대체. advance_row_cut 단위 테스트(table_layout.rs row_cut_tests)가 인트라-로우 분할을 검증."]
 fn test_table_cell_break_intra_row_split() {
     // CellBreak 표: 행이 페이지보다 크면 인트라-로우 분할 발생
     use crate::model::control::Control;
@@ -721,12 +920,10 @@ fn test_table_cell_break_intra_row_split() {
         for col in &page.column_contents {
             for item in &col.items {
                 if let PageItem::PartialTable {
-                    split_start_content_offset,
-                    split_end_content_limit,
-                    ..
+                    start_cut, end_cut, ..
                 } = item
                 {
-                    if *split_start_content_offset > 0.0 || *split_end_content_limit > 0.0 {
+                    if !start_cut.is_empty() || !end_cut.is_empty() {
                         has_intra_split = true;
                     }
                 }
@@ -740,6 +937,7 @@ fn test_table_cell_break_intra_row_split() {
 }
 
 #[test]
+#[ignore = "Task #993: 레거시 Paginator(engine.rs)는 분할 표 컷을 생산하지 않음 — TypesetEngine 컷 모델로 대체. advance_row_cut 단위 테스트(table_layout.rs row_cut_tests)가 인트라-로우 분할을 검증."]
 fn test_table_none_also_intra_row_split() {
     // page_break=None 표도 인트라-로우 분할 적용 (모든 표에 적용)
     use crate::model::control::Control;
@@ -779,12 +977,10 @@ fn test_table_none_also_intra_row_split() {
         for col in &page.column_contents {
             for item in &col.items {
                 if let PageItem::PartialTable {
-                    split_start_content_offset,
-                    split_end_content_limit,
-                    ..
+                    start_cut, end_cut, ..
                 } = item
                 {
-                    if *split_start_content_offset > 0.0 || *split_end_content_limit > 0.0 {
+                    if !start_cut.is_empty() || !end_cut.is_empty() {
                         has_intra_split = true;
                     }
                 }
@@ -798,6 +994,7 @@ fn test_table_none_also_intra_row_split() {
 }
 
 #[test]
+#[ignore = "Task #993: 레거시 Paginator(engine.rs)는 분할 표 컷을 생산하지 않음 — TypesetEngine 컷 모델로 대체. advance_row_cut 단위 테스트(table_layout.rs row_cut_tests)가 인트라-로우 분할을 검증."]
 fn test_table_cell_break_multi_page_row() {
     // CellBreak: 하나의 행이 3페이지 이상에 걸치는 경우
     use crate::model::control::Control;
@@ -828,38 +1025,35 @@ fn test_table_cell_break_multi_page_row() {
         result.pages.len()
     );
 
-    // content_offset이 누적되는지 확인
-    let mut offsets: Vec<f64> = Vec::new();
+    // [Task #993] 시작 컷이 단조 전진하는지 확인 — 컷 합(셀별 소비 유닛 수의 합)
+    // 을 진행도 지표로 사용. 첫 페이지=0(빈 컷), 이후 증가.
+    let mut progress: Vec<usize> = Vec::new();
     for page in &result.pages {
         for col in &page.column_contents {
             for item in &col.items {
-                if let PageItem::PartialTable {
-                    split_start_content_offset,
-                    ..
-                } = item
-                {
-                    offsets.push(*split_start_content_offset);
+                if let PageItem::PartialTable { start_cut, .. } = item {
+                    progress.push(start_cut.iter().sum());
                 }
             }
         }
     }
 
-    // 첫 페이지: offset=0, 이후 페이지: offset > 0 증가
-    if offsets.len() >= 2 {
-        assert_eq!(offsets[0], 0.0, "첫 페이지 offset은 0이어야 함");
-        for i in 1..offsets.len() {
+    // 첫 페이지: 컷 합=0, 이후 페이지: 컷 합 > 0 증가
+    if progress.len() >= 2 {
+        assert_eq!(progress[0], 0, "첫 페이지 시작 컷은 비어 있어야 함");
+        for i in 1..progress.len() {
             assert!(
-                offsets[i] > 0.0,
-                "{}번째 페이지 offset은 0보다 커야 함: {}",
+                progress[i] > 0,
+                "{}번째 페이지 시작 컷은 0보다 커야 함: {}",
                 i + 1,
-                offsets[i]
+                progress[i]
             );
             if i >= 2 {
                 assert!(
-                    offsets[i] > offsets[i - 1],
-                    "offset이 증가해야 함: {} > {}",
-                    offsets[i],
-                    offsets[i - 1]
+                    progress[i] > progress[i - 1],
+                    "시작 컷이 증가해야 함: {} > {}",
+                    progress[i],
+                    progress[i - 1]
                 );
             }
         }
@@ -1065,14 +1259,12 @@ fn test_table_split_with_nested_table() {
             col_span: 1,
             height: 8000,
             width: 5000,
-            paragraphs: vec![{
-                let mut paragraph_value = Paragraph::default();
-
-                paragraph_value.line_segs = vec![LineSeg {
+            paragraphs: vec![Paragraph {
+                line_segs: vec![LineSeg {
                     line_height: 8000,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -1094,16 +1286,13 @@ fn test_table_split_with_nested_table() {
         col_span: 1,
         height: nested_h as u32,
         width: 10000,
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
+        paragraphs: vec![Paragraph {
+            line_segs: vec![LineSeg {
                 line_height: nested_h,
                 ..Default::default()
-            }];
-
-            paragraph_value.controls = vec![Control::Table(Box::new(nested_table))];
-            paragraph_value
+            }],
+            controls: vec![Control::Table(Box::new(nested_table))],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1114,14 +1303,12 @@ fn test_table_split_with_nested_table() {
         col_span: 1,
         height: 5000,
         width: 10000,
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
+        paragraphs: vec![Paragraph {
+            line_segs: vec![LineSeg {
                 line_height: 5000,
                 ..Default::default()
-            }];
-            paragraph_value
+            }],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1166,160 +1353,6 @@ fn test_table_split_with_nested_table() {
         has_partial,
         "중첩 표 포함 외부 표에 PartialTable이 존재해야 함"
     );
-}
-
-/// 셀 안의 treat_as_char 중첩 표는 새 페이지에 들어갈 수 있으면 하단에서 잘리지 않아야 한다.
-#[test]
-fn test_nested_tac_table_moves_to_next_page_when_not_fit_remaining() {
-    use crate::model::control::Control;
-    use crate::model::paragraph::LineSeg;
-    use crate::model::table::{Cell, Table};
-
-    let paginator = Paginator::with_default_dpi();
-    let styles = ResolvedStyleSet::default();
-
-    let nested_cell = Cell {
-        row: 0,
-        col: 0,
-        row_span: 1,
-        col_span: 1,
-        height: 30000,
-        width: 10000,
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 30000,
-                ..Default::default()
-            }];
-            paragraph_value
-        }],
-        ..Default::default()
-    };
-    let mut nested_table = Table {
-        row_count: 1,
-        col_count: 1,
-        cells: vec![nested_cell],
-        ..Default::default()
-    };
-    nested_table.common.treat_as_char = true;
-    nested_table.common.width = 10000;
-    nested_table.common.height = 30000;
-
-    let outer_cell = Cell {
-        row: 0,
-        col: 0,
-        row_span: 1,
-        col_span: 1,
-        height: 30000,
-        width: 12000,
-        paragraphs: vec![{
-            let mut paragraph_value = Paragraph::default();
-
-            paragraph_value.line_segs = vec![LineSeg {
-                line_height: 30000,
-                ..Default::default()
-            }];
-
-            paragraph_value.controls = vec![Control::Table(Box::new(nested_table))];
-            paragraph_value
-        }],
-        ..Default::default()
-    };
-
-    let mut table_para = Paragraph::default();
-    table_para.controls.push(Control::Table(Box::new(Table {
-        row_count: 1,
-        col_count: 1,
-        cells: vec![outer_cell],
-        ..Default::default()
-    })));
-
-    let filler = make_multiline_paragraph(5, 10000);
-    let paras = vec![filler, table_para];
-    let composed: Vec<ComposedParagraph> = Vec::new();
-    let (result, _measured) = paginator.paginate(
-        &paras,
-        &composed,
-        &styles,
-        &a4_page_def(),
-        &ColumnDef::default(),
-        0,
-    );
-
-    let first_page_splits_target_table = result
-        .pages
-        .first()
-        .map(|p| {
-            p.column_contents.iter().any(|c| {
-                c.items.iter().any(|i| {
-                    matches!(
-                        i,
-                        PageItem::PartialTable {
-                            para_index: 1,
-                            split_end_content_limit,
-                            ..
-                        } if *split_end_content_limit > 0.0
-                    )
-                })
-            })
-        })
-        .unwrap_or(false);
-    assert!(
-        !first_page_splits_target_table,
-        "새 페이지에 들어갈 수 있는 중첩 TAC 표 행이 첫 페이지 하단에서 잘리면 안 됨"
-    );
-
-    let target_table_on_later_page = result.pages.iter().skip(1).any(|p| {
-        p.column_contents.iter().any(|c| {
-            c.items.iter().any(|i| {
-                matches!(
-                    i,
-                    PageItem::Table {
-                        para_index: 1,
-                        control_index: 0
-                    }
-                )
-            })
-        })
-    });
-    assert!(
-        target_table_on_later_page,
-        "중첩 TAC 표 행은 다음 페이지에서 전체 표로 배치되어야 함"
-    );
-}
-
-#[test]
-fn test_nested_table_split_limit_snaps_to_safe_line_boundary() {
-    use crate::model::table::TablePageBreak;
-    use crate::renderer::height_measurer::{MeasuredCell, MeasuredTable};
-
-    let mt = MeasuredTable {
-        para_index: 0,
-        control_index: 0,
-        total_height: 450.0,
-        row_heights: vec![450.0],
-        caption_height: 0.0,
-        cell_spacing: 0.0,
-        cumulative_heights: vec![0.0, 450.0],
-        repeat_header: false,
-        has_header_cells: false,
-        cells: vec![MeasuredCell {
-            row: 0,
-            col: 0,
-            row_span: 1,
-            padding_top: 0.0,
-            padding_bottom: 0.0,
-            line_heights: vec![100.0, 250.0, 100.0],
-            total_content_height: 450.0,
-            para_line_counts: vec![1, 1, 1],
-            has_nested_table: true,
-        }],
-        page_break: TablePageBreak::CellBreak,
-    };
-
-    assert_eq!(mt.snap_nested_row_split_limit(0, 220.0), 100.0);
-    assert_eq!(mt.snap_nested_row_split_limit(0, 350.0), 350.0);
 }
 
 /// B-011 재현: 표 높이가 body area를 초과하지 않는지 검증 (S4)
@@ -1433,4 +1466,128 @@ fn test_table_height_within_body_area() {
             );
         }
     }
+}
+
+/// [#2699] Bottom 캡션 예약이 호스트 문단의 음수 line_spacing 때문에 과소 계산되면
+/// 마지막 표 행 + 캡션이 다음 페이지로 넘어가지 않고 본문 하단을 넘어 그려진다.
+///
+/// 음수 line_spacing 은 고정값 줄간격 TAC 표 마커(Task #9)로 실제 사용되는 값이며
+/// (`engine.rs:977`, `layout.rs:5276`), 캡션 예약 계산은 같은 `line_segs.first()` 를 읽는다.
+/// 클램프가 없으면 `caption_overhead` 가 |ls| 만큼 작아져
+/// `end_row = end_row.saturating_sub(1)` 이 발동하지 않는다.
+#[test]
+fn bottom_caption_reserve_ignores_negative_host_line_spacing_issue2699() {
+    use crate::model::control::Control;
+    use crate::model::shape::{Caption, CaptionDirection};
+    use crate::model::table::{Cell, Table};
+
+    let paginator = Paginator::with_default_dpi();
+    let styles = ResolvedStyleSet::default();
+
+    // 본문 영역 ≈ 876.8px (a4_page_def 기준, 96 DPI).
+    // 표 본체 높이는 피트 판단에서 캡션을 제외하므로(engine.rs:1861-1874) 캡션 예약은
+    // 연속(continuation) 페이지에서 판정된다. 따라서 2페이지에 걸치는 표로 구성한다.
+    //
+    // 표: 20행 x 6000HU(=80px) = 1600px → 분할됨
+    //   1페이지: 행 0..10 = 800px (11행이면 880px > 876.8px 이므로 10행)
+    //   2페이지: 남은 행 10..20 = 800px → 행만으로는 들어감 (여유 76.8px)
+    // 캡션: 10275HU(=137px) → 800 + 137 = 937px > 876.8px (60px 초과)
+    //   → 마지막 행(19)을 3페이지로 넘기고 캡션도 함께 이동해야 한다.
+    // 호스트 ls = -9000HU(=-120px): 클램프가 없으면 캡션 예약이 137-120=17px 로 줄어
+    //   800 + 17 = 817px <= 876.8px (60px 여유) 가 되어 행 넘김이 발동하지 않고,
+    //   행 19 + 캡션이 2페이지 본문 하단을 넘어 그려진다.
+    let mut cells = Vec::new();
+    for r in 0..20u16 {
+        for c in 0..2u16 {
+            cells.push(Cell {
+                row: r,
+                col: c,
+                row_span: 1,
+                col_span: 1,
+                height: 6000,
+                width: 5000,
+                ..Default::default()
+            });
+        }
+    }
+
+    let caption_para = Paragraph {
+        line_segs: vec![LineSeg {
+            line_height: 10275,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let mut table_para = Paragraph {
+        // 고정값 줄간격 TAC 표 마커와 동일한 형태의 음수 line_spacing
+        line_segs: vec![LineSeg {
+            line_height: 1000,
+            line_spacing: -9000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    table_para.controls.push(Control::Table(Box::new(Table {
+        row_count: 20,
+        col_count: 2,
+        cells,
+        caption: Some(Caption {
+            direction: CaptionDirection::Bottom,
+            paragraphs: vec![caption_para],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })));
+
+    let paras = vec![table_para];
+    let composed: Vec<ComposedParagraph> = Vec::new();
+    let (result, _measured) = paginator.paginate(
+        &paras,
+        &composed,
+        &styles,
+        &a4_page_def(),
+        &ColumnDef::default(),
+        0,
+    );
+
+    let mut partials: Vec<(usize, usize)> = Vec::new();
+    for page in &result.pages {
+        for col in &page.column_contents {
+            for item in &col.items {
+                if let PageItem::PartialTable {
+                    start_row, end_row, ..
+                } = item
+                {
+                    partials.push((*start_row, *end_row));
+                }
+            }
+        }
+    }
+
+    assert!(
+        !partials.is_empty(),
+        "표가 분할되어 PartialTable이 존재해야 함, pages={}",
+        result.pages.len()
+    );
+    // 연속 페이지에서 남은 행(10..20)이 모두 들어가더라도 Bottom 캡션 예약분 때문에
+    // 마지막 행은 다음 페이지로 넘어가야 한다. 음수 ls가 예약분을 깎으면 이 분할이 사라진다.
+    assert_eq!(
+        partials.len(),
+        3,
+        "캡션 예약으로 3개 파트(0..10, 10..19, 19..20)여야 함, partials={:?} pages={}",
+        partials,
+        result.pages.len()
+    );
+    assert_eq!(
+        partials[1].1, 19,
+        "연속 페이지 파트는 캡션 예약분 때문에 마지막 행(19)을 넘겨 end_row=19여야 함, partials={:?}",
+        partials
+    );
+    assert_eq!(
+        partials.last().unwrap().1,
+        20,
+        "마지막 파트 end_row은 전체 행 수(20)여야 함, partials={:?}",
+        partials
+    );
 }

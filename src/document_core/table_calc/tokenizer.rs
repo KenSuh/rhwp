@@ -1,11 +1,15 @@
 //! 계산식 토크나이저: 문자열 → 토큰 스트림
 
+/// 와일드카드 행을 나타내는 내부 센티널 값. 실제 행 번호(1부터 시작)와
+/// 절대 충돌하지 않도록 0이 아닌 u32::MAX를 사용한다.
+pub const WILDCARD_ROW: u32 = u32::MAX;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     /// 숫자 리터럴
     Number(f64),
-    /// 셀 참조 (col_char, row_num) — 예: ('A', 1), ('?', 3)
-    CellRef(char, u32),
+    /// 셀 참조 (column_name, row_num) — 예: ("A", 1), ("AA", 3), ("?", 3)
+    CellRef(String, u32),
     /// 함수 이름 (대문자)
     Function(String),
     /// 방향 지정자
@@ -31,8 +35,8 @@ pub enum DirectionKind {
 }
 
 /// 계산식 문자열을 토큰 스트림으로 변환한다.
-/// 선행 '=' 또는 '@'는 제거한다.
-pub fn tokenize(input: &str) -> Vec<Token> {
+/// 선행 '=' 또는 '@'는 제거한다. 문법 밖 글자나 읽을 수 없는 숫자가 있으면 `None`이다.
+pub fn tokenize(input: &str) -> Option<Vec<Token>> {
     let s = input.trim();
     let s = if s.starts_with('=') || s.starts_with('@') {
         &s[1..]
@@ -61,9 +65,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                 i += 1;
             }
             let num_str: String = chars[start..i].iter().collect();
-            if let Ok(n) = num_str.parse::<f64>() {
-                tokens.push(Token::Number(n));
-            }
+            tokens.push(Token::Number(num_str.parse().ok()?));
             continue;
         }
 
@@ -99,22 +101,38 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                 _ => {}
             }
 
-            // 셀 참조: 1~2글자 열(A-Z/a-z 또는 ?) + 숫자(행) 또는 ?
-            // 예: A1, b3, ?1, A?, ??
-            if upper.len() >= 2 {
-                let first = upper.chars().next().unwrap();
-                let rest: String = upper[first.len_utf8()..].to_string();
-                if (first.is_ascii_alphabetic() || first == '?')
-                    && (rest.chars().all(|c| c.is_ascii_digit()) || rest == "?")
-                {
-                    let row = if rest == "?" {
-                        0 // 와일드카드 행 (0으로 표시)
-                    } else {
-                        rest.parse::<u32>().unwrap_or(0)
-                    };
-                    let col_char = if first == '?' { '?' } else { first };
-                    tokens.push(Token::CellRef(col_char, row));
-                    continue;
+            // 셀 참조: 한 글자 이상 열(A-Z, AA...) 또는 와일드카드 `?` + 행 숫자/`?`.
+            // 뒤에 `(`가 오면 LOG10(...) 같은 함수 이름이므로 셀 참조로 오인하지 않는다.
+            if i >= len || chars[i] != '(' {
+                let col_len = if upper.starts_with('?') {
+                    1
+                } else {
+                    upper
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphabetic())
+                        .count()
+                };
+                if col_len > 0 && col_len < upper.len() {
+                    let col: String = upper.chars().take(col_len).collect();
+                    let rest: String = upper.chars().skip(col_len).collect();
+                    let valid_col = col == "?" || col.chars().all(|c| c.is_ascii_alphabetic());
+                    if valid_col && (rest.chars().all(|c| c.is_ascii_digit()) || rest == "?") {
+                        // 행은 1부터 시작한다 (mydocs/plans/archives/task_370.md).
+                        // 명시적 0행은 와일드카드와 혼동하지 않고 함수 이름 경로로 넘긴다.
+                        let row = if rest == "?" {
+                            Some(WILDCARD_ROW)
+                        } else {
+                            match rest.parse::<u32>() {
+                                Ok(0) => None,
+                                Ok(n) => Some(n),
+                                Err(_) => None,
+                            }
+                        };
+                        if let Some(row) = row {
+                            tokens.push(Token::CellRef(col, row));
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -136,12 +154,13 @@ pub fn tokenize(input: &str) -> Vec<Token> {
             ')' => tokens.push(Token::RParen),
             ',' => tokens.push(Token::Comma),
             ':' => tokens.push(Token::Colon),
-            _ => {} // 알 수 없는 문자 무시
+            // 모르는 글자를 버리면 `=A1*10%`가 A1*10으로 계산된다.
+            _ => return None,
         }
         i += 1;
     }
 
-    tokens
+    Some(tokens)
 }
 
 #[cfg(test)]
@@ -150,30 +169,34 @@ mod tests {
 
     #[test]
     fn test_simple_number() {
-        let tokens = tokenize("=123");
+        let tokens = tokenize("=123").unwrap();
         assert_eq!(tokens, vec![Token::Number(123.0)]);
     }
 
     #[test]
     fn test_cell_ref() {
-        let tokens = tokenize("=A1+B3");
+        let tokens = tokenize("=A1+B3").unwrap();
         assert_eq!(
             tokens,
-            vec![Token::CellRef('A', 1), Token::Plus, Token::CellRef('B', 3),]
+            vec![
+                Token::CellRef("A".into(), 1),
+                Token::Plus,
+                Token::CellRef("B".into(), 3),
+            ]
         );
     }
 
     #[test]
     fn test_function_call() {
-        let tokens = tokenize("=SUM(A1:B5)");
+        let tokens = tokenize("=SUM(A1:B5)").unwrap();
         assert_eq!(
             tokens,
             vec![
                 Token::Function("SUM".into()),
                 Token::LParen,
-                Token::CellRef('A', 1),
+                Token::CellRef("A".into(), 1),
                 Token::Colon,
-                Token::CellRef('B', 5),
+                Token::CellRef("B".into(), 5),
                 Token::RParen,
             ]
         );
@@ -181,7 +204,7 @@ mod tests {
 
     #[test]
     fn test_direction() {
-        let tokens = tokenize("=sum(left)");
+        let tokens = tokenize("=sum(left)").unwrap();
         assert_eq!(
             tokens,
             vec![
@@ -195,23 +218,23 @@ mod tests {
 
     #[test]
     fn test_complex_formula() {
-        let tokens = tokenize("=a1+(b3-3)*2+sum(a1:b5,avg(c3,e5-3))");
+        let tokens = tokenize("=a1+(b3-3)*2+sum(a1:b5,avg(c3,e5-3))").unwrap();
         assert!(tokens.len() > 10);
-        assert_eq!(tokens[0], Token::CellRef('A', 1));
+        assert_eq!(tokens[0], Token::CellRef("A".into(), 1));
         assert_eq!(tokens[1], Token::Plus);
     }
 
     #[test]
     fn test_wildcard() {
-        let tokens = tokenize("=SUM(?1:?3)");
+        let tokens = tokenize("=SUM(?1:?3)").unwrap();
         assert_eq!(
             tokens,
             vec![
                 Token::Function("SUM".into()),
                 Token::LParen,
-                Token::CellRef('?', 1),
+                Token::CellRef("?".into(), 1),
                 Token::Colon,
-                Token::CellRef('?', 3),
+                Token::CellRef("?".into(), 3),
                 Token::RParen,
             ]
         );
@@ -219,7 +242,7 @@ mod tests {
 
     #[test]
     fn test_at_prefix() {
-        let tokens = tokenize("@SUM(A1:A5)");
+        let tokens = tokenize("@SUM(A1:A5)").unwrap();
         assert_eq!(tokens[0], Token::Function("SUM".into()));
     }
 }

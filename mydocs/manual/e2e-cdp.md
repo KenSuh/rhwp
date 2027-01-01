@@ -1,3 +1,10 @@
+---
+kind: guide
+status: active
+canonical: mydocs/manual/e2e_verification_guide.md
+last_verified: 2026-07-17
+---
+
 # CDP를 사용한 E2E 테스트 가이드
 
 > Chrome DevTools Protocol(CDP)을 통해 rhwp-studio 편집기의 E2E 테스트를 자동 실행하고,
@@ -9,9 +16,10 @@
 
 ### 1.1 WASM 빌드
 
+저장소 루트에서 [개발 환경 가이드](dev_environment_guide.md)의 WASM 빌드 절차를 따른다.
+
 ```bash
-# Docker를 사용한 WASM 빌드
-docker compose --env-file .env.docker run --rm wasm
+wasm-pack build --target web --out-dir pkg
 ```
 
 빌드 결과물은 `pkg/` 폴더에 생성된다.
@@ -97,43 +105,9 @@ CHROME_CDP=http://localhost:19222 node e2e/edit-pipeline.test.mjs --mode=host
 
 ### 2.2 전체 테스트 목록
 
-#### 핵심 테스트
-
-| 테스트 파일 | 설명 | 항목 수 |
-|------------|------|---------|
-| `e2e/edit-pipeline.test.mjs` | 편집 파이프라인 통합 검증 (문단 추가/삭제, 표 삽입, 이미지, 글상자, 대량 편집) | 52 |
-| `e2e/text-flow.test.mjs` | 텍스트 플로우 (입력, 줄바꿈, 엔터, 페이지 넘김, Backspace) | 6 |
-
-#### 기능별 테스트
-
-| 테스트 파일 | 설명 | 샘플 파일 |
-|------------|------|----------|
-| `e2e/blogform.test.mjs` | BlogForm_BookReview.hwp 누름틀 안내문 처리 | BlogForm_BookReview.hwp |
-| `e2e/copy-paste.test.mjs` | 텍스트 블럭 복사/붙여넣기 | — |
-| `e2e/footnote-insert.test.mjs` | 각주 삽입 시 문단 위치 검증 | footnote-01.hwp |
-| `e2e/footnote-vpos.test.mjs` | 각주 편집 시 vpos 이상 검증 | footnote-01.hwp |
-| `e2e/line-spacing.test.mjs` | 줄간격 변경에 따른 페이지 넘김 | — |
-| `e2e/page-break.test.mjs` | 강제 쪽 나누기 | biz_plan.hwp |
-| `e2e/shape-inline.test.mjs` | 도형 인라인 컨트롤 — 커서 이동 및 텍스트 삽입 | — |
-| `e2e/shift-end.test.mjs` | Shift+End 선택 범위 검증 | shift-return.hwp |
-| `e2e/typesetting.test.mjs` | 조판 품질 검증 (문단부호 표시) | — |
-| `e2e/responsive.test.mjs` | 반응형 레이아웃 (뷰포트 크기별) | — |
-| `e2e/hwpctl-basic.test.mjs` | hwpctl API 기본 동작 | — |
-
-#### 디버그용 (수동 확인)
-
-| 테스트 파일 | 설명 |
-|------------|------|
-| `e2e/debug-pagination.test.mjs` | 페이지네이션 디버그 |
-| `e2e/debug-table-pos.test.mjs` | 표 위치 디버그 |
-| `e2e/debug-textbox.test.mjs` | 글상자 디버그 |
-
-#### 유틸리티
-
-| 파일 | 설명 |
-|------|------|
-| `e2e/helpers.mjs` | 공통 헬퍼 (테스트 러너, 브라우저 연결, 문서 로드, 검증, 스크린샷, 보고서 생성) |
-| `e2e/report-generator.mjs` | HTML 보고서 생성기 (`TestReporter` 클래스) |
+테스트 스크립트의 단일 권위 목록은 [`rhwp-studio/e2e/MANIFEST.md`](../../rhwp-studio/e2e/MANIFEST.md)다
+(#2353 — 분류·상태·용도·샘플·배선 전수). 파일 추가/변경/폐기 시 MANIFEST 를 함께 갱신하고,
+`python3 scripts/check_e2e_manifest.py` 로 대조를 확인한다 (양방향 대조 + 명명 정합 + 배선 실재).
 
 ### 2.3 headless 모드 (CI용)
 
@@ -181,6 +155,7 @@ runTest('테스트 제목', async ({ page, browser }) => {
 
 옵션:
 - `{ skipLoadApp: true }` — 앱 로드 생략 (hwpctl-basic처럼 별도 HTML 페이지 사용 시)
+- `{ isolatedContext: true }` — 새 브라우저 컨텍스트에서 실행해 첫 로드의 글꼴 선택을 재현하고, 테스트가 만든 컨텍스트만 닫는다.
 
 ### 3.2 문서 로드 패턴
 
@@ -196,6 +171,17 @@ await createNewDocument(page);  // eventBus emit + 캔버스 대기
 const { pageCount } = await loadHwpFile(page, 'biz_plan.hwp');
 // samples/ 폴더에서 fetch → WASM loadDocument → 캔버스 대기
 ```
+
+**일반 편집기의 파일 선택 검증**
+
+```javascript
+await loadApp(page, '?layout=standard');
+await openSampleInStandardEditor(page, 'issue9833/agri_vocational_education_report.hwp');
+```
+
+`openSampleInStandardEditor`는 Vite의 `/samples/`에서 문서를 읽어 Studio의 파일 선택으로 연다.
+새 Chrome 컨텍스트의 **로컬 글꼴 감지** 창에서는 **대체 글꼴로 보기**를 선택한다.
+파일 열기와 글꼴 준비가 끝나고 해당 문서의 첫 캔버스가 그려지면 다음 테스트 동작을 실행한다.
 
 ### 3.3 헬퍼 함수 (helpers.mjs)
 
@@ -215,6 +201,7 @@ const { pageCount } = await loadHwpFile(page, 'biz_plan.hwp');
 | `loadApp(page)` | Vite 서버에서 앱 로드 + WASM 초기화 대기 |
 | `createNewDocument(page)` | 새 빈 문서 생성 + 캔버스 대기 |
 | `loadHwpFile(page, filename)` | HWP 파일 fetch + loadDocument + 캔버스 대기 |
+| `openSampleInStandardEditor(page, sample)` | 일반 편집기에서 샘플 파일 선택, 글꼴 대화상자 처리, 새 문서의 첫 화면 대기 |
 | `waitForCanvas(page, timeout?)` | 편집 영역 캔버스 대기 |
 
 #### 편집/입력
@@ -451,6 +438,7 @@ Error: 편집 영역 캔버스를 찾을 수 없습니다
 
 ### 테스트가 타이밍 문제로 실패
 
+- 첫 문서 열기에서 멈추면 **로컬 글꼴 감지** 창을 확인한다. 일반 편집기 테스트는 [파일 선택 검증](#32-문서-로드-패턴)의 준비 대기를 사용한다.
 - `typeText` 대신 `page.keyboard.type(text, { delay: 5 })`로 빠르게 입력
 - WASM API 직접 호출로 전환 (키보드 입력보다 안정적)
 - 안정화 대기 시간 증가 (`setTimeout` 값 조정)

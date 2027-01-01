@@ -1,5 +1,8 @@
 use crate::wmf::imports::*;
 
+mod shared_bitmaps;
+pub(super) use shared_bitmaps::share_repeated_bitmaps;
+
 #[derive(Clone, Debug)]
 pub struct Node {
     typ: NodeType,
@@ -47,9 +50,46 @@ impl Node {
         self
     }
 
+    pub(super) fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs.get(name).map(String::as_str)
+    }
+
+    /// 합성 ROP의 바깥 svg도 모든 자식이 공유하는 같은 장치 클립을 소비한다.
+    pub(super) fn shared_clip_reference(&self) -> Option<&str> {
+        if let Some(clip) = self.attr("clip-path") {
+            return Some(clip);
+        }
+        let clip = self.inner.first()?.shared_clip_reference()?;
+        self.inner
+            .iter()
+            .skip(1)
+            .all(|child| child.shared_clip_reference() == Some(clip))
+            .then_some(clip)
+    }
+
+    pub(super) fn has_name(&self, name: &str) -> bool {
+        matches!(&self.typ, NodeType::Node(value) if value == name)
+    }
+
     fn escape_text(value: impl ToString) -> String {
         value
             .to_string()
+            .chars()
+            // XML 1.0 허용 문자만 남긴다: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] |
+            // [#x10000-#x10FFFF]. 제어문자를 그대로 흘리면 방출된 SVG 가 불법 XML 이 되어
+            // 뷰어가 렌더를 중단한다 (#3382).
+            .filter(|c| {
+                matches!(
+                    c,
+                    '\u{09}'
+                        | '\u{0A}'
+                        | '\u{0D}'
+                        | '\u{20}'..='\u{D7FF}'
+                        | '\u{E000}'..='\u{FFFD}'
+                        | '\u{10000}'..='\u{10FFFF}'
+                )
+            })
+            .collect::<String>()
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")

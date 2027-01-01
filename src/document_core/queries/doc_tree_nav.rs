@@ -4,7 +4,8 @@
 //! DFS로 순회하여 다음/이전 편집 가능 위치를 찾는다.
 
 use crate::document_core::helpers::{
-    find_control_text_positions, get_textbox_from_shape, navigable_text_len,
+    find_logical_control_positions, get_textbox_from_shape, is_treat_as_char_object_control,
+    navigable_text_len,
 };
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
@@ -57,7 +58,7 @@ pub enum NavResult {
 }
 
 /// 컨트롤이 편집 가능(네비게이션 가능)한지 판별.
-/// Some(true)=TextBox, Some(false)=Table/CharOverlap, None=건너뜀
+/// Some(true)=TextBox, Some(false)=Table/인라인 개체/각주 마커, None=건너뜀
 ///
 /// 텍스트가 전혀 없는 빈 글상자(장식용 프레임 등)는 건너뛴다.
 /// CharOverlap(글자겹침)은 1글자 단위로 건너뛴다 (표와 동일 취급).
@@ -66,21 +67,124 @@ fn classify_navigable(ctrl: &Control) -> Option<bool> {
         Control::Shape(s) => {
             if let Some(tb) = get_textbox_from_shape(s.as_ref()) {
                 // TextBox가 있고 텍스트가 비어있지 않으면 글상자 진입
-                if !tb.paragraphs.iter().all(|p| p.text().is_empty()) {
+                if !tb.paragraphs.iter().all(|p| p.text.is_empty()) {
                     return Some(true);
                 }
             }
-            // TextBox 없거나 비어있는 도형 → 표처럼 1칸 건너뛰기
+            // TextBox 없거나 비어있는 TAC 도형만 표처럼 1칸 건너뛰기
+            s.common().treat_as_char.then_some(false)
+        }
+        Control::Table(_) | Control::Picture(_) | Control::Equation(_) | Control::Form(_)
+            if is_treat_as_char_object_control(ctrl) =>
+        {
             Some(false)
         }
-        Control::Table(_) => Some(false),
-        Control::Picture(_) => Some(false),
-        Control::Equation(_) => Some(false),
+        Control::Footnote(_) => Some(false),
+        Control::Endnote(_) => Some(false),
         // CharOverlap은 layout에서 char_count=1로 처리되므로
         // 별도의 건너뛰기 없이 일반 문자처럼 1칸 이동
         Control::CharOverlap(_) => None,
         _ => None,
     }
+}
+
+fn is_equation_only_navigation_paragraph(para: &Paragraph) -> bool {
+    let mut has_equation = false;
+
+    for ctrl in &para.controls {
+        match ctrl {
+            Control::Equation(_) if is_treat_as_char_object_control(ctrl) => has_equation = true,
+            _ if classify_navigable(ctrl).is_some() => return false,
+            _ => {}
+        }
+    }
+
+    has_equation && para.text.chars().all(|ch| ch == '\u{fffc}')
+}
+
+fn equation_only_virtual_last_offset(para: &Paragraph) -> Option<usize> {
+    if !is_equation_only_navigation_paragraph(para) {
+        return None;
+    }
+
+    let equation_count = para
+        .controls
+        .iter()
+        .filter(|ctrl| {
+            matches!(ctrl, Control::Equation(_)) && is_treat_as_char_object_control(ctrl)
+        })
+        .count();
+    if equation_count == 0 {
+        None
+    } else {
+        Some(equation_count * 2 - 1)
+    }
+}
+
+fn equation_only_next_offset(para: &Paragraph, char_offset: usize, forward: bool) -> Option<usize> {
+    let last_offset = equation_only_virtual_last_offset(para)?;
+    if forward {
+        if char_offset >= last_offset {
+            return None;
+        }
+        let next = if char_offset.is_multiple_of(2) {
+            char_offset + 1
+        } else {
+            char_offset + 2
+        };
+        Some(next.min(last_offset))
+    } else {
+        if char_offset == 0 {
+            return None;
+        }
+        let prev = if char_offset % 2 == 1 {
+            char_offset - 1
+        } else {
+            char_offset.saturating_sub(2)
+        };
+        Some(prev)
+    }
+}
+
+fn equation_control_at_position(
+    para: &Paragraph,
+    ctrl_positions: &[usize],
+    logical_pos: usize,
+) -> bool {
+    para.controls.iter().enumerate().any(|(ci, ctrl)| {
+        matches!(ctrl, Control::Equation(_))
+            && is_treat_as_char_object_control(ctrl)
+            && ctrl_positions.get(ci).copied() == Some(logical_pos)
+    })
+}
+
+fn should_skip_equation_only_duplicate_boundary(
+    para: &Paragraph,
+    ctrl_positions: &[usize],
+    char_offset: usize,
+    next_offset: usize,
+    text_len: usize,
+) -> bool {
+    if char_offset == 0
+        || next_offset + 1 > text_len
+        || !is_equation_only_navigation_paragraph(para)
+    {
+        return false;
+    }
+
+    let previous_equation_ends_here = para.controls.iter().enumerate().any(|(ci, ctrl)| {
+        matches!(ctrl, Control::Equation(_))
+            && is_treat_as_char_object_control(ctrl)
+            && ctrl_positions
+                .get(ci)
+                .copied()
+                .is_some_and(|pos| pos + 1 == char_offset)
+    });
+    let current_equation_starts_here =
+        equation_control_at_position(para, ctrl_positions, char_offset);
+    let next_equation_starts_here = equation_control_at_position(para, ctrl_positions, next_offset);
+
+    previous_equation_ends_here && (current_equation_starts_here || next_equation_starts_here)
 }
 
 /// context 스택을 따라 현재 컨테이너의 paragraphs를 반환한다.
@@ -99,10 +203,10 @@ fn resolve_paragraphs<'a>(
         let ctrl = para.controls.get(entry.ctrl_idx)?;
         if entry.is_textbox {
             if let Control::Shape(s) = ctrl {
-                let tb = get_textbox_from_shape(s.as_ref())?;
+                let tb = super::super::helpers::get_textbox_at(s.as_ref(), entry.cell_idx)?;
 
                 // 마지막 컨텍스트 entry가 빈 글상자이면 오버플로우 타겟인지 확인
-                if depth == context.len() - 1 && tb.paragraphs.iter().all(|p| p.text().is_empty()) {
+                if depth == context.len() - 1 && tb.paragraphs.iter().all(|p| p.text.is_empty()) {
                     if let Some(link) = overflow_links.iter().find(|l| {
                         l.target_parent_para == entry.parent_para
                             && l.target_ctrl_idx == entry.ctrl_idx
@@ -167,9 +271,42 @@ fn next_cell_index(
 }
 
 impl DocumentCore {
+    fn nav_paragraph_ref<'a>(
+        &'a self,
+        sec: usize,
+        para: usize,
+        context: &[NavContextEntry],
+        overflow_links: &[OverflowLink],
+    ) -> Option<&'a Paragraph> {
+        if context.is_empty() {
+            self.get_render_paragraph_ref(sec, para).ok()
+        } else {
+            resolve_paragraphs(&self.document.sections, sec, context, overflow_links)?.get(para)
+        }
+    }
+
+    fn nav_paragraph_count(
+        &self,
+        sec: usize,
+        context: &[NavContextEntry],
+        overflow_links: &[OverflowLink],
+    ) -> Option<usize> {
+        if context.is_empty() {
+            let body_count = self.document.sections.get(sec)?.paragraphs.len();
+            let endnote_count = self
+                .pagination
+                .get(sec)
+                .map(|pagination| pagination.endnote_paragraphs.len())
+                .unwrap_or(0);
+            Some(body_count + endnote_count)
+        } else {
+            Some(resolve_paragraphs(&self.document.sections, sec, context, overflow_links)?.len())
+        }
+    }
+
     /// 외부에서 전달받은 context의 ctrl_text_pos를 실제 문서 데이터로 복원한다.
     /// TypeScript 측에서 ctrl_text_pos를 모르는 경우 0으로 전달하므로,
-    /// Rust가 find_control_text_positions()로 올바른 값을 채운다.
+    /// Rust가 편집용 logical control position 으로 올바른 값을 채운다.
     pub(crate) fn fix_context_text_positions(
         sections: &[Section],
         sec: usize,
@@ -186,7 +323,7 @@ impl DocumentCore {
 
         for entry in context {
             let ctrl_text_pos = if let Some(para) = paragraphs.get(entry.parent_para) {
-                let positions = find_control_text_positions(para);
+                let positions = find_logical_control_positions(para);
                 positions
                     .get(entry.ctrl_idx)
                     .copied()
@@ -208,7 +345,9 @@ impl DocumentCore {
                 if let Some(ctrl) = para.controls.get(entry.ctrl_idx) {
                     if entry.is_textbox {
                         if let Control::Shape(s) = ctrl {
-                            if let Some(tb) = get_textbox_from_shape(s.as_ref()) {
+                            if let Some(tb) =
+                                super::super::helpers::get_textbox_at(s.as_ref(), entry.cell_idx)
+                            {
                                 paragraphs = &tb.paragraphs;
                             }
                         }
@@ -248,22 +387,43 @@ impl DocumentCore {
         let sections = &self.document.sections;
         let forward = delta > 0;
 
-        // 현재 컨테이너의 paragraphs 해석
-        let paragraphs = match resolve_paragraphs(sections, sec, context, overflow_links) {
-            Some(p) => p,
-            None => {
-                return NavResult::Boundary;
-            }
+        let para_count = match self.nav_paragraph_count(sec, context, overflow_links) {
+            Some(count) if count > 0 => count,
+            _ => return NavResult::Boundary,
         };
 
         // Step 1: 현재 문단 내 탐색
-        if let Some(current_para) = paragraphs.get(para) {
+        if let Some(current_para) = self.nav_paragraph_ref(sec, para, context, overflow_links) {
             let text_len = navigable_text_len(current_para);
-            let ctrl_positions = find_control_text_positions(current_para);
+            let ctrl_positions = find_logical_control_positions(current_para);
 
             if forward {
                 // Forward: char_offset 이후의 컨트롤 또는 텍스트 끝 확인
                 let next_offset = char_offset + 1;
+
+                if let Some(next) = equation_only_next_offset(current_para, char_offset, true) {
+                    return NavResult::Text {
+                        sec,
+                        para,
+                        char_offset: next,
+                        context: context.to_vec(),
+                    };
+                }
+
+                if should_skip_equation_only_duplicate_boundary(
+                    current_para,
+                    &ctrl_positions,
+                    char_offset,
+                    next_offset,
+                    text_len,
+                ) {
+                    return NavResult::Text {
+                        sec,
+                        para,
+                        char_offset: next_offset + 1,
+                        context: context.to_vec(),
+                    };
+                }
 
                 // char_offset 위치 또는 그 이후에 있는 편집 가능 컨트롤 탐색
                 for (ci, ctrl) in current_para.controls.iter().enumerate() {
@@ -331,7 +491,6 @@ impl DocumentCore {
                     }
                 }
 
-                // 다음 offset에 컨트롤이 있는지도 확인
                 for (ci, ctrl) in current_para.controls.iter().enumerate() {
                     let cpos = ctrl_positions.get(ci).copied().unwrap_or(text_len);
                     if cpos == next_offset {
@@ -371,6 +530,15 @@ impl DocumentCore {
                 // 문단 끝 도달 → Step 2
             } else {
                 // Backward: char_offset 이전의 컨트롤 또는 텍스트 시작 확인
+                if let Some(prev) = equation_only_next_offset(current_para, char_offset, false) {
+                    return NavResult::Text {
+                        sec,
+                        para,
+                        char_offset: prev,
+                        context: context.to_vec(),
+                    };
+                }
+
                 if char_offset == 0 {
                     // 문단 시작 도달 → Step 2 (이전 문단/컨테이너)
                 } else {
@@ -472,7 +640,6 @@ impl DocumentCore {
 
         // Step 2: 같은 컨테이너의 다음/이전 문단
         // max_para가 설정된 경우, 렌더링된 범위를 넘어서는 문단으로 이동하지 않는다.
-        let para_count = paragraphs.len();
         // 렌더 범위 상한: max_para가 있으면 그 이후 문단은 진입하지 않음
         let effective_para_limit = max_para.map_or(para_count, |mp| (mp + 1).min(para_count));
 
@@ -555,12 +722,12 @@ impl DocumentCore {
                 return self.exit_control(sec, &last, forward, &parent_ctx, overflow_links);
             } else {
                 // Table 탈출: 다음/이전 셀 확인
-                let parent_paras =
-                    match resolve_paragraphs(sections, sec, &parent_ctx, overflow_links) {
-                        Some(p) => p,
-                        None => return NavResult::Boundary,
-                    };
-                let parent_para = match parent_paras.get(last.parent_para) {
+                let parent_para = match self.nav_paragraph_ref(
+                    sec,
+                    last.parent_para,
+                    &parent_ctx,
+                    overflow_links,
+                ) {
                     Some(p) => p,
                     None => return NavResult::Boundary,
                 };
@@ -605,7 +772,9 @@ impl DocumentCore {
         } else {
             if sec > 0 {
                 let prev_sec = sec - 1;
-                let prev_para_count = sections[prev_sec].paragraphs.len();
+                let prev_para_count = self
+                    .nav_paragraph_count(prev_sec, &[], overflow_links)
+                    .unwrap_or(0);
                 return self.navigate_to_para_end(
                     prev_sec,
                     prev_para_count.saturating_sub(1),
@@ -627,15 +796,9 @@ impl DocumentCore {
         context: &[NavContextEntry],
         overflow_links: &[OverflowLink],
     ) -> NavResult {
-        let sections = &self.document.sections;
-        let paragraphs = match resolve_paragraphs(sections, sec, context, overflow_links) {
-            Some(p) => p,
-            None => return NavResult::Boundary,
-        };
-
-        if let Some(current_para) = paragraphs.get(para) {
+        if let Some(current_para) = self.nav_paragraph_ref(sec, para, context, overflow_links) {
             let text_len = navigable_text_len(current_para);
-            let ctrl_positions = find_control_text_positions(current_para);
+            let ctrl_positions = find_logical_control_positions(current_para);
 
             // offset 0에 컨트롤이 있는지 확인
             for (ci, ctrl) in current_para.controls.iter().enumerate() {
@@ -654,26 +817,14 @@ impl DocumentCore {
                                 overflow_links,
                             );
                         }
-                        // 표: 건너뛰기 → 다음 위치로
-                        let skip = 1;
-                        if skip <= text_len {
-                            return NavResult::Text {
-                                sec,
-                                para,
-                                char_offset: skip,
-                                context: context.to_vec(),
-                            };
-                        }
-                        // 표만 있는 문단 → 다음 문단으로
-                        return self.navigate_next_editable(
+                        // 문단 경계에서 새 문단으로 진입할 때는 시작 위치에 멈춘다.
+                        // 수식/그림/표 같은 inline control 은 다음 오른쪽 이동에서 1글자처럼 소비된다.
+                        return NavResult::Text {
                             sec,
                             para,
-                            0,
-                            1,
-                            context,
-                            None,
-                            overflow_links,
-                        );
+                            char_offset: 0,
+                            context: context.to_vec(),
+                        };
                     }
                 }
                 if cpos > 0 {
@@ -699,15 +850,9 @@ impl DocumentCore {
         context: &[NavContextEntry],
         overflow_links: &[OverflowLink],
     ) -> NavResult {
-        let sections = &self.document.sections;
-        let paragraphs = match resolve_paragraphs(sections, sec, context, overflow_links) {
-            Some(p) => p,
-            None => return NavResult::Boundary,
-        };
-
-        if let Some(current_para) = paragraphs.get(para) {
+        if let Some(current_para) = self.nav_paragraph_ref(sec, para, context, overflow_links) {
             let text_len = navigable_text_len(current_para);
-            let ctrl_positions = find_control_text_positions(current_para);
+            let ctrl_positions = find_logical_control_positions(current_para);
 
             // 문단 끝에 컨트롤이 있는지 역순 확인
             for (ci, ctrl) in current_para.controls.iter().enumerate().rev() {
@@ -841,11 +986,7 @@ impl DocumentCore {
             self.navigate_to_para_end(sec, last_para, &new_ctx, overflow_links)
         } else {
             // Table: 마지막 셀로 진입
-            let parent_paras = match resolve_paragraphs(sections, sec, context, overflow_links) {
-                Some(p) => p,
-                None => return NavResult::Boundary,
-            };
-            let parent_para = match parent_paras.get(para) {
+            let parent_para = match self.nav_paragraph_ref(sec, para, context, overflow_links) {
                 Some(p) => p,
                 None => return NavResult::Boundary,
             };
@@ -901,48 +1042,44 @@ impl DocumentCore {
 
         if forward {
             // 부모 문단의 텍스트 길이 확인
-            let parent_paras = match resolve_paragraphs(sections, sec, parent_ctx, overflow_links) {
-                Some(p) => p,
-                None => return NavResult::Boundary,
-            };
-            let text_len = parent_paras
-                .get(exited.parent_para)
-                .map(|p| navigable_text_len(p))
-                .unwrap_or(0);
+            let parent_p =
+                match self.nav_paragraph_ref(sec, exited.parent_para, parent_ctx, overflow_links) {
+                    Some(p) => p,
+                    None => return NavResult::Boundary,
+                };
+            let text_len = navigable_text_len(parent_p);
 
             if exited.ctrl_text_pos <= text_len {
                 // 컨트롤 다음 위치에 다른 편집 가능 컨트롤이 있는지 확인
-                if let Some(parent_p) = parent_paras.get(exited.parent_para) {
-                    let ctrl_positions = find_control_text_positions(parent_p);
-                    // 오버플로우 타겟 탈출 시 소스 컨트롤 건너뛰기
-                    let skip_ctrl_idx = target_link.map(|l| l.source_ctrl_idx);
+                let ctrl_positions = find_logical_control_positions(parent_p);
+                // 오버플로우 타겟 탈출 시 소스 컨트롤 건너뛰기
+                let skip_ctrl_idx = target_link.map(|l| l.source_ctrl_idx);
 
-                    for (ci, ctrl) in parent_p.controls.iter().enumerate() {
-                        if ci <= exited.ctrl_idx {
-                            continue; // 같은 컨트롤이거나 이미 지나친 것
+                for (ci, ctrl) in parent_p.controls.iter().enumerate() {
+                    if ci <= exited.ctrl_idx {
+                        continue; // 같은 컨트롤이거나 이미 지나친 것
+                    }
+                    // 소스 컨트롤 건너뛰기
+                    if Some(ci) == skip_ctrl_idx {
+                        continue;
+                    }
+                    let cpos = ctrl_positions.get(ci).copied().unwrap_or(text_len);
+                    if cpos == exited.ctrl_text_pos {
+                        // 같은 위치에 다른 편집 가능 컨트롤 → 진입
+                        if let Some(is_tb) = classify_navigable(ctrl) {
+                            return self.enter_control_forward(
+                                sec,
+                                exited.parent_para,
+                                ci,
+                                cpos,
+                                is_tb,
+                                parent_ctx,
+                                overflow_links,
+                            );
                         }
-                        // 소스 컨트롤 건너뛰기
-                        if Some(ci) == skip_ctrl_idx {
-                            continue;
-                        }
-                        let cpos = ctrl_positions.get(ci).copied().unwrap_or(text_len);
-                        if cpos == exited.ctrl_text_pos {
-                            // 같은 위치에 다른 편집 가능 컨트롤 → 진입
-                            if let Some(is_tb) = classify_navigable(ctrl) {
-                                return self.enter_control_forward(
-                                    sec,
-                                    exited.parent_para,
-                                    ci,
-                                    cpos,
-                                    is_tb,
-                                    parent_ctx,
-                                    overflow_links,
-                                );
-                            }
-                        }
-                        if cpos > exited.ctrl_text_pos {
-                            break; // 더 뒤 위치는 나중에 도달
-                        }
+                    }
+                    if cpos > exited.ctrl_text_pos {
+                        break; // 더 뒤 위치는 나중에 도달
                     }
                 }
 
@@ -959,7 +1096,9 @@ impl DocumentCore {
             }
 
             // ctrl_text_pos >= text_len → 다음 문단으로
-            let para_count = parent_paras.len();
+            let para_count = self
+                .nav_paragraph_count(sec, parent_ctx, overflow_links)
+                .unwrap_or(0);
             if exited.parent_para + 1 < para_count {
                 return self.navigate_to_para_start(
                     sec,
@@ -987,15 +1126,46 @@ impl DocumentCore {
             NavResult::Boundary
         } else {
             // Backward: 부모 문단 정보 조회
-            let parent_paras = match resolve_paragraphs(sections, sec, parent_ctx, overflow_links) {
-                Some(p) => p,
-                None => return NavResult::Boundary,
-            };
+            let parent_p =
+                match self.nav_paragraph_ref(sec, exited.parent_para, parent_ctx, overflow_links) {
+                    Some(p) => p,
+                    None => return NavResult::Boundary,
+                };
 
             // 같은 텍스트 위치에 이전 편집 가능 컨트롤이 있으면 backward 진입
             // (모든 컨트롤이 ctrl_text_pos=0인 문단에서 역방향 탐색에 필요)
-            if let Some(parent_p) = parent_paras.get(exited.parent_para) {
-                let ctrl_positions = find_control_text_positions(parent_p);
+            let ctrl_positions = find_logical_control_positions(parent_p);
+            for (ci, ctrl) in parent_p.controls.iter().enumerate().rev() {
+                if ci >= exited.ctrl_idx {
+                    continue;
+                }
+                let cpos = ctrl_positions
+                    .get(ci)
+                    .copied()
+                    .unwrap_or(navigable_text_len(parent_p));
+                if cpos == exited.ctrl_text_pos {
+                    if let Some(is_tb) = classify_navigable(ctrl) {
+                        return self.enter_control_backward(
+                            sec,
+                            exited.parent_para,
+                            ci,
+                            cpos,
+                            is_tb,
+                            parent_ctx,
+                            overflow_links,
+                        );
+                    }
+                }
+                if cpos < exited.ctrl_text_pos {
+                    break;
+                }
+            }
+
+            // ctrl_text_pos > 0: 컨트롤 직전 텍스트 위치 (ctrl_text_pos - 1)
+            if exited.ctrl_text_pos > 0 {
+                let prev_pos = exited.ctrl_text_pos - 1;
+                // prev_pos에 다른 편집 가능 컨트롤이 있는지 확인
+                let ctrl_positions = find_logical_control_positions(parent_p);
                 for (ci, ctrl) in parent_p.controls.iter().enumerate().rev() {
                     if ci >= exited.ctrl_idx {
                         continue;
@@ -1004,7 +1174,7 @@ impl DocumentCore {
                         .get(ci)
                         .copied()
                         .unwrap_or(navigable_text_len(parent_p));
-                    if cpos == exited.ctrl_text_pos {
+                    if cpos == prev_pos {
                         if let Some(is_tb) = classify_navigable(ctrl) {
                             return self.enter_control_backward(
                                 sec,
@@ -1017,42 +1187,8 @@ impl DocumentCore {
                             );
                         }
                     }
-                    if cpos < exited.ctrl_text_pos {
+                    if cpos < prev_pos {
                         break;
-                    }
-                }
-            }
-
-            // ctrl_text_pos > 0: 컨트롤 직전 텍스트 위치 (ctrl_text_pos - 1)
-            if exited.ctrl_text_pos > 0 {
-                let prev_pos = exited.ctrl_text_pos - 1;
-                // prev_pos에 다른 편집 가능 컨트롤이 있는지 확인
-                if let Some(parent_p) = parent_paras.get(exited.parent_para) {
-                    let ctrl_positions = find_control_text_positions(parent_p);
-                    for (ci, ctrl) in parent_p.controls.iter().enumerate().rev() {
-                        if ci >= exited.ctrl_idx {
-                            continue;
-                        }
-                        let cpos = ctrl_positions
-                            .get(ci)
-                            .copied()
-                            .unwrap_or(navigable_text_len(parent_p));
-                        if cpos == prev_pos {
-                            if let Some(is_tb) = classify_navigable(ctrl) {
-                                return self.enter_control_backward(
-                                    sec,
-                                    exited.parent_para,
-                                    ci,
-                                    cpos,
-                                    is_tb,
-                                    parent_ctx,
-                                    overflow_links,
-                                );
-                            }
-                        }
-                        if cpos < prev_pos {
-                            break;
-                        }
                     }
                 }
                 return NavResult::Text {
@@ -1087,7 +1223,9 @@ impl DocumentCore {
             // Body 수준 → 이전 섹션
             if sec > 0 {
                 let prev_sec = sec - 1;
-                let prev_para_count = sections[prev_sec].paragraphs.len();
+                let prev_para_count = self
+                    .nav_paragraph_count(prev_sec, &[], overflow_links)
+                    .unwrap_or(0);
                 return self.navigate_to_para_end(
                     prev_sec,
                     prev_para_count.saturating_sub(1),
@@ -1227,7 +1365,7 @@ impl DocumentCore {
                     None => continue,
                 };
 
-                let has_text = tb.paragraphs.iter().any(|p| !p.text().is_empty());
+                let has_text = tb.paragraphs.iter().any(|p| !p.text.is_empty());
                 if !has_text {
                     // 빈 글상자 → 타겟 후보
                     let inner_sw = tb

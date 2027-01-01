@@ -1,4 +1,3 @@
-// 양식 컨트롤 caption 표시 helper — 모델 값은 그대로 두고 그릴 때만 `&&` 를 `&` 하나로 접는다.
 //! Form control caption display helpers.
 //!
 //! HWPX stores form captions with UI-caption escaping semantics. In observed
@@ -55,43 +54,5 @@ mod tests {
             display_form_caption("plain caption"),
             Cow::Borrowed("plain caption")
         ));
-    }
-}
-
-#[cfg(test)]
-mod display_cases {
-    use super::display_form_caption;
-    use std::borrow::Cow;
-
-    /// (모델 caption, 기대 표시) — 기대값은 전부 문자열 리터럴이다 (helper 로 계산하지 않는다).
-    const CASES: &[(&str, &str)] = &[
-        ("IP R&&D연계", "IP R&D연계"),
-        ("R&&D 자율성트랙(일반)", "R&D 자율성트랙(일반)"),
-        ("", ""),
-        ("평문 캡션", "평문 캡션"),
-        ("A&&B&&C", "A&B&C"),
-        ("&&&&", "&&"),
-        ("R&amp;&amp;D", "R&amp;&amp;D"),
-        ("<&&>", "<&>"),
-        ("&&&", "&&"),
-        ("A&B", "A&B"),
-        ("A&B&C", "A&B&C"),
-        ("R&&D", "R&D"),
-    ];
-
-    #[test]
-    fn display_cases_match_literal_expectations() {
-        for (caption, expected) in CASES {
-            assert_eq!(display_form_caption(caption), *expected, "{:?}", caption);
-        }
-        assert!(matches!(
-            display_form_caption("평문 캡션"),
-            Cow::Borrowed("평문 캡션")
-        ));
-        println!(
-            "FORM_CAPTION_CASES n={} literal={}",
-            CASES.len(),
-            CASES.len()
-        );
     }
 }

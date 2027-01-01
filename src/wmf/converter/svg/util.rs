@@ -19,7 +19,14 @@ pub fn as_point_string(point: &PointS) -> String {
 impl crate::wmf::converter::Bitmap {
     pub fn as_data_url(&self) -> String {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        format!("data:image/bmp;base64,{}", STANDARD.encode(self.as_slice()))
+        // [Task #860] SVG renderer (rsvg-convert, 브라우저) 가 `data:image/bmp` URI 미지원.
+        // BMP → PNG 재인코딩 후 data:image/png URI 로 embed.
+        // BMP decode 실패 시 fallback 으로 BMP URI 유지 (graceful degradation).
+        if let Some(png) = crate::renderer::svg::bmp_bytes_to_png_bytes(self.as_slice()) {
+            format!("data:image/png;base64,{}", STANDARD.encode(&png))
+        } else {
+            format!("data:image/bmp;base64,{}", STANDARD.encode(self.as_slice()))
+        }
     }
 }
 
@@ -98,6 +105,14 @@ impl From<Brush> for Fill {
                     .set("width", brush_hatch.dib_header_info.width())
                     .set("height", brush_hatch.dib_header_info.height())
                     .add(image);
+                let pattern = if brush_hatch.dib_header_info.bit_count() == BitCount::BI_BITCOUNT_1
+                    && brush_hatch.dib_header_info.width() == 8
+                    && brush_hatch.dib_header_info.height() == 8
+                {
+                    pattern.set("data-rhwp-wmf-pattern-bpp", "1")
+                } else {
+                    pattern
+                };
 
                 Fill::Pattern { pattern }
             }
@@ -266,31 +281,32 @@ impl From<Pen> for Stroke {
             }
         }
 
+        // [fuzz] 펜 두께는 파일의 i16 이라 `* 10` 이 넘친다 — i32 로 올려 계산한다.
         match v.style.style {
             PenStyle::PS_DASH => {
-                stroke.dash_array = format!("{v} {v}", v = v.width.x * 10);
+                stroke.dash_array = format!("{v} {v}", v = i32::from(v.width.x) * 10);
             }
             PenStyle::PS_ALTERNATE | PenStyle::PS_DOT => {
-                stroke.dash_array = format!("{} {}", v.width.x, v.width.x * 10);
+                stroke.dash_array = format!("{} {}", v.width.x, i32::from(v.width.x) * 10);
             }
             PenStyle::PS_DASHDOT => {
                 stroke.dash_array = format!(
                     "{} {} {} {}",
-                    v.width.x * 10,
-                    v.width.x * 2,
+                    i32::from(v.width.x) * 10,
+                    i32::from(v.width.x) * 2,
                     v.width.x,
-                    v.width.x * 2,
+                    i32::from(v.width.x) * 2,
                 );
             }
             PenStyle::PS_DASHDOTDOT => {
                 stroke.dash_array = format!(
                     "{} {} {} {} {} {}",
-                    v.width.x * 10,
-                    v.width.x * 2,
+                    i32::from(v.width.x) * 10,
+                    i32::from(v.width.x) * 2,
                     v.width.x,
-                    v.width.x * 2,
+                    i32::from(v.width.x) * 2,
                     v.width.x,
-                    v.width.x * 2,
+                    i32::from(v.width.x) * 2,
                 );
             }
             _ => {}
@@ -389,7 +405,8 @@ impl Font {
         };
 
         if self.orientation != 0 {
-            let ori = self.orientation - self.escapement;
+            // [fuzz] 파일의 i16 끝값에서 뺄셈·부호 반전이 넘치지 않게 i32 로 계산한다.
+            let ori = i32::from(self.orientation) - i32::from(self.escapement);
 
             if ori != 0 {
                 elem = elem.set("rotate", -ori / 10);
@@ -399,20 +416,78 @@ impl Font {
         if self.escapement != 0 {
             elem = elem.set(
                 "transform",
-                format!("rotate({}, {} {})", -self.escapement / 10, point.x, point.y),
+                format!(
+                    "rotate({}, {} {})",
+                    -i32::from(self.escapement) / 10,
+                    point.x,
+                    point.y
+                ),
             );
         }
 
-        let mut font_family: Vec<&str> = vec![];
+        let mut font_family: Vec<String> = vec![];
 
-        font_family.push(self.facename.as_str());
-        self.fallback_facename.iter().for_each(|f| {
-            font_family.push(f.as_str());
-        });
+        // 본문과 같은 설치 별칭을 사용해 한국어 face가 영문 family로 설치된 경우도 찾는다.
+        for face in std::iter::once(&self.facename).chain(&self.fallback_facename) {
+            for name in std::iter::once(face.as_str()).chain(
+                crate::renderer::installed_render_font_aliases(face)
+                    .iter()
+                    .copied(),
+            ) {
+                if !font_family.iter().any(|existing| existing == name) {
+                    font_family.push(name.to_owned());
+                }
+            }
+        }
+
+        // 한컴 WMF 의 한국어 폰트 (예: "굴림체") 가 시스템에 미설치된 환경에서
+        // SVG renderer 가 fallback 못 찾으면 글자가 깨져 보임. facename/fallback
+        // 에 한글 char (U+AC00~U+D7A3) 있으면 시스템 한국어 폰트 chain 추가.
+        let has_korean = font_family
+            .iter()
+            .any(|f| f.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)));
+        if has_korean {
+            for fallback in [
+                "Apple SD Gothic Neo",
+                "Malgun Gothic",
+                "Nanum Gothic",
+                "Noto Sans CJK KR",
+                "sans-serif",
+            ] {
+                font_family.push(fallback.to_string());
+            }
+        } else {
+            // 영문 face(예: "Calibri")만 지정된 글자도 미설치 환경에서 renderer 기본 글꼴(명조)로
+            // 떨어지지 않게 LOGFONT 계열로 대체 사슬을 단다. 한글은 Windows 글꼴 연결처럼
+            // 맑은 고딕 계열로 간다(1790387 35쪽 차트: "Calibri" 의 "2018년" — 한/글 PDF 는 고딕).
+            let chain: &[&str] = match self.pitch_and_family.family {
+                FamilyFont::FF_ROMAN => &[
+                    "Times New Roman",
+                    "Batang",
+                    "바탕",
+                    "Noto Serif CJK KR",
+                    "serif",
+                ],
+                FamilyFont::FF_MODERN => &["Courier New", "monospace"],
+                _ => &[
+                    "Arial",
+                    "Malgun Gothic",
+                    "맑은 고딕",
+                    "Apple SD Gothic Neo",
+                    "Noto Sans CJK KR",
+                    "sans-serif",
+                ],
+            };
+            for fallback in chain {
+                if !font_family.iter().any(|existing| existing == fallback) {
+                    font_family.push((*fallback).to_string());
+                }
+            }
+        }
 
         elem = elem
             .set("font-family", format!("'{}'", font_family.join("','")))
-            .set("font-size", self.height.abs())
+            .set("font-size", self.height.saturating_abs())
             .set("font-weight", self.weight);
 
         (elem, styles)

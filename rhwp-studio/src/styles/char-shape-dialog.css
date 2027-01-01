@@ -10,11 +10,21 @@
 /* 메인 레이아웃: 좌측(탭+컨텐츠) + 우측(버튼) */
 .cs-main-row {
   display: flex;
+  min-height: 0;
 }
 
 .cs-left-col {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
+  min-height: 0;
+}
+
+.cs-left-col > .dialog-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .cs-right-col {
@@ -22,7 +32,7 @@
   flex-direction: column;
   gap: 4px;
   padding: 8px 10px;
-  border-left: 1px solid #d0d0d0;
+  border-left: 1px solid var(--ui-border-light);
 }
 
 .cs-right-col .dialog-btn {
@@ -62,13 +72,13 @@
 
 .cs-icon-btn:hover {
   background: var(--color-accent-bg);
-  border-color: #a0b0d8;
+  border-color: var(--accent-hover);
 }
 
 .cs-icon-btn.active {
-  background: #dde3f4;
+  background: var(--color-accent-bg-light);
   border-color: var(--color-primary);
-  box-shadow: inset 0 0 0 1px #6182d6;
+  box-shadow: inset 0 0 0 1px var(--color-primary);
 }
 
 /* 색상 선택 */
@@ -92,12 +102,12 @@
   font-size: var(--font-size-lg);
   line-height: 1.8;
   min-height: 36px;
-  color: #000;
+  color: var(--color-text);
 }
 
-/* 탭 패널 고정 높이 — 탭 전환 시 다이얼로그 크기 변동 방지 */
+/* 기존 탭 본문 높이를 선호하되 작은 화면에서는 축소·스크롤한다. */
 .cs-dialog .dialog-body {
-  min-height: 380px;
+  flex-basis: 380px;
 }
 
 /* 확장 탭 라디오 라벨 */
@@ -152,7 +162,7 @@
 .cs-border-inner {
   width: 80px;
   height: 70px;
-  border: 1px dashed #ccc;
+  border: 1px dashed var(--ui-border-light);
 }
 .cs-border-presets {
   display: flex;
@@ -173,7 +183,7 @@
 }
 .cs-preset-btn:hover {
   background: var(--color-accent-bg);
-  border-color: #a0b0d8;
+  border-color: var(--accent-hover);
 }
 .cs-line-preview {
   display: inline-block;
@@ -182,4 +192,3 @@
   color: var(--color-text-muted);
   vertical-align: middle;
 }
-

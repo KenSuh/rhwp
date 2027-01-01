@@ -1,8 +1,15 @@
+---
+kind: reference
+status: active
+canonical: mydocs/tech/hwpx_dvc_reference.md
+last_verified: 2026-07-17
+---
+
 # 한컴 DVC (Document Validation Checker) 참조 가이드
 
 - **작성일**: 2026-04-17
 - **대상 프로젝트**: [hancom-io/dvc](https://github.com/hancom-io/dvc)
-- **로컬 경로**: `/home/edward/mygithub/dvc/`
+- **원본 저장소**: <https://github.com/hancom-io/dvc>
 - **라이선스**: Apache License 2.0 (© 2022 Hancom Inc.)
 - **관련 문서**: `mydocs/tech/hwpx_hancom_reference.md` (OWPML 모델 참조 가이드)
 
@@ -211,7 +218,7 @@ JID_MACRO             = 10000   // 매크로
 ### 장기 — 생태계 영향
 
 - DVC는 Windows 전용 → CI 파이프라인 자동화 불가
-- Rust 포팅판이 **CI 자동화 가능한 유일한 HWPX 검증 도구**가 됨
+- Rust 포팅판이 **크로스-OS CI 자동화가 용이한 드문 HWPX 검증 도구**가 됨
 - 공공기관·학교·출판사가 GitHub Actions·GitLab CI에서 바로 쓸 수 있음
 - DVC 규칙 JSON 자산이 Windows 밖으로 이식되는 첫 경로
 

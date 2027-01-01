@@ -1,0 +1,164 @@
+/* 임베드 호스트가 더한 컨텍스트 메뉴 항목 — 제목·설명·견본 패널 */
+.md-item.is-preview-active {
+  background: var(--ui-selected);
+}
+
+.context-menu .md-heading {
+  display: grid;
+  gap: 2px;
+  padding: 6px 16px 5px 32px;
+  color: var(--color-text-hint);
+  cursor: default;
+}
+
+.context-menu .md-heading strong {
+  color: var(--color-text-hint);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.context-menu .md-heading span {
+  max-width: 280px;
+  color: var(--color-text-hint);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: normal;
+}
+
+.context-menu .md-item.has-description {
+  align-items: flex-start;
+  min-width: 318px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.context-menu .md-item.has-preview {
+  padding-right: 28px;
+}
+
+.context-menu .md-label-block {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.context-menu .md-label-block strong {
+  color: inherit;
+  font-size: var(--font-size-base);
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.context-menu .md-label-block span {
+  max-width: 258px;
+  color: var(--color-text-hint);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: normal;
+}
+
+.context-menu .md-item.has-description:hover .md-label-block span,
+.context-menu .md-item.has-description.is-preview-active .md-label-block span {
+  color: var(--color-text);
+}
+
+.md-preview-mark {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  color: var(--color-text-hint);
+  font-size: 15px;
+  line-height: 1;
+  transform: translateY(-50%);
+}
+
+.context-menu-preview {
+  position: fixed;
+  z-index: 20001;
+  width: 360px;
+  padding: 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  background: var(--color-surface);
+  box-shadow: 0 16px 36px rgba(15, 23, 42, 0.18);
+}
+
+.context-menu-preview::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  left: -12px;
+  width: 12px;
+}
+
+.context-menu-preview[data-placement="left"]::before {
+  right: -12px;
+  left: auto;
+}
+
+.context-menu-preview > strong {
+  display: block;
+  margin: 0 0 8px;
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  line-height: 16px;
+}
+
+.context-preview-list {
+  display: grid;
+  gap: 8px;
+}
+
+.context-preview-sample {
+  display: grid;
+  grid-template-columns: 94px 1fr;
+  gap: 10px 12px;
+  align-items: center;
+  width: 100%;
+  min-height: 74px;
+  padding: 9px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+
+.context-preview-sample:hover {
+  background: var(--ui-selected);
+}
+
+.context-preview-sample b {
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  line-height: 15px;
+}
+
+.context-preview-sample span {
+  color: var(--color-text-hint);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.context-preview-visual {
+  grid-row: span 2;
+  display: grid;
+  position: relative;
+  width: 94px;
+  height: 58px;
+  overflow: hidden;
+  border: 1px solid #dbe3ec;
+  border-radius: 6px;
+  background: #f8fafc;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.85);
+}
+
+.context-preview-visual svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}

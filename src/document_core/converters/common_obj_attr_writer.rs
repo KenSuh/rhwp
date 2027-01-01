@@ -6,10 +6,13 @@
 //! 본 모듈은 [`crate::parser::control::shape::parse_common_obj_attr`] 의 역방향이며,
 //! 라운드트립 테스트로 검증한다.
 
-use crate::model::shape::{
-    CommonObjAttr, HorzAlign, HorzRelTo, SizeCriterion, TextWrap, VertAlign, VertRelTo,
-};
+use crate::model::shape::CommonObjAttr;
 use crate::serializer::byte_writer::ByteWriter;
+// [#4400] 비트 팩킹은 본질적으로 직렬화 로직이라 `src/serializer/control.rs` 로 옮겼다 —
+// 직렬화기가 `document_core::converters` 를 참조하는 역방향 의존을 없앤다. `sync_anchor_bits`도
+// 같은 이유로 함께 옮겼으므로(gestell 자기검증), 이 어댑터가 필요로 하는 건
+// `attr==0`(HWPX 출처 시뮬레이션) 합성 폴백 하나뿐이다.
+use crate::serializer::control::pack_common_attr_bits;
 
 /// `CommonObjAttr` 을 CTRL_HEADER ctrl_data 영역 바이트로 직렬화.
 ///
@@ -26,145 +29,72 @@ use crate::serializer::byte_writer::ByteWriter;
 /// - description (HWP string: u16 length + UTF-16LE)
 /// - raw_extra (그대로 이어붙임 — 라운드트립 보존)
 pub fn serialize_common_obj_attr(common: &CommonObjAttr) -> Vec<u8> {
-    let mut w = ByteWriter::new();
-
-    // attr 비트 필드 재구성: HWPX 출처는 attr=0 이므로 enum 으로부터 비트 합성.
-    // HWP 출처는 attr 가 이미 채워져 있으므로 그대로 사용.
-    let attr = if common.attr != 0 {
-        common.attr
-    } else {
-        pack_common_attr_bits(common)
-    };
-    w.write_u32(attr).unwrap();
-
-    w.write_u32(common.vertical_offset).unwrap();
-    w.write_u32(common.horizontal_offset).unwrap();
-    w.write_u32(common.width).unwrap();
-    w.write_u32(common.height).unwrap();
-    w.write_i32(common.z_order).unwrap();
-
-    w.write_i16(common.margin.left).unwrap();
-    w.write_i16(common.margin.right).unwrap();
-    w.write_i16(common.margin.top).unwrap();
-    w.write_i16(common.margin.bottom).unwrap();
-
-    w.write_u32(common.instance_id).unwrap();
-    w.write_i32(common.prevent_page_break).unwrap();
-
-    // description (HWP string)
-    w.write_hwp_string(&common.description).unwrap();
-
-    // 라운드트립 보존: raw_extra 가 있으면 이어붙임
-    if !common.raw_extra.is_empty() {
-        w.write_bytes(&common.raw_extra).unwrap();
-    }
-
-    w.into_bytes()
-}
-
-/// `CommonObjAttr` 의 enum 필드들로부터 attr u32 비트를 합성한다.
-///
-/// 비트 레이아웃 (parser/control/shape.rs:247 의 역방향):
-/// - bit 0: treat_as_char
-/// - bit 3-4: vert_rel_to (Paper=0, Page=1, Para=2)
-/// - bit 5-7: vert_align
-/// - bit 8-9: horz_rel_to
-/// - bit 10-12: horz_align
-/// - bit 15-17: width_criterion
-/// - bit 18-19: height_criterion
-/// - bit 21-23: text_wrap
-fn pack_common_attr_bits(common: &CommonObjAttr) -> u32 {
-    let mut a: u32 = 0;
-    if common.treat_as_char {
-        a |= 0x01;
-    }
-    a |= (vert_rel_to_to_bits(common.vert_rel_to) & 0x03) << 3;
-    a |= (vert_align_to_bits(common.vert_align) & 0x07) << 5;
-    a |= (horz_rel_to_to_bits(common.horz_rel_to) & 0x03) << 8;
-    a |= (horz_align_to_bits(common.horz_align) & 0x07) << 10;
-    a |= (width_criterion_to_bits(common.width_criterion) & 0x07) << 15;
-    a |= (height_criterion_to_bits(common.height_criterion) & 0x03) << 18;
-    a |= (text_wrap_to_bits(common.text_wrap) & 0x07) << 21;
-    a
-}
-
-fn vert_rel_to_to_bits(v: VertRelTo) -> u32 {
-    match v {
-        VertRelTo::Paper => 0,
-        VertRelTo::Page => 1,
-        VertRelTo::Para => 2,
+    match try_serialize_common_obj_attr(common, &crate::storage::Unbounded) {
+        Ok(bytes) => bytes,
+        Err(never) => match never {},
     }
 }
 
-fn vert_align_to_bits(v: VertAlign) -> u32 {
-    match v {
-        VertAlign::Top => 0,
-        VertAlign::Center => 1,
-        VertAlign::Bottom => 2,
-        VertAlign::Inside => 3,
-        VertAlign::Outside => 4,
-    }
+pub(crate) fn try_serialize_common_obj_attr<S: crate::storage::Storage>(
+    common: &CommonObjAttr,
+    storage: &S,
+) -> Result<Vec<u8>, S::Error> {
+    storage.binary(&CommonPayload(common))
 }
+struct CommonPayload<'a>(&'a CommonObjAttr);
+impl crate::serializer::byte_writer::BinaryProducer for CommonPayload<'_> {
+    fn write<W: std::io::Write>(&self, w: &mut ByteWriter<W>) -> std::io::Result<()> {
+        let common = self.0;
 
-fn horz_rel_to_to_bits(v: HorzRelTo) -> u32 {
-    match v {
-        HorzRelTo::Paper => 0,
-        HorzRelTo::Page => 1,
-        HorzRelTo::Column => 2,
-        HorzRelTo::Para => 3,
-    }
-}
+        // attr 비트 필드 재구성: HWPX 출처는 attr=0 이므로 enum 으로부터 비트 합성.
+        // HWP 출처는 attr 가 이미 채워져 있으므로 그대로 사용.
+        let attr = if common.attr != 0 {
+            common.attr
+        } else {
+            pack_common_attr_bits(common)
+        };
+        w.write_u32(attr)?;
 
-fn horz_align_to_bits(v: HorzAlign) -> u32 {
-    match v {
-        HorzAlign::Left => 0,
-        HorzAlign::Center => 1,
-        HorzAlign::Right => 2,
-        HorzAlign::Inside => 3,
-        HorzAlign::Outside => 4,
-    }
-}
+        w.write_u32(common.vertical_offset)?;
+        w.write_u32(common.horizontal_offset)?;
+        w.write_u32(common.width)?;
+        w.write_u32(common.height)?;
+        w.write_i32(common.z_order)?;
 
-fn width_criterion_to_bits(v: SizeCriterion) -> u32 {
-    match v {
-        SizeCriterion::Paper => 0,
-        SizeCriterion::Page => 1,
-        SizeCriterion::Column => 2,
-        SizeCriterion::Para => 3,
-        SizeCriterion::Absolute => 4,
-    }
-}
+        w.write_i16(common.margin.left)?;
+        w.write_i16(common.margin.right)?;
+        w.write_i16(common.margin.top)?;
+        w.write_i16(common.margin.bottom)?;
 
-fn height_criterion_to_bits(v: SizeCriterion) -> u32 {
-    match v {
-        SizeCriterion::Paper => 0,
-        SizeCriterion::Page => 1,
-        // height 는 Absolute 만 의미 있음 (parser bit 18-19, 2비트만 사용)
-        _ => 2,
-    }
-}
+        w.write_u32(common.instance_id)?;
+        w.write_i32(common.prevent_page_break)?;
 
-fn text_wrap_to_bits(v: TextWrap) -> u32 {
-    // hwplib 기준: 0=어울림(Square), 1=자리차지(TopAndBottom), 2=글뒤로(BehindText), 3=글앞으로(InFrontOfText)
-    // Tight/Through 는 HWP 5.0 에 직접 매핑이 없어 Square 로 폴백.
-    match v {
-        TextWrap::Square => 0,
-        TextWrap::Tight => 0,
-        TextWrap::Through => 0,
-        TextWrap::TopAndBottom => 1,
-        TextWrap::BehindText => 2,
-        TextWrap::InFrontOfText => 3,
+        // description (HWP string)
+        w.write_hwp_string(&common.description)?;
+
+        // 라운드트립 보존: raw_extra 가 있으면 이어붙임
+        if !common.raw_extra.is_empty() {
+            w.write_bytes(&common.raw_extra)?;
+        }
+
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::shape::{
+        HorzAlign, HorzRelTo, SizeCriterion, TextFlow, TextWrap, VertAlign, VertRelTo,
+    };
     use crate::model::Padding;
     use crate::parser::control::parse_common_obj_attr;
 
     fn make_sample() -> CommonObjAttr {
         CommonObjAttr {
+            cell_frame_paint: false,
+            cell_border_paint: None,
+            outside_cell_border_paint: None,
             ctrl_id: 0,
             attr: 0,
             vertical_offset: 1234,
@@ -178,19 +108,29 @@ mod tests {
                 top: 300,
                 bottom: 400,
             },
+            hwp_shadow_margin: None,
             instance_id: 0xCAFEBABE,
             prevent_page_break: 0,
             treat_as_char: false,
+            flow_with_text: false,
+            allow_overlap: false,
+            affect_line_spacing: false,
+            size_protect: false,
+            hwp5_gen_shape_attr_bit28: false,
             vert_rel_to: VertRelTo::Para,
             vert_align: VertAlign::Top,
             horz_rel_to: HorzRelTo::Para,
             horz_align: HorzAlign::Left,
             text_wrap: TextWrap::TopAndBottom,
+            text_flow: TextFlow::BothSides,
             width_criterion: SizeCriterion::Absolute,
             height_criterion: SizeCriterion::Absolute,
             description: String::new(),
             raw_extra: Vec::new(),
-            ..Default::default()
+            locked: false,
+            numbering_type: crate::model::shape::ObjectNumberingType::None,
+            drop_cap_style: crate::model::shape::DropCapStyle::None,
+            hwp5_header_ctrl_data: None,
         }
     }
 
@@ -212,6 +152,14 @@ mod tests {
         assert_eq!(parsed.instance_id, original.instance_id);
         assert_eq!(parsed.prevent_page_break, original.prevent_page_break);
         assert_eq!(parsed.treat_as_char, original.treat_as_char);
+        assert_eq!(parsed.flow_with_text, original.flow_with_text);
+        assert_eq!(parsed.allow_overlap, original.allow_overlap);
+        assert_eq!(parsed.numbering_type, original.numbering_type);
+        assert_eq!(parsed.size_protect, original.size_protect);
+        assert_eq!(
+            parsed.hwp5_gen_shape_attr_bit28,
+            original.hwp5_gen_shape_attr_bit28
+        );
         assert_eq!(parsed.vert_rel_to, original.vert_rel_to);
         assert_eq!(parsed.horz_rel_to, original.horz_rel_to);
         assert_eq!(parsed.text_wrap, original.text_wrap);
@@ -226,6 +174,54 @@ mod tests {
         let parsed = parse_common_obj_attr(&bytes);
         assert!(parsed.treat_as_char);
         assert_eq!(parsed.text_wrap, TextWrap::BehindText);
+    }
+
+    #[test]
+    fn roundtrip_hwpx_object_contract_bits() {
+        let mut original = make_sample();
+        original.flow_with_text = true;
+        original.allow_overlap = true;
+        original.numbering_type = crate::model::shape::ObjectNumberingType::Picture;
+        original.size_protect = true;
+        original.hwp5_gen_shape_attr_bit28 = true;
+
+        let bytes = serialize_common_obj_attr(&original);
+        let attr = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+
+        assert_ne!(attr & (1 << 13), 0);
+        assert_ne!(attr & (1 << 14), 0);
+        assert_ne!(attr & (1 << 20), 0);
+        assert_ne!(attr & (1 << 26), 0);
+        assert_ne!(attr & (1 << 28), 0);
+
+        let parsed = parse_common_obj_attr(&bytes);
+        assert!(parsed.flow_with_text);
+        assert!(parsed.allow_overlap);
+        assert!(parsed.size_protect);
+        assert_eq!(
+            parsed.numbering_type,
+            crate::model::shape::ObjectNumberingType::Picture
+        );
+        assert!(parsed.hwp5_gen_shape_attr_bit28);
+    }
+
+    #[test]
+    fn roundtrip_affect_line_spacing_bit2() {
+        // [#2784] affectLSpacing 은 개체 공통 속성 attr bit 2 (스펙 표 70) 에 위치.
+        // 한컴 원본 issue1949.hwp 의 bit 2 set 개체(표 1 + 수식 5)가 짝 HWPX 의
+        // affectLSpacing="1" 개체와 1:1 일치함으로 실파일 검증됨.
+        let mut original = make_sample();
+        original.affect_line_spacing = true;
+        let bytes = serialize_common_obj_attr(&original);
+        let attr = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_ne!(
+            attr & (1 << 2),
+            0,
+            "affect_line_spacing 은 bit 2 에 팩돼야 함"
+        );
+        assert_eq!(attr & (1 << 1), 0, "bit 1 은 예약이라 세팅되면 안 됨");
+        let parsed = parse_common_obj_attr(&bytes);
+        assert!(parsed.affect_line_spacing);
     }
 
     #[test]
@@ -269,5 +265,58 @@ mod tests {
             "예상 42바이트 이상, 실제={}",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn roundtrip_text_flow_left_only() {
+        // HWPX 출처: attr=0, text_flow=LeftOnly → bits 24-25 = 0b01
+        let mut original = make_sample();
+        original.text_flow = TextFlow::LeftOnly;
+        let bytes = serialize_common_obj_attr(&original);
+        let parsed = parse_common_obj_attr(&bytes);
+        assert_eq!(parsed.text_flow, TextFlow::LeftOnly);
+    }
+
+    #[test]
+    fn roundtrip_text_flow_right_only() {
+        let mut original = make_sample();
+        original.text_flow = TextFlow::RightOnly;
+        let bytes = serialize_common_obj_attr(&original);
+        let parsed = parse_common_obj_attr(&bytes);
+        assert_eq!(parsed.text_flow, TextFlow::RightOnly);
+    }
+
+    #[test]
+    fn roundtrip_text_flow_largest_only() {
+        let mut original = make_sample();
+        original.text_flow = TextFlow::LargestOnly;
+        let bytes = serialize_common_obj_attr(&original);
+        let parsed = parse_common_obj_attr(&bytes);
+        assert_eq!(parsed.text_flow, TextFlow::LargestOnly);
+    }
+
+    #[test]
+    fn text_flow_bits_position() {
+        // bit 24-25 에 정확히 위치하는지 검증
+        let mut original = make_sample();
+        original.text_flow = TextFlow::LeftOnly; // 0b01
+        let bytes = serialize_common_obj_attr(&original);
+        let attr = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!((attr >> 24) & 0x03, 1, "LeftOnly 는 bit24-25 = 0b01");
+
+        original.text_flow = TextFlow::RightOnly; // 0b10
+        let bytes = serialize_common_obj_attr(&original);
+        let attr = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!((attr >> 24) & 0x03, 2, "RightOnly 는 bit24-25 = 0b10");
+    }
+
+    #[test]
+    fn text_flow_default_is_both_sides() {
+        // 기본값이 BOTH_SIDES(0) 인지 확인
+        let original = make_sample();
+        assert_eq!(original.text_flow, TextFlow::BothSides);
+        let bytes = serialize_common_obj_attr(&original);
+        let parsed = parse_common_obj_attr(&bytes);
+        assert_eq!(parsed.text_flow, TextFlow::BothSides);
     }
 }

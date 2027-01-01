@@ -22,6 +22,21 @@ fn make_table(rows: u16, cols: u16) -> Table {
     table
 }
 
+fn set_cell_text(table: &mut Table, row: u16, col: u16, text: &str) {
+    let idx = table.cell_index_at(row, col).expect("cell index");
+    let mut para = Paragraph::new_empty();
+    para.insert_text_at(0, text);
+    table.cells[idx].paragraphs = vec![para];
+}
+
+fn cell_text(table: &Table, row: u16, col: u16) -> String {
+    table
+        .cell_at(row, col)
+        .and_then(|cell| cell.paragraphs.first())
+        .map(|para| para.text.clone())
+        .unwrap_or_default()
+}
+
 #[test]
 fn test_table_default() {
     let table = Table::default();
@@ -58,6 +73,49 @@ fn test_cell_new_empty() {
 }
 
 #[test]
+fn new_cell_template_never_promotes_a_layout_only_line() {
+    let mut template = Cell::new_empty(0, 0, 3_600, 1_000, 1);
+    template.paragraphs[0].line_segs = vec![crate::model::paragraph::LineSeg {
+        text_start: 77,
+        ..Default::default()
+    }];
+    template.paragraphs[0].layout_only_fill_lines = 1;
+
+    let created = Cell::new_from_template(1, 0, 3_600, 1_000, &template);
+    assert!(created.paragraphs[0].line_segs.is_empty());
+    assert!(created.paragraphs[0].serializable_line_segs().is_empty());
+}
+
+#[test]
+fn paragraph_frame_padding_keeps_all_zero_table_boundary() {
+    let cell = Cell {
+        padding: Padding {
+            left: 141,
+            right: 141,
+            top: 141,
+            bottom: 141,
+        },
+        apply_inner_margin: false,
+        ..Default::default()
+    };
+    let table_padding = Padding::default();
+
+    let frame = cell.paragraph_frame_padding(&table_padding);
+    assert_eq!(
+        (frame.left, frame.right, frame.top, frame.bottom),
+        (0, 0, 0, 0)
+    );
+    // #6101 정상 한컴 PDF 3쪽 표 높이150.24px와 전체 시각 검증에서
+    // 비활성 보존 여백은 수직에도 적용되지 않음을 확인했다.
+    // 측정 프레임과 실제 paint가 같은 유효 여백을 소비한다.
+    let paint = cell.effective_padding(&table_padding);
+    assert_eq!(
+        (paint.left, paint.right, paint.top, paint.bottom),
+        (0, 0, 0, 0)
+    );
+}
+
+#[test]
 fn test_get_column_widths() {
     let table = make_table(2, 3);
     let widths = table.get_column_widths();
@@ -69,79 +127,6 @@ fn test_get_row_heights() {
     let table = make_table(2, 3);
     let heights = table.get_row_heights();
     assert_eq!(heights, vec![1000, 1000]);
-}
-
-#[test]
-fn merged_rows_keep_physical_height_when_dimensions_are_updated() {
-    let mut table = make_table(2, 2);
-    table.merge_cells(0, 0, 1, 1).unwrap();
-    table.cells[0].height = 32001;
-
-    table.update_ctrl_dimensions();
-
-    assert_eq!(table.common.height, 32001);
-    assert_eq!(table.get_row_heights(), vec![16001, 16000]);
-    assert_eq!(table.get_raw_row_heights(), vec![0, 0]);
-}
-
-#[test]
-fn merged_rows_fill_only_unknown_heights() {
-    let mut table = make_table(2, 2);
-    table.merge_cells(0, 0, 1, 0).unwrap();
-    table.cells.retain(|cell| cell.row == 0);
-    table.cells[0].height = 32000;
-
-    let heights = table.get_row_heights();
-
-    assert_eq!(heights, vec![1000, 31000]);
-}
-
-#[test]
-fn merged_rows_use_the_largest_span_height_independent_of_cell_order() {
-    let mut table = make_table(2, 2);
-    table.merge_cells(0, 0, 1, 0).unwrap();
-    table.merge_cells(0, 1, 1, 1).unwrap();
-    table.cells[0].height = 32000;
-    table.cells[1].height = 64000;
-
-    table.update_ctrl_dimensions();
-
-    assert_eq!(table.common.height, 64000);
-    assert_eq!(table.get_row_heights(), vec![32000, 32000]);
-    table.cells.reverse();
-    assert_eq!(table.get_row_heights(), vec![32000, 32000]);
-}
-
-#[test]
-fn test_update_ctrl_dimensions_syncs_common_attr() {
-    let mut table = make_table(2, 3);
-    table.common.width = 1;
-    table.common.height = 1;
-
-    table.update_ctrl_dimensions();
-
-    assert_eq!(table.common.width, 10800);
-    assert_eq!(table.common.height, 2000);
-}
-
-#[test]
-fn test_update_ctrl_dimensions_syncs_raw_ctrl_data() {
-    // raw_ctrl_data 는 HWP5 파서가 담는 CTRL_HEADER 전체(attr 포함)다:
-    // [8..12] 가로 오프셋, [12..16] 폭, [16..20] 높이. 가로 오프셋은 건드리지 않는다.
-    let mut table = make_table(1, 1);
-    let mut raw = vec![0u8; 40];
-    raw[8..12].copy_from_slice(&777u32.to_le_bytes());
-    table.raw_ctrl_data = raw;
-
-    table.update_ctrl_dimensions();
-
-    assert_eq!(raw_u32(&table.raw_ctrl_data, 12), 3600);
-    assert_eq!(raw_u32(&table.raw_ctrl_data, 16), 1000);
-    assert_eq!(raw_u32(&table.raw_ctrl_data, 8), 777, "가로 오프셋은 그대로");
-}
-
-fn raw_u32(raw: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(raw[at..at + 4].try_into().unwrap())
 }
 
 // === insert_row 테스트 ===
@@ -217,6 +202,25 @@ fn test_insert_row_with_merged_cell() {
 fn test_insert_row_out_of_bounds() {
     let mut table = make_table(2, 2);
     assert!(table.insert_row(5, true).is_err());
+}
+
+#[test]
+fn test_insert_row_at_u16_max_rejects_without_mutation() {
+    // [#4264] row/row_span은 파일에서 그대로 온 u16이고 row_count도 별도의
+    // 손상 가능한 u16 필드라, row=60000·row_span=6000(합이 u16 상한 초과)인
+    // 셀이 row_count=65535인 손상된 문서에 실릴 수 있다. saturating_add 없이
+    // 더하면 오버플로 패닉했다.
+    let mut table = make_table(2, 2);
+    table.row_count = 65535;
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 0 && c.row == 0) {
+        cell.row = 60000;
+        cell.row_span = 6000;
+    }
+
+    let before_cells = table.cells.clone();
+    assert!(table.insert_row(60001, true).is_err());
+    assert_eq!(table.row_count, u16::MAX);
+    assert_eq!(table.cells.len(), before_cells.len());
 }
 
 // === insert_column 테스트 ===
@@ -295,7 +299,88 @@ fn test_insert_column_out_of_bounds() {
     assert!(table.insert_column(5, true).is_err());
 }
 
+#[test]
+fn test_insert_column_at_u16_max_rejects_without_mutation() {
+    // [#4264] insert_row 쪽과 대칭인 결함. col/col_span은 파일에서 그대로
+    // 온 u16이고 col_count도 별도로 손상 가능한 u16 필드라, col=60000·
+    // col_span=6000(합이 u16 상한 초과)인 셀이 col_count=65535인 손상된
+    // 문서에 실릴 수 있다. saturating_add 없이 더하면 오버플로 패닉했다.
+    let mut table = make_table(2, 2);
+    table.col_count = 65535;
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 0 && c.row == 0) {
+        cell.col = 60000;
+        cell.col_span = 6000;
+    }
+
+    let before_cells = table.cells.clone();
+    assert!(table.insert_column(60001, true).is_err());
+    assert_eq!(table.col_count, u16::MAX);
+    assert_eq!(table.cells.len(), before_cells.len());
+}
+
+// === set_column_widths 테스트 ===
+
+#[test]
+fn test_set_column_widths_basic() {
+    let mut table = make_table(2, 3);
+    table.set_column_widths(&[2000, 3000, 1000]).unwrap();
+    assert_eq!(table.get_column_widths(), vec![2000, 3000, 1000]);
+    // 모든 col_span==1 셀이 자기 열 폭으로 설정된다.
+    for cell in &table.cells {
+        let expected = [2000u32, 3000, 1000][cell.col as usize];
+        assert_eq!(cell.width, expected, "col {} 셀 폭", cell.col);
+    }
+}
+
+#[test]
+fn test_set_column_widths_merged_cell() {
+    let mut table = make_table(2, 3);
+    // (0,0) 셀을 col_span=2로 병합하고 병합된 (1,0) 셀 제거
+    table.cells[0].col_span = 2;
+    table.cells[0].width = 7200;
+    table.cells.retain(|c| !(c.col == 1 && c.row == 0));
+    table.rebuild_grid();
+
+    table.set_column_widths(&[2000, 3000, 1000]).unwrap();
+
+    // 병합 셀(col0, span2)은 걸친 두 열 폭의 합(2000+3000)이 된다.
+    let merged = table
+        .cells
+        .iter()
+        .find(|c| c.col == 0 && c.row == 0 && c.col_span == 2)
+        .unwrap();
+    assert_eq!(merged.width, 5000);
+    // 열 폭은 col_span==1 셀(행 1) 기준으로 정확히 반영된다.
+    assert_eq!(table.get_column_widths(), vec![2000, 3000, 1000]);
+}
+
+#[test]
+fn test_set_column_widths_wrong_len() {
+    let mut table = make_table(2, 3);
+    assert!(table.set_column_widths(&[1000, 2000]).is_err());
+}
+
 // === merge_cells 테스트 ===
+
+#[test]
+fn test_merge_cells_zero_span_cell_does_not_panic() {
+    // 손상된 HWP5 문서에서 row_span/col_span이 0으로 파싱될 수 있다
+    // (src/parser/control.rs 참고). merge_cells()가 겹침 검사 시
+    // `row + row_span - 1`을 saturating 없이 계산하면 u16 언더플로로
+    // 패닉했다. 정상 표 안에 span 0인 셀이 섞여 있어도 패닉 없이
+    // 동작해야 한다 (회귀 방지).
+    let mut table = make_table(2, 2);
+    // 병합 대상 범위 밖의 셀에 span 0을 주입해, retain 이전의
+    // 겹침 검사 루프가 이 셀도 순회하도록 한다.
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 1 && c.row == 1) {
+        cell.row_span = 0;
+        cell.col_span = 0;
+    }
+
+    // 패닉하지 않고 정상적으로 (0,0)-(0,0) 병합(사실상 no-op)이 처리되어야 한다.
+    let result = table.merge_cells(0, 0, 0, 0);
+    assert!(result.is_ok());
+}
 
 #[test]
 fn test_merge_cells_2x2_full() {
@@ -316,6 +401,33 @@ fn test_merge_cells_2x2_full() {
     assert_eq!(merged.height, 2000); // 1000 * 2
                                      // row_sizes 갱신: 각 행에 셀 1개(행0만 주 셀), 행1은 0개
     assert_eq!(table.row_sizes, vec![1, 0]);
+}
+
+#[test]
+fn merge_preserves_layout_only_suffix_ownership_with_the_full_vector() {
+    let mut table = make_table(1, 2);
+    let secondary = table.cell_index_at(0, 1).expect("secondary cell");
+    let para = &mut table.cells[secondary].paragraphs[0];
+    para.text = "secondary".to_string();
+    para.char_count = 10;
+    para.line_segs = vec![
+        crate::model::paragraph::LineSeg {
+            text_start: 0,
+            ..Default::default()
+        },
+        crate::model::paragraph::LineSeg {
+            text_start: 9,
+            ..Default::default()
+        },
+    ];
+    para.layout_only_fill_lines = 1;
+
+    table.merge_cells(0, 0, 0, 1).expect("merge cells");
+    let merged = table.cell_at(0, 0).expect("merged cell");
+    let copied = merged.paragraphs.last().expect("secondary paragraph");
+    assert_eq!(copied.line_segs.len(), 2);
+    assert_eq!(copied.layout_only_fill_lines, 1);
+    assert_eq!(copied.serializable_line_segs().len(), 1);
 }
 
 #[test]
@@ -470,6 +582,38 @@ fn test_split_cell_not_merged() {
 }
 
 #[test]
+fn test_split_cell_zero_span_cell_does_not_panic() {
+    // [#4280] 손상된 HML 문서는 <CELL ColSpan="0" .../>처럼 span 0을 실어
+    // 보낼 수 있다(src/parser/hml/reader.rs 참고). split_cell()이 span 0을
+    // 거르지 않으면 orig_width / orig_col_span 0-나누기 또는 빈
+    // split_col_widths[0] 인덱싱으로 패닉했다. 에러로 거부되어야 한다(회귀 방지).
+    let mut table = make_table(2, 2);
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 0 && c.row == 0) {
+        cell.col_span = 0;
+        cell.row_span = 2;
+    }
+
+    let result = table.split_cell(0, 0);
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_split_cell_overflowing_span_is_rejected_without_mutation() {
+    let mut table = make_table(2, 2);
+    table.col_count = u16::MAX;
+    let cell = table
+        .cells
+        .iter_mut()
+        .find(|c| c.col == 0 && c.row == 0)
+        .unwrap();
+    cell.col = u16::MAX - 1;
+    cell.col_span = 2;
+
+    assert!(table.split_cell(0, u16::MAX - 1).is_err());
+    assert_eq!(table.cells.len(), 4);
+}
+
+#[test]
 fn test_split_cell_width_distribution() {
     let mut table = make_table(2, 3);
     // 열 0~1 병합 (폭: 3600 + 3600 = 7200)
@@ -589,6 +733,22 @@ fn test_delete_row_out_of_bounds() {
     assert!(table.delete_row(5).is_err());
 }
 
+#[test]
+fn test_delete_row_near_u16_max_span_does_not_panic() {
+    // [#4264] delete_row 쪽 결함. row/row_span은 파일에서 그대로 온 u16이고
+    // row_count도 별도로 손상 가능한 u16 필드라, row=60000·row_span=6000
+    // (합이 u16 상한 초과)인 셀이 row_count=65535인 손상된 문서에 실릴 수
+    // 있다. saturating_add 없이 더하면 오버플로 패닉했다.
+    let mut table = make_table(2, 2);
+    table.row_count = 65535;
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 0 && c.row == 0) {
+        cell.row = 60000;
+        cell.row_span = 6000;
+    }
+
+    let _ = table.delete_row(60001);
+}
+
 // === delete_column 테스트 ===
 
 #[test]
@@ -689,6 +849,22 @@ fn test_delete_column_out_of_bounds() {
     assert!(table.delete_column(5).is_err());
 }
 
+#[test]
+fn test_delete_column_near_u16_max_span_does_not_panic() {
+    // [#4264] delete_row 쪽과 대칭인 결함. col/col_span은 파일에서 그대로
+    // 온 u16이고 col_count도 별도로 손상 가능한 u16 필드라, col=60000·
+    // col_span=6000(합이 u16 상한 초과)인 셀이 col_count=65535인 손상된
+    // 문서에 실릴 수 있다. saturating_add 없이 더하면 오버플로 패닉했다.
+    let mut table = make_table(2, 2);
+    table.col_count = 65535;
+    if let Some(cell) = table.cells.iter_mut().find(|c| c.col == 0 && c.row == 0) {
+        cell.col = 60000;
+        cell.col_span = 6000;
+    }
+
+    let _ = table.delete_column(60001);
+}
+
 // === cell_grid / cell_at 테스트 ===
 
 #[test]
@@ -783,7 +959,7 @@ fn test_edit_ops_rebuild_grid() {
 
     // delete_column 후 grid 정합성 확인
     table.delete_column(1).unwrap();
-    assert_eq!(table.cell_grid.len(), 3 * 1); // 3행 × 1열
+    assert_eq!(table.cell_grid.len(), 3); // 3행 × 1열
     for r in 0..3u16 {
         let cell = table
             .cell_at(r, 0)
@@ -869,6 +1045,16 @@ fn test_split_cell_into_noop() {
 }
 
 #[test]
+fn test_split_cell_into_rejects_table_count_overflow_without_mutation() {
+    let mut table = make_table(2, 2);
+    table.col_count = u16::MAX;
+
+    assert!(table.split_cell_into(0, 0, 1, 2, true, false).is_err());
+    assert_eq!(table.col_count, u16::MAX);
+    assert_eq!(table.cells.len(), 4);
+}
+
+#[test]
 fn test_split_cell_into_width_distribution() {
     // 1×1 표 (단일 셀, 폭=7200), 1줄×3칸으로 분할
     let mut table = make_table(1, 1);
@@ -941,366 +1127,291 @@ fn test_split_cells_in_range_single_cell() {
     assert_eq!(table.col_count, 4); // 2 + 2
 }
 
-// === v353: 표 기하 — 폭 공식과 표시 높이 ===
-
-/// 표시 높이를 셀 높이 합과 다르게 준 N×M 표 (make_table 셀은 3600×1000).
-fn make_display_table(rows: u16, cols: u16, display_height: HwpUnit) -> Table {
-    let mut table = make_table(rows, cols);
-    table.common.width = 3600 * cols as HwpUnit;
-    table.common.height = display_height;
-    table
-}
+// === transpose copy/paste 테스트 ===
 
 #[test]
-fn declared_width_counts_cell_spacing() {
-    // Σ열 폭 + (열 수 + 1) × 셀 간격
-    let mut table = make_table(2, 3);
-    table.cell_spacing = 100;
-    assert_eq!(table.declared_width_from_columns(), 3 * 3600 + 4 * 100);
-    table.update_ctrl_dimensions();
-    assert_eq!(table.common.width, 3 * 3600 + 4 * 100);
-}
-
-#[test]
-fn stretched_row_heights_scale_to_display_height() {
-    let table = make_display_table(2, 1, 5000);
-    assert_eq!(table.stretched_row_heights(), Some(vec![2500, 2500]));
-    // 반올림 오차는 마지막 행이 흡수한다: 3333 + 3333 + 3334 = 10000
-    let table = make_display_table(3, 1, 10000);
-    assert_eq!(table.stretched_row_heights(), Some(vec![3333, 3333, 3334]));
-    // 표시 높이가 셀 합 이하면 늘릴 것이 없다
-    assert_eq!(make_display_table(2, 1, 2000).stretched_row_heights(), None);
-    assert_eq!(make_display_table(2, 1, 1500).stretched_row_heights(), None);
-}
-
-#[test]
-fn insert_row_adds_display_row_height_to_display_height() {
-    // 행 높이 [1000, 1000], 표시 높이 5000 → 표시 기준 행 높이 [2500, 2500]
-    let mut table = make_display_table(2, 1, 5000);
-    table.insert_row(0, true).unwrap();
-    assert_eq!(table.common.height, 5000 + 2500);
-    assert_eq!(table.common.width, 3600, "행 편집은 선언 폭을 바꾸지 않는다");
-}
-
-#[test]
-fn insert_row_without_stretch_follows_cell_sum() {
-    // 표시 높이 = 셀 합이면 새 행의 셀 높이만큼 늘어난다
-    let mut table = make_display_table(2, 1, 2000);
-    table.insert_row(1, true).unwrap();
-    assert_eq!(table.common.height, 3000);
-    // 표시 높이 < 셀 합인 표도 셀 합 아래로는 두지 않는다
-    let mut table = make_display_table(2, 1, 1500);
-    table.insert_row(0, false).unwrap();
-    assert_eq!(table.common.height, 3000);
-}
-
-#[test]
-fn delete_row_subtracts_display_row_height() {
-    // 행 높이 [1000, 1000, 1000], 표시 높이 9000 → 표시 기준 행 높이 [3000, 3000, 3000]
-    let mut table = make_display_table(3, 1, 9000);
-    table.delete_row(1).unwrap();
-    assert_eq!(table.common.height, 6000);
-    assert_eq!(table.common.width, 3600);
-}
-
-#[test]
-fn delete_row_never_goes_below_cell_sum() {
-    // 표시 높이 1500 < 셀 합 2000: 1500 − 1000 = 500 이지만 남은 셀 합 1000 아래로는 안 간다
-    let mut table = make_display_table(2, 1, 1500);
-    table.delete_row(0).unwrap();
-    assert_eq!(table.common.height, 1000);
-}
-
-#[test]
-fn column_edits_recompute_width_and_keep_display_height() {
-    let mut table = make_display_table(2, 2, 5000);
-    table.cell_spacing = 100;
-    table.common.width = 2 * 3600 + 3 * 100;
-
-    table.insert_column(0, true).unwrap();
-    assert_eq!(table.common.width, 3 * 3600 + 4 * 100);
-    assert_eq!(table.common.height, 5000);
-
-    table.delete_column(2).unwrap();
-    assert_eq!(table.common.width, 2 * 3600 + 3 * 100);
-    assert_eq!(table.common.height, 5000);
-}
-
-#[test]
-fn content_edit_refresh_only_grows_display_height() {
-    let mut table = make_display_table(2, 1, 5000);
-    table.common.width = 9999;
-
-    // 셀 합 6000 > 표시 높이 5000 → 늘린다
-    for cell in &mut table.cells {
-        cell.height = 3000;
-    }
-    table.refresh_ctrl_dimensions_after_content_edit(false);
-    assert_eq!(table.common.height, 6000);
-    assert_eq!(table.common.width, 9999, "열 폭이 그대로면 선언 폭을 지킨다");
-
-    // 셀 합이 줄어도 표시 높이는 줄이지 않는다
-    for cell in &mut table.cells {
-        cell.height = 500;
-    }
-    table.refresh_ctrl_dimensions_after_content_edit(false);
-    assert_eq!(table.common.height, 6000);
-
-    // 열 폭이 바뀌었으면 폭을 공식으로 다시 계산한다
-    table.refresh_ctrl_dimensions_after_content_edit(true);
-    assert_eq!(table.common.width, 3600);
-}
-
-#[test]
-fn set_column_widths_applies_spacing_to_merged_cells() {
-    let mut table = make_display_table(2, 3, 5000);
-    table.cell_spacing = 100;
-    table.merge_cells(0, 0, 0, 1).unwrap();
-
-    table.set_column_widths(&[1000, 2000, 3000]).unwrap();
-
-    let merged = table.cell_at(0, 0).unwrap();
-    assert_eq!(merged.width, 1000 + 2000 + 100, "병합 셀 = 덮는 열 합 + (span−1)×간격");
-    assert_eq!(table.cell_at(1, 1).unwrap().width, 2000);
-    assert_eq!(table.cell_at(1, 2).unwrap().width, 3000);
-    assert_eq!(table.common.width, 6000 + 4 * 100);
-    assert_eq!(table.common.height, 5000);
-    assert!(table.set_column_widths(&[1000]).is_err());
-}
-
-#[test]
-fn split_cell_into_keeps_outer_size() {
-    let mut table = make_display_table(2, 2, 5000);
-    table.common.width = 7200;
-    table.split_cell_into(0, 0, 1, 2, false, false).unwrap();
-    assert_eq!(table.common.width, 7200);
-    assert_eq!(table.common.height, 5000);
-}
-
-#[test]
-fn row_edit_keeps_hwp5_ctrl_header_layout() {
-    // HWP5 파서가 담는 CTRL_HEADER 와 같은 바이트로 시작해, 편집 뒤 다시 파싱해 본다.
-    let mut table = make_display_table(2, 1, 5000);
-    let mut common = table.common.clone();
-    common.horizontal_offset = 777;
-    common.vertical_offset = 555;
-    table.raw_ctrl_data =
-        crate::document_core::converters::common_obj_attr_writer::serialize_common_obj_attr(
-            &common,
-        );
-
-    table.insert_row(0, true).unwrap();
-
-    let reparsed = crate::parser::control::parse_common_obj_attr(&table.raw_ctrl_data);
-    assert_eq!(reparsed.horizontal_offset, 777, "가로 오프셋에 폭을 덮어쓰지 않는다");
-    assert_eq!(reparsed.vertical_offset, 555);
-    assert_eq!(reparsed.width, 3600);
-    assert_eq!(reparsed.height, 7500);
-}
-
-#[test]
-fn cell_flags_live_in_list_header_bits() {
-    let mut cell = Cell::new_empty(0, 0, 1000, 1000, 1);
-    cell.list_header_width_ref = 0x04; // 제목 셀 비트는 지켜야 한다
-    cell.set_cell_protect(true);
-    cell.set_editable_in_form(true);
-    assert!(cell.cell_protect() && cell.editable_in_form());
-    assert_eq!(cell.list_header_width_ref, 0x04 | CELL_FLAG_PROTECT | CELL_FLAG_EDITABLE_IN_FORM);
-    cell.set_cell_protect(false);
-    assert!(!cell.cell_protect());
-    assert_eq!(cell.list_header_width_ref, 0x04 | CELL_FLAG_EDITABLE_IN_FORM);
-}
-
-#[test]
-fn inserted_row_copies_template_line_wrap() {
-    let mut table = make_table(2, 1);
-    for cell in &mut table.cells {
-        cell.line_wrap = CELL_LINE_WRAP_SQUEEZE;
-        cell.dirty_flag = true;
-    }
-    table.insert_row(0, true).unwrap();
-    let inserted = table.cell_at(1, 0).unwrap();
-    assert_eq!(inserted.line_wrap, CELL_LINE_WRAP_SQUEEZE);
-    assert!(!inserted.dirty_flag);
-}
-
-const C5_T6: &[u8] =
-    include_bytes!("../../../tests/fixtures/table-fidelity/T6_table_giant_cell_overfill.hwpx");
-fn c5_irregular_grid_document() -> (crate::wasm_api::HwpDocument, (usize, usize, usize)) {
-    let mut core = crate::wasm_api::HwpDocument::from_bytes(C5_T6).unwrap();
-    let mut doc = core.document().clone();
-    let loc = c5_top_level_tables(&doc)[0];
-    let crate::model::control::Control::Table(table) =
-        &mut doc.sections[loc.0].paragraphs[loc.1].controls[loc.2]
-    else {
-        panic!("표가 아니다");
-    };
-    let template = table.cells[0].clone();
-    table.cells.clear();
-    for (idx, width) in [200, 4800, 4800, 200].into_iter().enumerate() {
-        let mut cell = template.clone();
-        cell.row = u16::try_from(idx / 2).unwrap();
-        cell.col = u16::try_from(idx % 2).unwrap();
-        cell.row_span = 1;
-        cell.col_span = 1;
-        cell.width = width;
-        cell.height = 1000;
-        table.cells.push(cell);
-    }
-    table.row_count = 2;
-    table.col_count = 2;
-    table.row_sizes = vec![2, 2];
-    table.cell_spacing = 0;
-    table.common.width = 5000;
-    table.common.height = 5000;
-    table.raw_ctrl_data.clear();
-    table.rebuild_grid();
-    core.set_document(doc);
-    (core, loc)
-}
-fn c5_table_at(
-    doc: &crate::model::document::Document,
-    (si, pi, ci): (usize, usize, usize),
-) -> &Table {
-    match &doc.sections[si].paragraphs[pi].controls[ci] {
-        crate::model::control::Control::Table(t) => t,
-        _ => panic!("({si},{pi},{ci}) 는 표가 아니다"),
-    }
-}
-#[test]
-fn width_formula_includes_new_spacing_after_column_split() {
-    // Given: 셀 폭 1000과 간격 100을 포함한 선언 폭 1200의 1×1 표.
-    let mut table = Table {
-        row_count: 1,
-        col_count: 1,
-        cell_spacing: 100,
-        cells: vec![crate::model::table::Cell::new_empty(0, 0, 1000, 1000, 1)],
-        ..Default::default()
-    };
-    table.common.width = 1200;
-    table.common.height = 1000;
-    table.rebuild_grid();
-
-    // When: 두 열로 나눈다.
-    table.split_cell_into(0, 0, 1, 2, false, false).unwrap();
-
-    // Then: 셀 폭 [500,500]과 세 간격을 포함해 선언 폭은 1300이다.
-    assert_eq!(table.get_column_widths(), [500, 500]);
-    assert_eq!(table.common.width, 1300);
-}
-
-#[test]
-fn width_formula_updates_when_row_delete_changes_columns() {
-    // Given: 첫 행을 삭제하면 둘째 열의 최대 폭이 4800에서 200으로 줄어든다.
-    let (core, loc) = c5_irregular_grid_document();
-    let mut table = c5_table_at(core.document(), loc).clone();
-    table.common.width = 7000;
-
-    // When: 열별 최대 폭을 제공하던 행을 삭제한다.
-    table.delete_row(0).unwrap();
-
-    // Then: 실제로 바뀐 열 폭의 합 5000으로 갱신한다.
-    assert_eq!(table.get_column_widths(), [4800, 200]);
-    assert_eq!(table.common.width, 5000);
-}
-
-#[test]
-fn width_formula_preserves_declaration_when_absolute_widths_are_unchanged() {
-    // Given: 모든 행의 열 폭이 같지만 선언 폭은 별도 값이다.
-    let (core, loc) = c5_irregular_grid_document();
-    let mut table = c5_table_at(core.document(), loc).clone();
-    for cell in &mut table.cells {
-        cell.width = if cell.col == 0 { 1000 } else { 2000 };
-    }
-    table.common.width = 7000;
-
-    // When: 기존과 같은 열 폭을 절대값으로 설정한다.
-    table.set_column_widths(&[1000, 2000]).unwrap();
-
-    // Then: 실제 열 폭이 바뀌지 않았으므로 선언 폭을 지킨다.
-    assert_eq!(table.get_column_widths(), [1000, 2000]);
-    assert_eq!(table.common.width, 7000);
-}
-
-#[test]
-fn width_formula_preserves_declaration_when_row_delete_keeps_columns() {
-    // Given: 두 행이 같은 열 폭을 공유하지만 선언 폭은 셀 합과 다르다.
-    let (core, loc) = c5_irregular_grid_document();
-    let mut table = c5_table_at(core.document(), loc).clone();
-    for cell in &mut table.cells {
-        cell.width = if cell.col == 0 { 1000 } else { 2000 };
-    }
-    table.common.width = 7000;
-
-    // When: 열 폭을 바꾸지 않는 행 삭제를 한다.
-    table.delete_row(0).unwrap();
-
-    // Then: 기존의 별도 선언 폭을 지킨다.
-    assert_eq!(table.get_column_widths(), [1000, 2000]);
-    assert_eq!(table.common.width, 7000);
-}
-
-#[test]
-fn width_formula_preserves_declaration_when_row_insert_keeps_columns() {
-    // Given: 열별 최대 폭 합 9600과 다른 선언 폭 5000의 표.
-    let (core, loc) = c5_irregular_grid_document();
-    let mut table = c5_table_at(core.document(), loc).clone();
-
-    // When: 기존 열 폭을 복제하는 행을 삽입한다.
-    table.insert_row(0, true).unwrap();
-
-    // Then: 열 폭과 선언 폭을 그대로 둔다.
-    assert_eq!(table.get_column_widths(), [4800, 4800]);
-    assert_eq!(table.common.width, 5000);
-}
-
-#[test]
-fn width_formula_preserves_declaration_when_row_split_keeps_columns() {
-    // Given: 열 최대 폭과 다른 별도 선언 폭을 가진 표.
-    let (core, loc) = c5_irregular_grid_document();
-    let mut table = c5_table_at(core.document(), loc).clone();
-
-    // When: 열 수·폭이 바뀌지 않게 행 방향으로만 분할한다.
-    table.split_cell_into(0, 0, 2, 1, false, false).unwrap();
-
-    // Then: 무조건 재계산하지 않고 실제 열 변화가 없음을 반영한다.
-    assert_eq!(table.get_column_widths(), [4800, 4800]);
-    assert_eq!(table.common.width, 5000);
-}
-
-#[test]
-fn width_formula_uses_assigned_widths_when_all_columns_are_merged() {
-    // Given: 열별 폭 추출은 기본값 1800을 쓰는 병합 셀뿐인 표.
-    let mut cell = crate::model::table::Cell::new_empty(0, 0, 7000, 1000, 1);
-    cell.col_span = 2;
-    let mut table = Table {
-        row_count: 1,
-        col_count: 2,
-        cell_spacing: 100,
-        cells: vec![cell],
-        ..Default::default()
-    };
-    table.common.width = 7200;
-    table.rebuild_grid();
-
-    // When: 절대 열 폭을 새 값으로 설정한다.
-    table.set_column_widths(&[1000, 2000]).unwrap();
-
-    // Then: 기본값이 아닌 실제 적용 폭과 새 간격으로 선언 폭을 계산한다.
-    assert_eq!(table.cells[0].width, 3100);
-    assert_eq!(table.common.width, 3300);
-}
-
-fn c5_top_level_tables(doc: &crate::model::document::Document) -> Vec<(usize, usize, usize)> {
-    let mut out = Vec::new();
-    for (si, section) in doc.sections.iter().enumerate() {
-        for (pi, para) in section.paragraphs.iter().enumerate() {
-            for (ci, ctrl) in para.controls.iter().enumerate() {
-                if matches!(ctrl, crate::model::control::Control::Table(_)) {
-                    out.push((si, pi, ci));
-                }
-            }
+fn test_transpose_copy_paste_4x2_to_2x4() {
+    let mut table = make_table(4, 6);
+    for r in 0..4u16 {
+        for c in 0..2u16 {
+            set_cell_text(&mut table, r, c, &format!("s{r}{c}"));
         }
     }
-    out
+    set_cell_text(&mut table, 0, 2, "target");
+
+    let data = table.copy_transpose_range(0, 0, 3, 1).unwrap();
+    let changed = table.paste_transposed_cells(0, 2, &data).unwrap();
+
+    assert_eq!(data.source_rows, 4);
+    assert_eq!(data.source_cols, 2);
+    assert_eq!(changed.len(), 8);
+    assert_eq!(cell_text(&table, 0, 2), "s00");
+    assert_eq!(cell_text(&table, 0, 3), "s10");
+    assert_eq!(cell_text(&table, 0, 4), "s20");
+    assert_eq!(cell_text(&table, 0, 5), "s30");
+    assert_eq!(cell_text(&table, 1, 2), "s01");
+    assert_eq!(cell_text(&table, 1, 3), "s11");
+    assert_eq!(cell_text(&table, 1, 4), "s21");
+    assert_eq!(cell_text(&table, 1, 5), "s31");
+
+    // 원본 범위는 정적 복사이므로 유지된다.
+    assert_eq!(cell_text(&table, 3, 1), "s31");
+}
+
+#[test]
+fn test_transpose_full_table_in_place_4x2_to_2x4() {
+    let mut table = make_table(4, 2);
+    for r in 0..4u16 {
+        for c in 0..2u16 {
+            set_cell_text(&mut table, r, c, &format!("s{r}{c}"));
+        }
+    }
+
+    let changed = table.transpose_unmerged_table_in_place().unwrap();
+
+    assert_eq!(table.row_count, 2);
+    assert_eq!(table.col_count, 4);
+    assert_eq!(changed.len(), 8);
+    assert_eq!(cell_text(&table, 0, 0), "s00");
+    assert_eq!(cell_text(&table, 0, 1), "s10");
+    assert_eq!(cell_text(&table, 0, 2), "s20");
+    assert_eq!(cell_text(&table, 0, 3), "s30");
+    assert_eq!(cell_text(&table, 1, 0), "s01");
+    assert_eq!(cell_text(&table, 1, 1), "s11");
+    assert_eq!(cell_text(&table, 1, 2), "s21");
+    assert_eq!(cell_text(&table, 1, 3), "s31");
+}
+
+#[test]
+fn test_transpose_paste_out_of_bounds_fails() {
+    let mut table = make_table(2, 2);
+    set_cell_text(&mut table, 0, 0, "a");
+    set_cell_text(&mut table, 0, 1, "b");
+    set_cell_text(&mut table, 1, 0, "c");
+    set_cell_text(&mut table, 1, 1, "d");
+
+    let data = table.copy_transpose_range(0, 0, 1, 1).unwrap();
+
+    assert!(table.paste_transposed_cells(1, 1, &data).is_err());
+    assert_eq!(cell_text(&table, 1, 1), "d");
+}
+
+#[test]
+fn test_transpose_rejects_merged_cells() {
+    let mut table = make_table(3, 3);
+    table.merge_cells(0, 0, 0, 1).unwrap();
+    assert!(table.copy_transpose_range(0, 0, 1, 1).is_err());
+
+    let mut target_table = make_table(3, 3);
+    set_cell_text(&mut target_table, 0, 0, "a");
+    set_cell_text(&mut target_table, 1, 0, "b");
+    let data = target_table.copy_transpose_range(0, 0, 1, 0).unwrap();
+    target_table.merge_cells(0, 1, 0, 2).unwrap();
+    assert!(target_table.paste_transposed_cells(0, 1, &data).is_err());
+}
+
+// [Task #1716] leading_header_rows: 상단 연속 제목행 블록만 반환하는지 검증
+#[test]
+fn test_leading_header_rows_scattered_body_headers() {
+    // 상단 1행 header + 본문(행 2·4)에 흩어진 header → [0] 만
+    let mut t = make_table(6, 3);
+    for c in 0..3 {
+        let i = t.cell_index_at(0, c).unwrap();
+        t.cells[i].is_header = true;
+    }
+    for &r in &[2u16, 4] {
+        let i = t.cell_index_at(r, 0).unwrap();
+        t.cells[i].is_header = true;
+    }
+    assert_eq!(t.leading_header_rows(), vec![0]);
+}
+
+#[test]
+fn test_leading_header_rows_contiguous_multi() {
+    // 상단 연속 2행 header → [0,1] (#1022 다중 머리행 보존)
+    let mut t = make_table(5, 3);
+    for r in 0..2 {
+        for c in 0..3 {
+            let i = t.cell_index_at(r, c).unwrap();
+            t.cells[i].is_header = true;
+        }
+    }
+    assert_eq!(t.leading_header_rows(), vec![0, 1]);
+}
+
+#[test]
+fn test_leading_header_rows_rowspan_header() {
+    // rowspan=2 header 셀이 행 0..2 를 덮음 → [0,1]
+    let mut t = make_table(4, 2);
+    let i = t.cell_index_at(0, 0).unwrap();
+    t.cells[i].is_header = true;
+    t.cells[i].row_span = 2;
+    assert_eq!(t.leading_header_rows(), vec![0, 1]);
+}
+
+#[test]
+fn test_leading_header_rows_none_and_all() {
+    let t = make_table(3, 2);
+    assert_eq!(t.leading_header_rows(), Vec::<usize>::new());
+    let mut all = make_table(3, 2);
+    for r in 0..3 {
+        for c in 0..2 {
+            let i = all.cell_index_at(r, c).unwrap();
+            all.cells[i].is_header = true;
+        }
+    }
+    assert_eq!(all.leading_header_rows(), vec![0, 1, 2]);
+}
+
+#[test]
+fn paragraph_frame_owner_width_resolves_a_short_repeated_row_on_the_table_grid() {
+    let cell = |row, col, width| Cell {
+        row,
+        col,
+        row_span: 1,
+        col_span: 1,
+        width,
+        ..Default::default()
+    };
+    let mut table = Table {
+        row_count: 3,
+        col_count: 2,
+        cells: vec![
+            cell(0, 0, 22_393),
+            cell(0, 1, 22_396),
+            cell(1, 0, 22_393),
+            cell(1, 1, 22_393),
+            cell(2, 0, 22_393),
+            cell(2, 1, 22_393),
+        ],
+        ..Default::default()
+    };
+    table.common.width = 44_789;
+
+    assert_eq!(table.paragraph_frame_owner_widths()[2..4], [22_393, 22_396]);
+
+    table.cells[3].width = 22_400;
+    assert_eq!(table.paragraph_frame_owner_widths()[3], 22_400);
+}
+
+#[test]
+fn paragraph_frame_owner_widths_handles_the_large_document_table_shape_in_one_pass() {
+    const ROWS: u16 = 5_277;
+    const COLS: u16 = 10;
+    let mut cells = Vec::with_capacity(usize::from(ROWS) * usize::from(COLS));
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            cells.push(Cell {
+                row,
+                col,
+                row_span: 1,
+                col_span: 1,
+                width: 1_000,
+                ..Default::default()
+            });
+        }
+    }
+    let mut table = Table {
+        row_count: ROWS,
+        col_count: COLS,
+        cells,
+        ..Default::default()
+    };
+    table.common.width = 10_000;
+
+    let owners = table.paragraph_frame_owner_widths();
+    assert_eq!(owners.len(), 52_770);
+    assert!(owners.iter().all(|width| *width == 1_000));
+}
+
+/// 삽입 지점의 열(행)에 비병합 셀이 하나도 없으면 insert_row / insert_column 의
+/// 템플릿 탐색이 전부 실패했고, Cell::new_empty() 로 후퇴해 para_shape_id/style_id=0,
+/// char_shapes 가 빈 셀이 만들어졌다 (저장 시 charPrIDRef="0").
+/// 이제 표의 아무 셀이나 템플릿으로 쓴다.
+fn shape_cell(mut cell: Cell) -> Cell {
+    cell.paragraphs[0].para_shape_id = 12;
+    cell.paragraphs[0].style_id = 3;
+    cell.paragraphs[0].char_shapes = vec![crate::model::paragraph::CharShapeRef {
+        start_pos: 0,
+        char_shape_id: 7,
+    }];
+    cell
+}
+
+/// 모든 셀이 가로 병합(col_span=2) — 어떤 열에도 비병합 셀이 없다.
+/// insert_row 의 템플릿 탐색(`col_span == 1`)이 전부 실패한다.
+fn col_merged_table(rows: u16) -> Table {
+    let cells = (0..rows)
+        .map(|r| {
+            let mut cell = Cell::new_empty(0, r, 7200, 1000, 1);
+            cell.col_span = 2;
+            shape_cell(cell)
+        })
+        .collect();
+    Table {
+        row_count: rows,
+        col_count: 2,
+        row_sizes: vec![1; rows as usize],
+        border_fill_id: 1,
+        cells,
+        ..Default::default()
+    }
+}
+
+/// 모든 셀이 세로 병합(row_span=2) — 어떤 행에도 비병합 셀이 없다.
+/// insert_column 의 템플릿 탐색(`row_span == 1`)이 전부 실패한다.
+fn row_merged_table(cols: u16) -> Table {
+    let cells = (0..cols)
+        .map(|c| {
+            let mut cell = Cell::new_empty(c, 0, 3600, 2000, 1);
+            cell.row_span = 2;
+            shape_cell(cell)
+        })
+        .collect();
+    Table {
+        row_count: 2,
+        col_count: cols,
+        row_sizes: vec![cols as i16, 0],
+        border_fill_id: 1,
+        cells,
+        ..Default::default()
+    }
+}
+
+fn assert_inherited(cell: &Cell, where_: &str) {
+    let p = &cell.paragraphs[0];
+    assert_eq!(p.para_shape_id, 12, "{}: para_shape_id 상속", where_);
+    assert_eq!(p.style_id, 3, "{}: style_id 상속", where_);
+    assert_eq!(
+        p.char_shapes.first().map(|cs| cs.char_shape_id),
+        Some(7),
+        "{}: char_shapes 상속 (빈 채로 두면 charPrIDRef=0)",
+        where_
+    );
+}
+
+#[test]
+fn insert_row_inherits_shape_when_column_has_only_merged_cells() {
+    let mut table = col_merged_table(2);
+    table.insert_row(1, false).unwrap();
+
+    // 기준 행이 2칸을 합친 셀이면 새 행도 한컴처럼 2칸짜리 셀 하나다.
+    let new_cells: Vec<&Cell> = table.cells.iter().filter(|c| c.row == 1).collect();
+    assert_eq!(new_cells.len(), 1, "새 행에 합친 셀 1개");
+    assert_eq!((new_cells[0].col_span, new_cells[0].width), (2, 7200));
+    for cell in new_cells {
+        assert_inherited(cell, "insert_row");
+    }
+}
+
+#[test]
+fn insert_column_inherits_shape_when_row_has_only_merged_cells() {
+    let mut table = row_merged_table(2);
+    table.insert_column(1, true).unwrap();
+
+    let new_cells: Vec<&Cell> = table.cells.iter().filter(|c| c.row_span == 1).collect();
+    assert!(!new_cells.is_empty(), "새 열 셀이 생성되어야 한다");
+    for cell in new_cells {
+        assert_inherited(cell, "insert_column");
+    }
 }

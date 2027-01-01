@@ -1,0 +1,28 @@
+[package]
+name = "rhwp-native-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rhwp_native_ffi"
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+default = ["pdf-import"]
+pdf-import = [
+    "rhwp_core/pdf-import",
+    "rhwp_core/pdf-jbig2",
+    "rhwp_core/pdf-jpeg2000",
+    "rhwp_core/pdf-icc",
+]
+native-skia = ["rhwp_core/native-skia"]
+native-skia-gl = ["native-skia", "rhwp_core/native-skia-gl"]
+native-skia-metal = ["native-skia", "rhwp_core/native-skia-metal"]
+native-skia-d3d = ["native-skia", "rhwp_core/native-skia-d3d"]
+
+[dependencies]
+rhwp-codec-resource = { path = "../../vendor/rhwp-codec-resource", version = "=0.1.1" }
+rhwp_core = { package = "rhwp", path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

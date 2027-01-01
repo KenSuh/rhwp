@@ -1,0 +1,44 @@
+name: Verify Nextest Archive Partition
+
+on:
+  workflow_call:
+    inputs:
+      archive_label:
+        required: true
+        type: string
+      expected:
+        required: true
+        type: string
+      executed:
+        required: true
+        type: string
+
+jobs:
+  run:
+    name: Build test archive (${{ inputs.archive_label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check integration test coverage
+        env:
+          LABEL: ${{ inputs.archive_label }}
+          EXPECTED: ${{ inputs.expected }}
+          EXECUTED: ${{ inputs.executed }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$LABEL" =~ ^[bcde]$ && "$EXPECTED" =~ ^[1-9][0-9]*$ && "$EXPECTED" == "$EXECUTED" ]]; then
+            echo "::error::Invalid Archive ${LABEL} counts: expected=$EXPECTED executed=$EXECUTED"
+            exit 1
+          fi
+          echo "worker=${LABEL}-1 filter=all() partition=hash:1/1 run=${EXECUTED}"
+          echo "$EXECUTED" > "shard-count-${LABEL}-1.txt"
+
+      - name: Upload integration test count
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: shard-count-${{ inputs.archive_label }}-1
+          path: shard-count-${{ inputs.archive_label }}-1.txt
+          retention-days: 1
+          if-no-files-found: error

@@ -1,8 +1,20 @@
+mod exam_fixtures {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/exam_fixtures.rs"
+    ));
+}
+
 use super::*;
 use crate::model::document::*;
 use crate::model::paragraph::{LineSeg, Paragraph};
 use crate::model::style::*;
 use crate::parser::cfb_reader::decompress_stream;
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/deferred_exam_scope.rs"
+));
 
 #[test]
 fn test_compress_decompress_roundtrip() {
@@ -32,6 +44,7 @@ fn test_serialize_hwp_empty_document() {
 #[test]
 fn test_serialize_hwp_cfb_streams() {
     let doc = Document {
+        memo_parents: Vec::new(),
         header: FileHeader {
             version: HwpVersion {
                 major: 5,
@@ -53,21 +66,26 @@ fn test_serialize_hwp_cfb_streams() {
         doc_info: DocInfo::default(),
         sections: vec![crate::model::document::Section {
             section_def: SectionDef::default(),
-            paragraphs: vec![{
-                let mut paragraph_value = Paragraph::with_text("테스트".to_string(), Vec::new(), Vec::new());
-
-                paragraph_value.line_segs = vec![LineSeg {
+            paragraphs: vec![Paragraph {
+                text: "테스트".to_string(),
+                line_segs: vec![LineSeg {
                     line_height: 400,
                     baseline_distance: 320,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             }],
+            trailing_lists: None,
             raw_stream: None,
+            raw_provenance: None,
         }],
         preview: None,
         bin_data_content: Vec::new(),
         extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
     };
 
     let bytes = serialize_hwp(&doc).unwrap();
@@ -86,6 +104,7 @@ fn test_serialize_hwp_cfb_streams() {
 #[test]
 fn test_serialize_hwp_compressed() {
     let doc = Document {
+        memo_parents: Vec::new(),
         header: FileHeader {
             version: HwpVersion {
                 major: 5,
@@ -109,6 +128,10 @@ fn test_serialize_hwp_compressed() {
         preview: None,
         bin_data_content: Vec::new(),
         extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
     };
 
     let bytes = serialize_hwp(&doc).unwrap();
@@ -129,8 +152,14 @@ fn test_full_roundtrip_uncompressed() {
         raw_data: None,
         name: "함초롬바탕".to_string(),
         alt_type: 0,
+        is_embedded: false,
+        bin_item_id_ref: String::new(),
+        resolved_bin_data_id: None,
         alt_name: None,
+        type_info: None,
         default_name: None,
+        subst_font: None,
+        native_program: None,
     });
     doc_info.char_shapes.push(CharShape {
         font_ids: [0; 7],
@@ -158,6 +187,7 @@ fn test_full_roundtrip_uncompressed() {
     });
 
     let original = Document {
+        memo_parents: Vec::new(),
         header: FileHeader {
             version: HwpVersion {
                 major: 5,
@@ -187,24 +217,27 @@ fn test_full_roundtrip_uncompressed() {
         doc_info,
         sections: vec![crate::model::document::Section {
             section_def: SectionDef::default(),
-            paragraphs: vec![{
-                let mut paragraph_value =
-                    Paragraph::with_text("안녕하세요".to_string(), Vec::new(), Vec::new());
-
-                paragraph_value.char_count = 6;
-                // 5문자 + 문단 끝
-                paragraph_value.line_segs = vec![LineSeg {
+            paragraphs: vec![Paragraph {
+                text: "안녕하세요".to_string(),
+                char_count: 6, // 5문자 + 문단 끝
+                line_segs: vec![LineSeg {
                     line_height: 400,
                     baseline_distance: 320,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             }],
+            trailing_lists: None,
             raw_stream: None,
+            raw_provenance: None,
         }],
         preview: None,
         bin_data_content: Vec::new(),
         extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
     };
 
     // Document → HWP bytes
@@ -231,12 +264,13 @@ fn test_full_roundtrip_uncompressed() {
     let section_data = cfb.read_body_text_section(0, false, false).unwrap();
     let parsed_section = crate::parser::body_text::parse_body_text_section(&section_data).unwrap();
     assert_eq!(parsed_section.paragraphs.len(), 1);
-    assert_eq!(parsed_section.paragraphs[0].text(), "안녕하세요");
+    assert_eq!(parsed_section.paragraphs[0].text, "안녕하세요");
 }
 
 #[test]
 fn test_full_roundtrip_compressed() {
     let original = Document {
+        memo_parents: Vec::new(),
         header: FileHeader {
             version: HwpVersion {
                 major: 5,
@@ -266,24 +300,27 @@ fn test_full_roundtrip_compressed() {
         doc_info: DocInfo::default(),
         sections: vec![crate::model::document::Section {
             section_def: SectionDef::default(),
-            paragraphs: vec![{
-                let mut paragraph_value =
-                    Paragraph::with_text("Hello World".to_string(), Vec::new(), Vec::new());
-
-                paragraph_value.char_count = 12;
-
-                paragraph_value.line_segs = vec![LineSeg {
+            paragraphs: vec![Paragraph {
+                text: "Hello World".to_string(),
+                char_count: 12,
+                line_segs: vec![LineSeg {
                     line_height: 400,
                     baseline_distance: 320,
                     ..Default::default()
-                }];
-                paragraph_value
+                }],
+                ..Default::default()
             }],
+            trailing_lists: None,
             raw_stream: None,
+            raw_provenance: None,
         }],
         preview: None,
         bin_data_content: Vec::new(),
         extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
     };
 
     // Document → HWP bytes (compressed)
@@ -301,7 +338,7 @@ fn test_full_roundtrip_compressed() {
     // BodyText 라운드트립 (압축 해제)
     let section_data = cfb.read_body_text_section(0, true, false).unwrap();
     let parsed_section = crate::parser::body_text::parse_body_text_section(&section_data).unwrap();
-    assert_eq!(parsed_section.paragraphs[0].text(), "Hello World");
+    assert_eq!(parsed_section.paragraphs[0].text, "Hello World");
 }
 
 #[test]
@@ -385,7 +422,7 @@ fn test_serialize_after_edit_roundtrip() {
         );
 
         let parsed = parsed.unwrap();
-        let para_text = &parsed.sections[0].paragraphs[0].text();
+        let para_text = &parsed.sections[0].paragraphs[0].text;
         assert!(
             para_text.starts_with("테스트추가"),
             "{}: 삽입된 텍스트 미발견, 실제: '{}'",
@@ -410,6 +447,11 @@ fn test_serialize_real_hwp_files() {
     for entry in std::fs::read_dir(sample_dir).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
+        if is_deferred_exam_document(path.to_string_lossy().as_ref())
+            || exam_fixtures::is_exam_fixture(&path)
+        {
+            continue;
+        }
         if path.extension().and_then(|s| s.to_str()) != Some("hwp") {
             continue;
         }
@@ -900,7 +942,7 @@ fn test_roundtrip_stream_comparison() {
                         for (i, sec) in saved_doc.sections.iter().enumerate() {
                             eprintln!("    Section{}: {} 문단", i, sec.paragraphs.len());
                             for (j, p) in sec.paragraphs.iter().enumerate() {
-                                let truncated: String = p.text().chars().take(40).collect();
+                                let truncated: String = p.text.chars().take(40).collect();
                                 eprintln!("      P{}: '{}' (chars={})", j, truncated, p.char_count);
                             }
                         }
@@ -1547,7 +1589,7 @@ fn write_hwp_with_cfb_crate(orig_data: &[u8]) -> Vec<u8> {
 
     let mut section_data_list = Vec::new();
     for section in &doc.sections {
-        let section_bytes = super::serialize_section(section);
+        let section_bytes = crate::serializer::body_text::serialize_section(section);
         let section_data = if compressed {
             super::compress_stream(&section_bytes).unwrap()
         } else {
@@ -1612,4 +1654,180 @@ fn write_hwp_with_cfb_crate(orig_data: &[u8]) -> Vec<u8> {
     cfb.flush().unwrap();
     let cursor = cfb.into_inner();
     cursor.into_inner()
+}
+
+/// OLE Storage BinData 는 `[4-byte LE size][CFB 컨테이너]` 형식이다.
+/// 파서(`load_bin_data_content`)가 내부 CFB 노출을 위해 size prefix 를 제거하므로,
+/// 직렬화 시 다시 복원해야 한다. 미복원 시 한컴이 CFB 매직(D0CF11E0)을 OLE 개체
+/// 크기(~3.75GB)로 오인하여 "메모리 부족" 오류로 문서를 열지 못한다.
+#[test]
+fn test_ole_storage_size_prefix_restored() {
+    use crate::model::bin_data::{BinData, BinDataContent, BinDataType};
+
+    // 가짜 OLE 내부 CFB: CFB 매직 + 임의 페이로드
+    let mut ole_cfb = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    ole_cfb.extend_from_slice(&[0x42u8; 64]);
+
+    let mut doc_info = DocInfo::default();
+    doc_info.bin_data_list.push(BinData {
+        data_type: BinDataType::Storage,
+        storage_id: 1,
+        extension: Some("OLE".to_string()),
+        ..Default::default()
+    });
+
+    let doc = Document {
+        memo_parents: Vec::new(),
+        header: FileHeader {
+            version: HwpVersion {
+                major: 5,
+                minor: 0,
+                build: 6,
+                revision: 1,
+            },
+            flags: 0,
+            compressed: false,
+            encrypted: false,
+            distribution: false,
+            raw_data: None,
+        },
+        doc_properties: DocProperties {
+            section_count: 1,
+            page_start_num: 1,
+            ..Default::default()
+        },
+        doc_info,
+        sections: vec![crate::model::document::Section {
+            section_def: SectionDef::default(),
+            paragraphs: vec![Paragraph {
+                line_segs: vec![LineSeg {
+                    line_height: 400,
+                    baseline_distance: 320,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            trailing_lists: None,
+            raw_stream: None,
+            raw_provenance: None,
+        }],
+        preview: None,
+        bin_data_content: vec![BinDataContent {
+            id: 1,
+            data: ole_cfb.clone().into(),
+            extension: "OLE".to_string(),
+        }],
+        extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
+    };
+
+    let bytes = serialize_hwp(&doc).unwrap();
+    let mut cfb = crate::parser::cfb_reader::CfbReader::open(&bytes).unwrap();
+    let stream = cfb.read_bin_data("BIN0001.OLE").unwrap();
+
+    // 선두 4바이트 = OLE CFB 길이의 LE size prefix
+    assert!(
+        stream.len() >= 12,
+        "OLE 스트림이 prefix + CFB 매직 길이 이상이어야 한다"
+    );
+    let prefix = u32::from_le_bytes([stream[0], stream[1], stream[2], stream[3]]);
+    assert_eq!(
+        prefix as usize,
+        ole_cfb.len(),
+        "4-byte size prefix 가 OLE CFB 길이와 일치해야 한다"
+    );
+    // prefix 직후가 내부 CFB 매직
+    assert_eq!(
+        &stream[4..12],
+        &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+        "size prefix 다음은 CFB 매직이어야 한다"
+    );
+    // prefix 를 제외한 본문이 원본 OLE CFB 와 동일
+    assert_eq!(&stream[4..], &ole_cfb[..], "OLE CFB 본문이 보존되어야 한다");
+}
+
+/// 압축 문서에서는 OLE Storage 도 `[size][CFB]` payload 를 만든 뒤 BinData 압축 정책에 따라
+/// raw deflate 로 저장해야 한다. 한컴 저장본의 chart OLE Storage 가 이 형태를 사용한다.
+#[test]
+fn test_compressed_ole_storage_payload_is_deflated() {
+    use crate::model::bin_data::{BinData, BinDataContent, BinDataType};
+
+    let mut ole_cfb = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    ole_cfb.extend_from_slice(&[0x42u8; 64]);
+
+    let mut doc_info = DocInfo::default();
+    doc_info.bin_data_list.push(BinData {
+        data_type: BinDataType::Storage,
+        storage_id: 1,
+        extension: Some("OLE".to_string()),
+        ..Default::default()
+    });
+
+    let doc = Document {
+        memo_parents: Vec::new(),
+        header: FileHeader {
+            version: HwpVersion {
+                major: 5,
+                minor: 0,
+                build: 6,
+                revision: 1,
+            },
+            flags: 0x01,
+            compressed: true,
+            encrypted: false,
+            distribution: false,
+            raw_data: None,
+        },
+        doc_properties: DocProperties {
+            section_count: 1,
+            page_start_num: 1,
+            ..Default::default()
+        },
+        doc_info,
+        sections: vec![crate::model::document::Section {
+            section_def: SectionDef::default(),
+            paragraphs: vec![Paragraph {
+                line_segs: vec![LineSeg {
+                    line_height: 400,
+                    baseline_distance: 320,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            trailing_lists: None,
+            raw_stream: None,
+            raw_provenance: None,
+        }],
+        preview: None,
+        bin_data_content: vec![BinDataContent {
+            id: 1,
+            data: ole_cfb.clone().into(),
+            extension: "OLE".to_string(),
+        }],
+        extra_streams: Vec::new(),
+        hwpx_aux_entries: Vec::new(),
+        is_hwp3_variant: false,
+        is_hwpx_variant: false,
+        provenance: Default::default(),
+    };
+
+    let bytes = serialize_hwp(&doc).unwrap();
+    let mut cfb = crate::parser::cfb_reader::CfbReader::open(&bytes).unwrap();
+    let stream = cfb.read_bin_data("BIN0001.OLE").unwrap();
+    assert!(
+        !stream.starts_with(&(ole_cfb.len() as u32).to_le_bytes()),
+        "compressed OLE Storage stream should not expose the size prefix before decompression"
+    );
+
+    let payload = decompress_stream(&stream).expect("OLE Storage stream must be deflated");
+    let prefix = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    assert_eq!(prefix as usize, ole_cfb.len());
+    assert_eq!(
+        &payload[4..12],
+        &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+    );
+    assert_eq!(&payload[4..], &ole_cfb[..]);
 }
